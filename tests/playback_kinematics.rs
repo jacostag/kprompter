@@ -1,0 +1,209 @@
+use kprompter::playback::{PlaybackController, PlaybackMode, PlaybackState};
+use kprompter::script::ScriptToken;
+
+fn sample_tokens(count: usize) -> Vec<ScriptToken> {
+  (0..count)
+    .map(|i| ScriptToken {
+      token_id: i as u32,
+      raw_text: format!("word{i}"),
+      normalized: format!("word{i}"),
+      is_spoken: true,
+      y_top: (i / 5) as f32 * 48.0,
+      y_bottom: (i / 5) as f32 * 48.0 + 40.0,
+    })
+    .collect()
+}
+
+fn cue_only_tokens(count: usize) -> Vec<ScriptToken> {
+  (0..count)
+    .map(|i| ScriptToken {
+      token_id: i as u32,
+      raw_text: format!("[cue{i}]"),
+      normalized: String::new(),
+      is_spoken: false,
+      y_top: i as f32 * 48.0,
+      y_bottom: i as f32 * 48.0 + 40.0,
+    })
+    .collect()
+}
+
+#[test]
+fn countdown_transitions_into_playing_without_scrolling_early() {
+  let tokens = sample_tokens(100);
+  let mut ctrl = PlaybackController::new(150, true, 3);
+  ctrl.start_with_countdown();
+  assert!(matches!(ctrl.state(), PlaybackState::Countdown { .. }));
+  let y1 = ctrl.tick(1.5, &tokens, 80.0, 960.0);
+  assert_eq!(y1, 0.0);
+  let _ = ctrl.tick(1.6, &tokens, 80.0, 960.0);
+  assert_eq!(ctrl.state(), PlaybackState::Playing);
+  let y2 = ctrl.tick(0.5, &tokens, 80.0, 960.0);
+  assert!(y2 > 0.0);
+}
+
+#[test]
+fn manual_wpm_advances_proportionally_and_clamps_bounds() {
+  let tokens = sample_tokens(200);
+  let mut ctrl = PlaybackController::new(120, false, 0);
+  ctrl.toggle_play_pause();
+  let y_slow = ctrl.tick(1.0, &tokens, 80.0, 1920.0);
+  ctrl.reset_to_top(false);
+  ctrl.adjust_wpm(120); // 240 WPM
+  assert_eq!(ctrl.manual_wpm(), 240);
+  ctrl.toggle_play_pause();
+  let y_fast = ctrl.tick(1.0, &tokens, 80.0, 1920.0);
+  assert!((y_fast / y_slow - 2.0).abs() < 0.05);
+
+  ctrl.adjust_wpm(500);
+  assert_eq!(ctrl.manual_wpm(), 320);
+  ctrl.adjust_wpm(-1000);
+  assert_eq!(ctrl.manual_wpm(), 40);
+  ctrl.set_manual_wpm(10);
+  assert_eq!(ctrl.manual_wpm(), 40);
+  ctrl.set_manual_wpm(999);
+  assert_eq!(ctrl.manual_wpm(), 320);
+}
+
+#[test]
+fn critically_damped_spring_converges_without_overshoot() {
+  let tokens = sample_tokens(100);
+  let mut ctrl = PlaybackController::new(140, false, 0);
+  ctrl.set_target_token(40, &tokens, 80.0); // target y_top = 8 * 48 = 384 -> target_y = 304
+  assert_eq!(ctrl.current_token_idx(), 40);
+  let mut max_y = 0.0_f32;
+  for _ in 0..120 {
+    let y = ctrl.tick(1.0 / 60.0, &tokens, 80.0, 960.0);
+    max_y = max_y.max(y);
+  }
+  assert!(
+    max_y <= 304.5,
+    "spring must not overshoot target_y=304 (got {max_y})"
+  );
+  assert!((ctrl.scroll_y() - 304.0).abs() < 1.0);
+}
+
+#[test]
+fn progress_and_eta_handle_empty_or_short_scripts_without_nan() {
+  let ctrl = PlaybackController::new(150, false, 0);
+  let stats = ctrl.progress(&[], 0.0);
+  assert_eq!(stats.fraction, 0.0);
+  assert_eq!(stats.remaining_seconds, 0);
+  assert_eq!(stats.current_word_idx, 0);
+  assert_eq!(stats.total_spoken_words, 0);
+
+  let cues = cue_only_tokens(10);
+  let cue_stats = ctrl.progress(&cues, 480.0);
+  assert_eq!(cue_stats.fraction, 0.0);
+  assert_eq!(cue_stats.remaining_seconds, 0);
+  assert_eq!(cue_stats.current_word_idx, 0);
+  assert_eq!(cue_stats.total_spoken_words, 0);
+
+  let spoken = sample_tokens(150);
+  let zero_height_stats = ctrl.progress(&spoken, 0.0);
+  assert_eq!(zero_height_stats.fraction, 0.0);
+  assert_eq!(zero_height_stats.remaining_seconds, 0);
+  assert_eq!(zero_height_stats.total_spoken_words, 150);
+
+  let start_stats = ctrl.progress(&spoken, 1440.0);
+  assert_eq!(start_stats.fraction, 0.0);
+  assert_eq!(start_stats.remaining_seconds, 60);
+  assert_eq!(start_stats.current_word_idx, 0);
+  assert_eq!(start_stats.total_spoken_words, 150);
+}
+
+#[test]
+fn progress_and_eta_reflect_scroll_position_at_midpoint() {
+  let tokens = sample_tokens(150);
+  let mut ctrl = PlaybackController::new(150, false, 0);
+  ctrl.manual_scroll_delta(720.0, &tokens, 80.0, 1440.0);
+  for _ in 0..180 {
+    ctrl.tick(1.0 / 60.0, &tokens, 80.0, 1440.0);
+  }
+  let stats = ctrl.progress(&tokens, 1440.0);
+  assert!((stats.fraction - 0.5).abs() < 0.01);
+  assert!((74..=76).contains(&stats.current_word_idx));
+  assert!((29..=31).contains(&stats.remaining_seconds));
+  assert_eq!(stats.total_spoken_words, 150);
+}
+
+#[test]
+fn manual_scroll_delta_clamps_bounds_and_updates_token() {
+  let tokens = sample_tokens(100);
+  let mut ctrl = PlaybackController::new(140, false, 0);
+  ctrl.manual_scroll_delta(-100.0, &tokens, 80.0, 960.0);
+  assert_eq!(ctrl.current_token_idx(), 0);
+
+  ctrl.manual_scroll_delta(304.0, &tokens, 80.0, 960.0);
+  assert_eq!(ctrl.current_token_idx(), 40);
+
+  ctrl.manual_scroll_delta(10_000.0, &tokens, 80.0, 500.0);
+  for _ in 0..180 {
+    ctrl.tick(1.0 / 60.0, &tokens, 80.0, 960.0);
+  }
+  assert!((ctrl.scroll_y() - 500.0).abs() < 0.5);
+}
+
+#[test]
+fn reset_to_top_clears_scroll_and_handles_countdown_settings() {
+  let tokens = sample_tokens(100);
+  let mut ctrl = PlaybackController::new(150, true, 3);
+  ctrl.set_target_token(40, &tokens, 80.0);
+  for _ in 0..120 {
+    ctrl.tick(1.0 / 60.0, &tokens, 80.0, 960.0);
+  }
+  assert!(ctrl.scroll_y() > 200.0);
+
+  ctrl.reset_to_top(false);
+  assert_eq!(ctrl.scroll_y(), 0.0);
+  assert_eq!(ctrl.current_token_idx(), 0);
+  assert_eq!(ctrl.state(), PlaybackState::Paused);
+
+  ctrl.reset_to_top(true);
+  assert!(matches!(
+    ctrl.state(),
+    PlaybackState::Countdown { remaining_secs } if (remaining_secs - 3.0).abs() < f32::EPSILON
+  ));
+
+  ctrl.toggle_play_pause();
+  assert_eq!(ctrl.state(), PlaybackState::Paused);
+
+  ctrl.set_countdown(false, 0);
+  ctrl.start_with_countdown();
+  assert_eq!(ctrl.state(), PlaybackState::Playing);
+}
+
+#[test]
+fn large_dt_is_clamped_and_invalid_inputs_do_not_produce_nan() {
+  let tokens = sample_tokens(200);
+  let mut ctrl_clamped = PlaybackController::new(160, false, 0);
+  ctrl_clamped.toggle_play_pause();
+  let y_huge_dt = ctrl_clamped.tick(5.0, &tokens, 80.0, 1920.0);
+
+  let mut ctrl_step = PlaybackController::new(160, false, 0);
+  ctrl_step.toggle_play_pause();
+  let y_cap_dt = ctrl_step.tick(0.1, &tokens, 80.0, 1920.0);
+  assert!((y_huge_dt - y_cap_dt).abs() < 1e-5);
+
+  let y_nan = ctrl_clamped.tick(f32::NAN, &tokens, 80.0, 1920.0);
+  assert!(y_nan.is_finite());
+  let y_neg = ctrl_clamped.tick(-1.0, &tokens, 80.0, 1920.0);
+  assert!(y_neg.is_finite());
+
+  let empty_y = ctrl_clamped.tick(0.1, &[], 80.0, 0.0);
+  assert_eq!(empty_y, 0.0);
+}
+
+#[test]
+fn voice_sync_mode_holds_until_target_token_changes() {
+  let tokens = sample_tokens(100);
+  let mut ctrl = PlaybackController::new(150, false, 0);
+  ctrl.set_mode(PlaybackMode::VoiceSync);
+  assert_eq!(ctrl.mode(), PlaybackMode::VoiceSync);
+  ctrl.toggle_play_pause();
+  let y = ctrl.tick(0.1, &tokens, 80.0, 960.0);
+  assert_eq!(y, 0.0);
+
+  ctrl.set_target_token(40, &tokens, 80.0);
+  let y2 = ctrl.tick(0.1, &tokens, 80.0, 960.0);
+  assert!(y2 > 0.0);
+}
