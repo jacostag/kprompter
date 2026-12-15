@@ -340,3 +340,99 @@ fn wpm_ema_tracks_pace_within_clamped_bounds_and_handles_long_script() {
     assert_eq!(u.cursor_token_idx, i + 2);
   }
 }
+
+#[test]
+fn trailing_unrecognized_word_preserves_streak_for_local_jump_retake_and_skip() {
+  // 1. Local jump (> cursor + 2) with trailing == 1 incomplete/noise word
+  let local_doc = parse_markdown("Alpha beta gamma delta epsilon zeta eta theta.", false);
+  let mut local_aligner = ScriptConstrainedAligner::new(&local_doc, AlignerConfig::default());
+  let start = local_aligner.ingest_partial_words(&words("alpha"), 500);
+  assert_eq!(start.cursor_token_idx, 0);
+
+  let local_jump = local_aligner.ingest_partial_words(&words("epsilon zeta eta zzznoise"), 900);
+  assert!(local_jump.matched);
+  assert_eq!(local_jump.recovery_kind, RecoveryKind::Local);
+  assert_eq!(
+    local_doc.tokens[local_jump.cursor_token_idx].normalized,
+    "eta"
+  );
+
+  // 2. BackwardRetake with trailing == 1 incomplete/noise word
+  let retake_doc = parse_markdown(
+    "Start the episode with crisp audio levels and clear framing before diving into the main topic.",
+    false,
+  );
+  let mut retake_aligner = ScriptConstrainedAligner::new(&retake_doc, AlignerConfig::default());
+  let u1 = retake_aligner.ingest_partial_words(
+    &words("start the episode with crisp audio levels and clear framing before diving into"),
+    2000,
+  );
+  let far_idx = u1.cursor_token_idx;
+  let _ = retake_aligner.ingest_partial_words(&words("uh wait take two"), 2100);
+  let retake =
+    retake_aligner.ingest_partial_words(&words("start the episode with crisp zzzpartial"), 3200);
+  assert!(retake.matched);
+  assert_eq!(retake.recovery_kind, RecoveryKind::BackwardRetake);
+  assert!(retake.cursor_token_idx < far_idx);
+  assert_eq!(
+    retake_doc.tokens[retake.cursor_token_idx].normalized,
+    "crisp"
+  );
+
+  // 3. ForwardSkip with trailing == 1 incomplete/noise word
+  let skip_md =
+    "Alpha one two three. ".repeat(8) + "Final conclusion arrives right now with applause.";
+  let skip_doc = parse_markdown(&skip_md, false);
+  let mut skip_aligner = ScriptConstrainedAligner::new(&skip_doc, AlignerConfig::default());
+  let _ = skip_aligner.ingest_partial_words(&words("alpha one two three"), 500);
+  let _ = skip_aligner.ingest_partial_words(&words("skipping ahead"), 600);
+  let skip = skip_aligner.ingest_partial_words(
+    &words("final conclusion arrives right now zzzpartial"),
+    2200,
+  );
+  assert!(skip.matched);
+  assert_eq!(skip.recovery_kind, RecoveryKind::ForwardSkip);
+  assert_eq!(skip_doc.tokens[skip.cursor_token_idx].normalized, "now");
+}
+
+#[test]
+fn backward_retake_enforces_exclusive_local_lookback_boundary() {
+  let doc = parse_markdown(
+    "Alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo.",
+    false,
+  );
+  let cfg = AlignerConfig {
+    local_lookback: 3,
+    retake_lookback: 10,
+    retake_min_consecutive: 3,
+    ..AlignerConfig::default()
+  };
+  let mut aligner = ScriptConstrainedAligner::new(&doc, cfg);
+  let u1 = aligner.ingest_partial_words(&words("alpha bravo charlie delta echo foxtrot golf"), 500);
+  assert_eq!(doc.tokens[u1.cursor_token_idx].normalized, "golf");
+  let cursor_golf = u1.cursor_token_idx;
+
+  // Miss starts at 600ms; [cursor - 3, cursor) is "delta echo foxtrot" and must NOT retake.
+  let _ = aligner.ingest_partial_words(&words("uh wait"), 600);
+  let blocked = aligner.ingest_partial_words(&words("delta echo foxtrot"), 1800);
+  assert_eq!(blocked.recovery_kind, RecoveryKind::Hold);
+  assert_eq!(blocked.cursor_token_idx, cursor_golf);
+
+  // Strictly before cursor - local_lookback (0..3: "alpha bravo charlie") recovers cleanly.
+  let retake = aligner.ingest_partial_words(&words("alpha bravo charlie"), 2000);
+  assert!(retake.matched);
+  assert_eq!(retake.recovery_kind, RecoveryKind::BackwardRetake);
+  assert_eq!(doc.tokens[retake.cursor_token_idx].normalized, "charlie");
+
+  // Degenerate retake_lookback <= local_lookback gates cleanly without panic.
+  let degenerate_cfg = AlignerConfig {
+    local_lookback: 5,
+    retake_lookback: 5,
+    ..AlignerConfig::default()
+  };
+  let mut degenerate = ScriptConstrainedAligner::new(&doc, degenerate_cfg);
+  let _ = degenerate.ingest_partial_words(&words("alpha bravo charlie delta echo foxtrot"), 500);
+  let _ = degenerate.ingest_partial_words(&words("uh wait"), 600);
+  let hold = degenerate.ingest_partial_words(&words("alpha bravo charlie"), 2000);
+  assert_eq!(hold.recovery_kind, RecoveryKind::Hold);
+}

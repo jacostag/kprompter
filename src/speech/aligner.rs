@@ -101,6 +101,7 @@ struct DpCell {
   score: f32,
   raw_match_score: f32,
   consec: u16,
+  last_matched_consec: u16,
   matched_asr: u16,
   start_j: u16,
   last_matched_i: i16,
@@ -286,18 +287,22 @@ impl ScriptConstrainedAligner {
     let miss_since = self.local_miss_since_ms?;
     let elapsed_ms = now_ms.saturating_sub(miss_since);
 
-    if elapsed_ms >= self.cfg.retake_miss_ms && self.cursor_spoken_idx > self.cfg.local_lookback {
+    if elapsed_ms >= self.cfg.retake_miss_ms {
       let retake_start = self
         .cursor_spoken_idx
         .saturating_sub(self.cfg.retake_lookback);
-      let retake_end = self.cursor_spoken_idx;
-      if let Some(retake_hit) = self.align_window(
-        WindowMode::BackwardRetake,
-        retake_start,
-        retake_end,
-        new_start_j,
-        false,
-      ) {
+      let retake_end = self
+        .cursor_spoken_idx
+        .saturating_sub(self.cfg.local_lookback);
+      if retake_end > retake_start
+        && let Some(retake_hit) = self.align_window(
+          WindowMode::BackwardRetake,
+          retake_start,
+          retake_end,
+          new_start_j,
+          false,
+        )
+      {
         return Some(self.apply_recovery_hit(retake_hit, RecoveryKind::BackwardRetake, now_ms));
       }
     }
@@ -614,7 +619,7 @@ impl ScriptConstrainedAligner {
       }
 
       let matched_spoken_idx = win_start + (cell.last_matched_i as usize - 1);
-      let consec = cell.consec as usize;
+      let consec = cell.last_matched_consec as usize;
 
       let passes_mode = match mode {
         WindowMode::Local => {
@@ -630,7 +635,10 @@ impl ScriptConstrainedAligner {
             && !relock_unconfirmed
         }
         WindowMode::BackwardRetake => {
-          matched_spoken_idx < self.cursor_spoken_idx
+          let retake_end = self
+            .cursor_spoken_idx
+            .saturating_sub(self.cfg.local_lookback);
+          matched_spoken_idx < retake_end
             && consec >= self.cfg.retake_min_consecutive
             && cell.score >= (self.cfg.retake_min_consecutive as f32) * FUZZY_MATCH_SCORE
         }
@@ -699,6 +707,7 @@ fn consider_match_transition(
       score: cand_score,
       raw_match_score: prev.raw_match_score + match_score,
       consec: cand_consec,
+      last_matched_consec: cand_consec,
       matched_asr: prev.matched_asr.saturating_add(matched_asr_delta as u16),
       start_j: if prev.matched_asr == 0 {
         span_start_j as u16
