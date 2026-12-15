@@ -755,13 +755,22 @@ impl OverlayRenderer {
     )
   }
 
-  /// Renders a single overlay frame (scrim, edge-faded text, unfaded progress/countdown, and `hud_pass`).
+  /// Renders a single overlay frame (scrim, edge-faded text, unfaded progress/countdown, and HUD).
+  ///
+  /// `hud_prepare` runs before any render pass begins so it can safely record staging uploads
+  /// (such as `egui_wgpu::Renderer::update_buffers`) onto the unlocked `CommandEncoder` and return
+  /// any extra command buffers. `hud_render` runs inside the final active render pass after text,
+  /// edge-fade mask, and status overlays.
+  ///
+  /// Note: Callers sharing a single `egui_wgpu::Renderer` across `hud_prepare` (`&mut`) and
+  /// `hud_render` (`&`) should wrap the `egui_wgpu::Renderer` in interior mutability (e.g. `RefCell`).
   pub fn render_frame(
     &mut self,
     ctx: &WgpuContext,
     surface: &ConfiguredSurface,
     params: OverlayFrameParams,
-    hud_pass: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView, &mut wgpu::RenderPass<'static>),
+    hud_prepare: impl FnOnce(&mut wgpu::CommandEncoder) -> Vec<wgpu::CommandBuffer>,
+    hud_render: impl FnOnce(&mut wgpu::RenderPass<'static>),
   ) -> Result<(), RenderError> {
     let (phys_w, phys_h) = surface.size();
     if phys_w == 0 || phys_h == 0 {
@@ -782,6 +791,29 @@ impl OverlayRenderer {
       wgpu::CurrentSurfaceTexture::Validation => return Err(RenderError::SurfaceValidation),
     };
 
+    let view = frame
+      .texture
+      .create_view(&wgpu::TextureViewDescriptor::default());
+    let cmd_bufs =
+      self.encode_frame_commands(ctx, &view, phys_w, phys_h, params, hud_prepare, hud_render)?;
+
+    ctx.queue.submit(cmd_bufs);
+    ctx.queue.present(frame);
+    self.atlas.trim();
+    Ok(())
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn encode_frame_commands(
+    &mut self,
+    ctx: &WgpuContext,
+    view: &wgpu::TextureView,
+    phys_w: u32,
+    phys_h: u32,
+    params: OverlayFrameParams,
+    hud_prepare: impl FnOnce(&mut wgpu::CommandEncoder) -> Vec<wgpu::CommandBuffer>,
+    hud_render: impl FnOnce(&mut wgpu::RenderPass<'static>),
+  ) -> Result<Vec<wgpu::CommandBuffer>, RenderError> {
     self.ensure_text_target(&ctx.device, phys_w, phys_h);
     self.viewport.update(
       &ctx.queue,
@@ -958,14 +990,13 @@ impl OverlayRenderer {
       &mut self.swash_cache,
     )?;
 
-    let view = frame
-      .texture
-      .create_view(&wgpu::TextureViewDescriptor::default());
     let mut encoder = ctx
       .device
       .create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("kprompter_overlay_frame_encoder"),
       });
+
+    let mut cmd_bufs = hud_prepare(&mut encoder);
 
     if params.has_script {
       let target = self
@@ -998,7 +1029,7 @@ impl OverlayRenderer {
         .begin_render_pass(&wgpu::RenderPassDescriptor {
           label: Some("kprompter_overlay_main_pass"),
           color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: &view,
+            view,
             depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
@@ -1032,13 +1063,11 @@ impl OverlayRenderer {
         .overlay_text_renderer
         .render(&self.atlas, &self.viewport, &mut rpass)?;
 
-      hud_pass(&mut encoder, &view, &mut rpass);
+      hud_render(&mut rpass);
     }
 
-    ctx.queue.submit(Some(encoder.finish()));
-    ctx.queue.present(frame);
-    self.atlas.trim();
-    Ok(())
+    cmd_bufs.push(encoder.finish());
+    Ok(cmd_bufs)
   }
 
   fn ensure_text_target(&mut self, device: &wgpu::Device, width: u32, height: u32) {
@@ -1310,5 +1339,174 @@ mod tests {
         .any(|ep| ep.name == "fs_fade_composite")
     );
     let _ = info;
+  }
+
+  #[test]
+  fn render_frame_signature_fits_egui_wgpu_prepare_and_render_with_refcell() {
+    fn _assert_compatible(
+      renderer: &mut OverlayRenderer,
+      ctx: &WgpuContext,
+      surface: &ConfiguredSurface,
+      params: OverlayFrameParams,
+      egui_renderer: &std::cell::RefCell<egui_wgpu::Renderer>,
+      paint_jobs: &[egui::ClippedPrimitive],
+      screen_desc: &egui_wgpu::ScreenDescriptor,
+    ) -> Result<(), RenderError> {
+      renderer.render_frame(
+        ctx,
+        surface,
+        params,
+        |encoder| {
+          egui_renderer.borrow_mut().update_buffers(
+            &ctx.device,
+            &ctx.queue,
+            encoder,
+            paint_jobs,
+            screen_desc,
+          )
+        },
+        |rpass| {
+          egui_renderer
+            .borrow()
+            .render(rpass, paint_jobs, screen_desc);
+        },
+      )
+    }
+    let _ = _assert_compatible;
+  }
+
+  #[test]
+  fn encode_frame_commands_runs_hud_prepare_before_render_pass_when_gpu_available() {
+    let Ok(ctx) = WgpuContext::new() else {
+      return;
+    };
+
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut renderer = OverlayRenderer::new(&ctx, format);
+    let cfg = AppConfig::default();
+    let mut doc = parse_markdown("# Heading\n\nBody text for offscreen render test.", false);
+    let _ = renderer.rebuild_layout(&mut doc, &cfg, 320.0, 1.0);
+
+    let target_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+      label: Some("test_offscreen_surface"),
+      size: wgpu::Extent3d {
+        width: 320,
+        height: 160,
+        depth_or_array_layers: 1,
+      },
+      mip_level_count: 1,
+      sample_count: 1,
+      dimension: wgpu::TextureDimension::D2,
+      format,
+      usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+      view_formats: &[],
+    });
+    let view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let params = OverlayFrameParams::from_config(
+      &cfg,
+      1.0,
+      0.0,
+      PlaybackState::Countdown {
+        remaining_secs: 2.4,
+      },
+      ProgressStats {
+        fraction: 0.42,
+        remaining_seconds: 135,
+        current_word_idx: 2,
+        total_spoken_words: 5,
+      },
+      true,
+      true,
+      RectI32 {
+        x: 286,
+        y: 6,
+        width: 28,
+        height: 20,
+      },
+    );
+
+    let egui_renderer = std::cell::RefCell::new(egui_wgpu::Renderer::new(
+      &ctx.device,
+      format,
+      egui_wgpu::RendererOptions::default(),
+    ));
+    let egui_ctx = egui::Context::default();
+    let mut full_output = egui_ctx.run_ui(Default::default(), |ui| {
+      egui::Area::new(egui::Id::unique("hud_test")).show(ui.ctx(), |ui| {
+        ui.label("HUD");
+      });
+    });
+    let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+    for (id, deltas) in std::mem::take(&mut full_output.textures_delta.set) {
+      for delta in deltas {
+        egui_renderer
+          .borrow_mut()
+          .update_texture(&ctx.device, &ctx.queue, id, &delta);
+      }
+    }
+    let textures_to_free = std::mem::take(&mut full_output.textures_delta.free);
+    let screen_desc = egui_wgpu::ScreenDescriptor {
+      size_in_pixels: [320, 160],
+      pixels_per_point: 1.0,
+    };
+
+    let order = std::cell::RefCell::new(Vec::new());
+    let cmd_bufs = renderer
+      .encode_frame_commands(
+        &ctx,
+        &view,
+        320,
+        160,
+        params,
+        |encoder| {
+          order.borrow_mut().push("prepare");
+          // Recording directly on `encoder` (plus returning an extra command buffer) proves
+          // `encoder` is unlocked during `hud_prepare`.
+          let extra = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+              label: Some("test_extra_hud_encoder"),
+            })
+            .finish();
+          let mut cmds = egui_renderer.borrow_mut().update_buffers(
+            &ctx.device,
+            &ctx.queue,
+            encoder,
+            &paint_jobs,
+            &screen_desc,
+          );
+          let dummy_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test_unlock_probe"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+          });
+          let src_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test_unlock_src"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+          });
+          encoder.copy_buffer_to_buffer(&src_buf, 0, &dummy_buf, 0, 16);
+          cmds.push(extra);
+          cmds
+        },
+        |rpass| {
+          order.borrow_mut().push("render");
+          egui_renderer
+            .borrow()
+            .render(rpass, &paint_jobs, &screen_desc);
+        },
+      )
+      .expect("encode_frame_commands must succeed");
+
+    assert_eq!(*order.borrow(), vec!["prepare", "render"]);
+    assert_eq!(cmd_bufs.len(), 2);
+    ctx.queue.submit(cmd_bufs);
+    let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+    for id in textures_to_free {
+      egui_renderer.borrow_mut().free_texture(&id);
+    }
   }
 }
