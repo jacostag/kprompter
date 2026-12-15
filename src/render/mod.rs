@@ -21,6 +21,8 @@ pub enum RenderError {
   CreateSurface(#[from] wgpu::CreateSurfaceError),
   #[error("surface is incompatible with the selected GPU adapter")]
   SurfaceUnsupported,
+  #[error("failed to configure GPU surface: {0}")]
+  SurfaceConfigure(String),
   #[error("surface configuration is outdated")]
   SurfaceOutdated,
   #[error("surface lost and must be recreated")]
@@ -64,8 +66,10 @@ impl WgpuContext {
   }
 
   fn new_internal(raw_display: Option<RawDisplayHandle>) -> Result<Self, RenderError> {
+    let backends =
+      wgpu::Backends::from_env().unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::GL);
     let mut desc = wgpu::InstanceDescriptor {
-      backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+      backends,
       ..wgpu::InstanceDescriptor::new_without_display_handle()
     };
     if let Some(raw) = raw_display {
@@ -73,23 +77,26 @@ impl WgpuContext {
     }
     let instance = wgpu::Instance::new(desc);
 
+    let power_preference =
+      wgpu::PowerPreference::from_env().unwrap_or_else(default_power_preference);
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-      power_preference: wgpu::PowerPreference::LowPower,
+      power_preference,
       compatible_surface: None,
       force_fallback_adapter: false,
       ..Default::default()
     }))
     .map_err(|_| RenderError::NoAdapter)?;
 
-    let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-      label: Some("kprompter_wgpu_device"),
-      required_features: wgpu::Features::empty(),
-      required_limits: limits,
-      experimental_features: wgpu::ExperimentalFeatures::disabled(),
-      memory_hints: wgpu::MemoryHints::MemoryUsage,
-      trace: wgpu::Trace::Off,
-    }))?;
+    let info = adapter.get_info();
+    tracing::info!(
+      adapter = %info.name,
+      backend = ?info.backend,
+      device_type = ?info.device_type,
+      driver = %info.driver,
+      "selected GPU adapter"
+    );
+
+    let (device, queue) = request_device_for_adapter(&adapter)?;
 
     Ok(Self {
       instance,
@@ -110,17 +117,117 @@ impl WgpuContext {
     phys_w: u32,
     phys_h: u32,
   ) -> Result<ConfiguredSurface, RenderError> {
+    Self::create_surface_on(
+      &self.instance,
+      &self.adapter,
+      &self.device,
+      raw_display,
+      raw_window,
+      phys_w,
+      phys_h,
+    )
+  }
+
+  /// Creates and configures a surface on the active adapter, falling back to another compatible
+  /// adapter if initial swapchain configuration fails (e.g. hybrid-GPU Wayland PRIME mismatch).
+  ///
+  /// Returns `(surface, adapter_switched)`. Only attempts adapter switching when `allow_adapter_switch`
+  /// is `true` (i.e. no other live surfaces share `self.device`).
+  pub fn create_surface_with_fallback(
+    &mut self,
+    raw_display: RawDisplayHandle,
+    raw_window: RawWindowHandle,
+    phys_w: u32,
+    phys_h: u32,
+    allow_adapter_switch: bool,
+  ) -> Result<(ConfiguredSurface, bool), RenderError> {
+    match self.create_surface(raw_display, raw_window, phys_w, phys_h) {
+      Ok(configured) => Ok((configured, false)),
+      Err(primary_err) if allow_adapter_switch => {
+        let failed_info = self.adapter.get_info();
+        tracing::warn!(
+          adapter = %failed_info.name,
+          backend = ?failed_info.backend,
+          error = %primary_err,
+          "surface configuration failed on primary GPU adapter; probing fallback adapters"
+        );
+
+        let backends =
+          wgpu::Backends::from_env().unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::GL);
+        let adapters = block_on(self.instance.enumerate_adapters(backends));
+        let mut order: Vec<usize> = (0..adapters.len()).collect();
+        order.sort_by_key(|&idx| {
+          let info = adapters[idx].get_info();
+          (adapter_priority_rank(info.backend, info.device_type), idx)
+        });
+
+        let mut last_err = primary_err;
+        for idx in order {
+          let candidate = &adapters[idx];
+          let cand_info = candidate.get_info();
+          if adapter_matches(&cand_info, &failed_info) {
+            continue;
+          }
+          let Ok((device, queue)) = request_device_for_adapter(candidate) else {
+            continue;
+          };
+          match Self::create_surface_on(
+            &self.instance,
+            candidate,
+            &device,
+            raw_display,
+            raw_window,
+            phys_w,
+            phys_h,
+          ) {
+            Ok(configured) => {
+              tracing::info!(
+                adapter = %cand_info.name,
+                backend = ?cand_info.backend,
+                device_type = ?cand_info.device_type,
+                driver = %cand_info.driver,
+                "switched to fallback GPU adapter for Wayland surface"
+              );
+              self.adapter = candidate.clone();
+              self.device = device;
+              self.queue = queue;
+              return Ok((configured, true));
+            }
+            Err(err) => {
+              tracing::warn!(
+                adapter = %cand_info.name,
+                backend = ?cand_info.backend,
+                error = %err,
+                "fallback GPU adapter failed surface configuration"
+              );
+              last_err = err;
+            }
+          }
+        }
+        Err(last_err)
+      }
+      Err(err) => Err(err),
+    }
+  }
+
+  fn create_surface_on(
+    instance: &wgpu::Instance,
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    raw_display: RawDisplayHandle,
+    raw_window: RawWindowHandle,
+    phys_w: u32,
+    phys_h: u32,
+  ) -> Result<ConfiguredSurface, RenderError> {
     // SAFETY: Caller guarantees raw Wayland display and window handles outlive ConfiguredSurface.
     let surface = unsafe {
-      self
-        .instance
-        .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-          raw_display_handle: Some(raw_display),
-          raw_window_handle: raw_window,
-        })
+      instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+        raw_display_handle: Some(raw_display),
+        raw_window_handle: raw_window,
+      })
     }?;
 
-    let caps = surface.get_capabilities(&self.adapter);
+    let caps = surface.get_capabilities(adapter);
     if caps.formats.is_empty() || caps.present_modes.is_empty() || caps.alpha_modes.is_empty() {
       return Err(RenderError::SurfaceUnsupported);
     }
@@ -140,7 +247,7 @@ impl WgpuContext {
       alpha_mode,
       view_formats: vec![],
     };
-    surface.configure(&self.device, &config);
+    configure_surface_checked(device, &surface, &config)?;
 
     Ok(ConfiguredSurface { surface, config })
   }
@@ -167,13 +274,77 @@ impl ConfiguredSurface {
     }
     self.config.width = phys_w;
     self.config.height = phys_h;
-    self.surface.configure(&ctx.device, &self.config);
+    if let Err(err) = configure_surface_checked(&ctx.device, &self.surface, &self.config) {
+      tracing::warn!("surface resize configure failed: {err}");
+    }
   }
 
   /// Re-applies the stored surface configuration (e.g. after `Outdated` or `Suboptimal`).
   pub fn reconfigure(&self, ctx: &WgpuContext) {
-    self.surface.configure(&ctx.device, &self.config);
+    if let Err(err) = configure_surface_checked(&ctx.device, &self.surface, &self.config) {
+      tracing::warn!("surface reconfigure failed: {err}");
+    }
   }
+}
+
+/// Preserves the Vulkan loader / `VK_LAYER_MESA_device_select` compositor-primary GPU order
+/// rather than forcing `IntegratedGpu` ahead of a compositor running on a discrete GPU.
+pub(crate) fn default_power_preference() -> wgpu::PowerPreference {
+  wgpu::PowerPreference::None
+}
+
+/// Priority rank for fallback adapter probing: hardware Vulkan (keeping native loader order) -> GL -> CPU.
+pub(crate) fn adapter_priority_rank(backend: wgpu::Backend, device_type: wgpu::DeviceType) -> u8 {
+  match (backend, device_type) {
+    (wgpu::Backend::Vulkan, wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu) => 0,
+    (wgpu::Backend::Vulkan, wgpu::DeviceType::Other | wgpu::DeviceType::VirtualGpu) => 1,
+    (wgpu::Backend::Gl, _) => 2,
+    (_, wgpu::DeviceType::Cpu) => 3,
+    _ => 4,
+  }
+}
+
+fn adapter_matches(a: &wgpu::AdapterInfo, b: &wgpu::AdapterInfo) -> bool {
+  a.backend == b.backend
+    && a.vendor == b.vendor
+    && a.device == b.device
+    && a.name == b.name
+    && a.device_pci_bus_id == b.device_pci_bus_id
+}
+
+fn request_device_for_adapter(
+  adapter: &wgpu::Adapter,
+) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
+  let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+  block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    label: Some("kprompter_wgpu_device"),
+    required_features: wgpu::Features::empty(),
+    required_limits: limits,
+    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+    memory_hints: wgpu::MemoryHints::MemoryUsage,
+    trace: wgpu::Trace::Off,
+  }))
+}
+
+fn configure_surface_checked(
+  device: &wgpu::Device,
+  surface: &wgpu::Surface<'_>,
+  config: &wgpu::SurfaceConfiguration,
+) -> Result<(), RenderError> {
+  let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+  let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+  let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+  surface.configure(device, config);
+
+  let val_err = block_on(validation_scope.pop());
+  let int_err = block_on(internal_scope.pop());
+  let oom_err = block_on(oom_scope.pop());
+
+  if let Some(err) = oom_err.or(int_err).or(val_err) {
+    return Err(RenderError::SurfaceConfigure(err.to_string()));
+  }
+  Ok(())
 }
 
 /// Selects a non-sRGB surface format when supported so `glyphon` and `egui-wgpu` share sRGB blending cleanly.
@@ -281,5 +452,25 @@ mod tests {
       wgpu::PresentMode::Fifo,
     ];
     assert_eq!(select_present_mode(&presents), wgpu::PresentMode::Fifo);
+  }
+
+  #[test]
+  fn default_power_preference_preserves_compositor_primary_gpu_order() {
+    assert_eq!(default_power_preference(), wgpu::PowerPreference::None);
+  }
+
+  #[test]
+  fn adapter_candidate_ordering_prefers_vulkan_hardware_in_loader_order_then_gl_then_cpu() {
+    let candidates = [
+      (wgpu::Backend::Gl, wgpu::DeviceType::Other),
+      (wgpu::Backend::Vulkan, wgpu::DeviceType::Cpu),
+      (wgpu::Backend::Vulkan, wgpu::DeviceType::DiscreteGpu),
+      (wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu),
+    ];
+    let mut indices: Vec<usize> = (0..candidates.len()).collect();
+    indices.sort_by_key(|&i| (adapter_priority_rank(candidates[i].0, candidates[i].1), i));
+    // Vulkan hardware adapters keep their native loader order (index 2 then 3),
+    // followed by GL (index 0) and software/CPU Vulkan (index 1).
+    assert_eq!(indices, vec![2, 3, 0, 1]);
   }
 }

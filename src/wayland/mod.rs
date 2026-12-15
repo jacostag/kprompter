@@ -1533,9 +1533,20 @@ impl WaylandApp {
     let (phys_w, phys_h) = self.scale.logical_to_physical(init_w, init_h);
     let raw_display = wayland_display_handle(&rt.conn);
     let raw_window = wayland_window_handle(shell.wl_surface());
-    let configured_surface = rt
-      .wgpu
-      .create_surface(raw_display, raw_window, phys_w, phys_h)?;
+    let allow_adapter_switch = rt.setup_window.is_none();
+    let (configured_surface, adapter_switched) = rt.wgpu.create_surface_with_fallback(
+      raw_display,
+      raw_window,
+      phys_w,
+      phys_h,
+      allow_adapter_switch,
+    )?;
+
+    if adapter_switched {
+      rt.overlay_renderer = None;
+      rt.overlay_hud = None;
+      rt.overlay_hud_format = None;
+    }
 
     let renderer_needs_init = rt
       .overlay_renderer
