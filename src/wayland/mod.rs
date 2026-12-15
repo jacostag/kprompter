@@ -421,10 +421,13 @@ pub struct WaylandApp {
   exit: bool,
   needs_relayout: bool,
   needs_redraw: bool,
+  pending_reanchor_token: Option<usize>,
   config_dirty: bool,
   last_tick: Instant,
   spring_settling_until: Option<Instant>,
   wayland: Option<WaylandRuntime>,
+  #[cfg(test)]
+  test_font_system: Option<glyphon::FontSystem>,
 }
 
 impl WaylandApp {
@@ -576,10 +579,13 @@ impl WaylandApp {
       exit: false,
       needs_relayout: true,
       needs_redraw: true,
+      pending_reanchor_token: None,
       config_dirty: false,
       last_tick: Instant::now(),
       spring_settling_until: None,
       wayland: Some(runtime),
+      #[cfg(test)]
+      test_font_system: None,
     };
 
     // Perform two roundtrips so `wl_output`/`zxdg_output_v1` info and `wl_seat` data devices settle.
@@ -763,6 +769,7 @@ impl WaylandApp {
         self.ensure_playback_timer();
       }
       UiAction::Reset { with_countdown } => {
+        self.pending_reanchor_token = None;
         self.playback.reset_to_top(with_countdown);
         self.last_tick = Instant::now();
         self.spring_settling_until = None;
@@ -869,6 +876,7 @@ impl WaylandApp {
     self.raw_script_text = text.clone();
     self.script_doc = parse_markdown(&text, self.config.blockquotes_are_cues);
     self.script_path = path.clone();
+    self.pending_reanchor_token = None;
     self.playback.reset_to_top(false);
     self.spring_settling_until = None;
     self.needs_relayout = true;
@@ -888,6 +896,75 @@ impl WaylandApp {
     }
   }
 
+  fn rebuild_doc_layout(&mut self, doc: &mut ScriptDocument) -> Option<f32> {
+    let logical_w = self.logical_size.0 as f32;
+    let scale = self.scale.scale_factor();
+    if let Some(rt) = &mut self.wayland
+      && let Some(renderer) = &mut rt.overlay_renderer
+    {
+      return Some(renderer.rebuild_layout(doc, &self.config, logical_w, scale));
+    }
+    #[cfg(test)]
+    if let Some(fs) = &mut self.test_font_system {
+      return Some(crate::render::overlay::shape_document_layout(
+        fs,
+        doc,
+        &self.config,
+        logical_w,
+      ));
+    }
+    None
+  }
+
+  fn relayout_if_needed(&mut self) {
+    if !self.needs_relayout {
+      return;
+    }
+    let mut doc = std::mem::take(&mut self.script_doc);
+    let height = self.rebuild_doc_layout(&mut doc);
+    self.script_doc = doc;
+    if let Some(new_height) = height {
+      self.content_height = new_height;
+      self.needs_relayout = false;
+      if let Some(anchor_tok) = self.pending_reanchor_token.take() {
+        let reading_line_y = self.reading_line_y();
+        self
+          .playback
+          .set_target_token(anchor_tok, &self.script_doc.tokens, reading_line_y);
+        self.mark_spring_settling();
+      }
+    }
+  }
+
+  fn replace_script_preserving_anchor(&mut self, text: String) {
+    let mut new_doc = parse_markdown(&text, self.config.blockquotes_are_cues);
+    let old_cursor = self
+      .pending_reanchor_token
+      .unwrap_or_else(|| self.playback.current_token_idx());
+    let new_cursor = reanchor_cursor(&self.script_doc, old_cursor, &new_doc);
+
+    let laid_out_height = self.rebuild_doc_layout(&mut new_doc);
+    let reading_line_y = self.reading_line_y();
+
+    self.raw_script_text = text;
+    self.script_doc = new_doc;
+
+    if let Some(new_height) = laid_out_height {
+      self.content_height = new_height;
+      self.needs_relayout = false;
+      self.pending_reanchor_token = None;
+      self
+        .playback
+        .set_target_token(new_cursor, &self.script_doc.tokens, reading_line_y);
+    } else {
+      self.needs_relayout = true;
+      self.pending_reanchor_token = Some(new_cursor);
+    }
+
+    self.mark_spring_settling();
+    self.needs_redraw = true;
+  }
+
   fn apply_script_edit(&mut self, text: String, save_to_disk: bool) {
     let mut status_msg = None;
     if save_to_disk {
@@ -903,19 +980,7 @@ impl WaylandApp {
       }
     }
 
-    let new_doc = parse_markdown(&text, self.config.blockquotes_are_cues);
-    let old_cursor = self.playback.current_token_idx();
-    let new_cursor = reanchor_cursor(&self.script_doc, old_cursor, &new_doc);
-    let reading_line_y = self.reading_line_y();
-
-    self.raw_script_text = text.clone();
-    self.script_doc = new_doc;
-    self.needs_relayout = true;
-    self.needs_redraw = true;
-    self
-      .playback
-      .set_target_token(new_cursor, &self.script_doc.tokens, reading_line_y);
-    self.mark_spring_settling();
+    self.replace_script_preserving_anchor(text.clone());
 
     if let Some(rt) = &mut self.wayland
       && let Some(setup) = &mut rt.setup_window
@@ -937,6 +1002,7 @@ impl WaylandApp {
     let output_changed = new_cfg.pinned_output != self.config.pinned_output;
     let cues_changed = new_cfg.blockquotes_are_cues != self.config.blockquotes_are_cues;
     let font_changed = new_cfg.font != self.config.font;
+    let theme_changed = new_cfg.theme != self.config.theme;
 
     self.playback.set_manual_wpm(new_cfg.playback.manual_wpm);
     self.playback.set_countdown(
@@ -949,16 +1015,8 @@ impl WaylandApp {
     self.needs_redraw = true;
 
     if cues_changed {
-      let new_doc = parse_markdown(&self.raw_script_text, self.config.blockquotes_are_cues);
-      let old_cursor = self.playback.current_token_idx();
-      let new_cursor = reanchor_cursor(&self.script_doc, old_cursor, &new_doc);
-      let reading_line_y = self.reading_line_y();
-      self.script_doc = new_doc;
-      self
-        .playback
-        .set_target_token(new_cursor, &self.script_doc.tokens, reading_line_y);
-      self.needs_relayout = true;
-    } else if font_changed {
+      self.replace_script_preserving_anchor(self.raw_script_text.clone());
+    } else if font_changed || theme_changed {
       self.needs_relayout = true;
     }
 
@@ -1077,10 +1135,13 @@ impl WaylandApp {
       exit: false,
       needs_relayout: true,
       needs_redraw: false,
+      pending_reanchor_token: None,
       config_dirty: false,
       last_tick: Instant::now(),
       spring_settling_until: None,
       wayland: None,
+      #[cfg(test)]
+      test_font_system: None,
     }
   }
 
@@ -1555,32 +1616,8 @@ impl WaylandApp {
       return;
     }
 
-    let mut new_doc = parse_markdown(&text, self.config.blockquotes_are_cues);
-    let logical_w = self.logical_size.0 as f32;
-    let scale = self.scale.scale_factor();
+    self.replace_script_preserving_anchor(text.clone());
 
-    let new_height = if let Some(rt) = &mut self.wayland
-      && let Some(renderer) = &mut rt.overlay_renderer
-    {
-      renderer.rebuild_layout(&mut new_doc, &self.config, logical_w, scale)
-    } else {
-      self.needs_relayout = true;
-      0.0
-    };
-
-    let old_cursor = self.playback.current_token_idx();
-    let new_cursor = reanchor_cursor(&self.script_doc, old_cursor, &new_doc);
-    let reading_line_y = self.reading_line_y();
-
-    self.raw_script_text = text.clone();
-    self.script_doc = new_doc;
-    self.content_height = new_height;
-    self.needs_relayout = false;
-    self
-      .playback
-      .set_target_token(new_cursor, &self.script_doc.tokens, reading_line_y);
-    self.mark_spring_settling();
-    self.needs_redraw = true;
     if let Some(rt) = &mut self.wayland
       && let Some(setup) = &mut rt.setup_window
     {
@@ -1813,17 +1850,7 @@ impl WaylandApp {
     let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
     self.last_tick = now;
 
-    if self.needs_relayout {
-      let logical_w = self.logical_size.0 as f32;
-      let scale = self.scale.scale_factor();
-      if let Some(rt) = &mut self.wayland
-        && let Some(renderer) = &mut rt.overlay_renderer
-      {
-        self.content_height =
-          renderer.rebuild_layout(&mut self.script_doc, &self.config, logical_w, scale);
-        self.needs_relayout = false;
-      }
-    }
+    self.relayout_if_needed();
 
     let reading_line_y = self.reading_line_y();
     let prev_scroll = self.playback.scroll_y();
@@ -2476,6 +2503,7 @@ impl WaylandApp {
           0.0
         };
         if dy_px.abs() > f32::EPSILON {
+          self.pending_reanchor_token = None;
           let reading_line_y = self.reading_line_y();
           self.playback.manual_scroll_delta(
             dy_px,
@@ -3847,5 +3875,201 @@ mod tests {
       select_dnd_offer_actions(DndAction::None, true),
       (DndAction::None, DndAction::None)
     );
+  }
+
+  #[test]
+  fn apply_updated_config_marks_relayout_on_theme_change() {
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    app.needs_relayout = false;
+    app.needs_redraw = false;
+
+    let mut updated = app.config().clone();
+    updated.theme = crate::config::ThemePreset::Light;
+    app.handle_ui_action(UiAction::UpdateConfig(updated));
+
+    assert_eq!(app.config().theme, crate::config::ThemePreset::Light);
+    assert!(
+      app.needs_relayout,
+      "changing theme must trigger glyphon text relayout so cached Attrs colors update"
+    );
+    assert!(app.needs_redraw);
+  }
+
+  fn setup_scrolled_app_with_script(
+    initial_md: &str,
+    with_font_system: bool,
+  ) -> (WaylandApp, String, f32) {
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    if with_font_system {
+      app.test_font_system = Some(glyphon::FontSystem::new());
+    }
+    app.load_script_text(initial_md.to_string(), None);
+
+    // Shape once using a local FontSystem if `with_font_system` is false, mimicking an overlay
+    // that was previously laid out and scrolled before being hidden.
+    if app.test_font_system.is_some() {
+      app.relayout_if_needed();
+    } else {
+      let mut fs = glyphon::FontSystem::new();
+      app.content_height = crate::render::overlay::shape_document_layout(
+        &mut fs,
+        &mut app.script_doc,
+        &app.config,
+        app.logical_size.0 as f32,
+      );
+      app.needs_relayout = false;
+    }
+
+    let anchor_idx = app
+      .script_doc
+      .tokens
+      .iter()
+      .position(|t| t.normalized == "anchor")
+      .expect("anchor token must exist");
+    let reading_line_y = app.reading_line_y();
+    app
+      .playback
+      .set_target_token(anchor_idx, &app.script_doc.tokens, reading_line_y);
+    for _ in 0..40 {
+      app.playback.tick(
+        0.05,
+        &app.script_doc.tokens,
+        reading_line_y,
+        app.content_height,
+      );
+    }
+    let initial_scroll = app.playback.scroll_y();
+    assert!(
+      initial_scroll > 40.0,
+      "expected scrolled test baseline > 40px, got {initial_scroll}"
+    );
+    let settled_word = app.script_doc.tokens[app.playback.current_token_idx()]
+      .normalized
+      .clone();
+    (app, settled_word, initial_scroll)
+  }
+
+  #[test]
+  fn script_edit_and_cues_toggle_preserve_scroll_with_active_layout() {
+    let initial = "# Section One\n\nOpening paragraph with plenty of words so it wraps across multiple lines comfortably inside the overlay.\n\nSecond paragraph adds even more vertical distance before the target line.\n\n> Quoted stage note here.\n\nThird paragraph brings us to the anchor marker word and continues onward.\n\nFourth paragraph trailing out at the bottom.\n";
+    let (mut app, settled_word, initial_scroll) = setup_scrolled_app_with_script(initial, true);
+    let old_idx = app.playback.current_token_idx();
+
+    let edited = format!("# Section Zero\n\nInserted intro line above the reader.\n\n{initial}");
+    app.handle_ui_action(UiAction::ApplyScriptEdit {
+      text: edited,
+      save_to_disk: false,
+    });
+
+    assert!(!app.needs_relayout);
+    assert_eq!(app.pending_reanchor_token, None);
+
+    let reading_line_y = app.reading_line_y();
+    for _ in 0..20 {
+      app.playback.tick(
+        0.05,
+        &app.script_doc.tokens,
+        reading_line_y,
+        app.content_height,
+      );
+    }
+    let after_edit_scroll = app.playback.scroll_y();
+    assert!(
+      after_edit_scroll > initial_scroll,
+      "inserting lines above anchor should advance scroll ({after_edit_scroll} > {initial_scroll}), not snap to 0"
+    );
+    let expected_anchor = app
+      .script_doc
+      .tokens
+      .iter()
+      .position(|t| t.normalized == settled_word)
+      .unwrap();
+    assert!(expected_anchor > old_idx);
+    assert_eq!(app.playback.current_token_idx(), expected_anchor);
+
+    let mut cues_cfg = app.config().clone();
+    cues_cfg.blockquotes_are_cues = true;
+    app.handle_ui_action(UiAction::UpdateConfig(cues_cfg));
+    assert!(!app.needs_relayout);
+    assert_eq!(app.pending_reanchor_token, None);
+
+    for _ in 0..20 {
+      app.playback.tick(
+        0.05,
+        &app.script_doc.tokens,
+        reading_line_y,
+        app.content_height,
+      );
+    }
+    assert!(
+      app.playback.scroll_y() > 40.0,
+      "toggling blockquotes_are_cues must preserve scroll position, got {}",
+      app.playback.scroll_y()
+    );
+  }
+
+  #[test]
+  fn script_edit_and_cues_toggle_defer_reanchor_when_overlay_hidden() {
+    let initial = "# Section One\n\nOpening paragraph with plenty of words so it wraps across multiple lines comfortably inside the overlay.\n\nSecond paragraph adds even more vertical distance before the target line.\n\n> Quoted stage note here.\n\nThird paragraph brings us to the anchor marker word and continues onward.\n\nFourth paragraph trailing out at the bottom.\n";
+    let (mut app, settled_word, initial_scroll) = setup_scrolled_app_with_script(initial, false);
+    let old_idx = app.playback.current_token_idx();
+
+    let edited = format!("# Section Zero\n\nInserted intro line above the reader.\n\n{initial}");
+    app.handle_ui_action(UiAction::ApplyScriptEdit {
+      text: edited,
+      save_to_disk: false,
+    });
+
+    let expected_after_edit = app
+      .script_doc
+      .tokens
+      .iter()
+      .position(|t| t.normalized == settled_word)
+      .unwrap();
+    assert!(expected_after_edit > old_idx);
+    assert!(app.needs_relayout);
+    assert_eq!(app.pending_reanchor_token, Some(expected_after_edit));
+    assert!(
+      (app.playback.scroll_y() - initial_scroll).abs() < 1e-4,
+      "hidden edit must not snap scroll_y before relayout"
+    );
+
+    let mut cues_cfg = app.config().clone();
+    cues_cfg.blockquotes_are_cues = true;
+    app.handle_ui_action(UiAction::UpdateConfig(cues_cfg));
+    let expected_after_cues = app
+      .script_doc
+      .tokens
+      .iter()
+      .position(|t| t.normalized == settled_word)
+      .unwrap();
+    assert!(app.needs_relayout);
+    assert_eq!(app.pending_reanchor_token, Some(expected_after_cues));
+    assert!(
+      (app.playback.scroll_y() - initial_scroll).abs() < 1e-4,
+      "hidden cues toggle must not snap scroll_y before relayout"
+    );
+
+    // Simulate overlay becoming visible again and running its first relayout pass.
+    app.test_font_system = Some(glyphon::FontSystem::new());
+    app.relayout_if_needed();
+    assert!(!app.needs_relayout);
+    assert_eq!(app.pending_reanchor_token, None);
+
+    let reading_line_y = app.reading_line_y();
+    for _ in 0..20 {
+      app.playback.tick(
+        0.05,
+        &app.script_doc.tokens,
+        reading_line_y,
+        app.content_height,
+      );
+    }
+    assert!(
+      app.playback.scroll_y() > initial_scroll,
+      "deferred re-anchor must spring toward inserted-line offset ({} > {initial_scroll})",
+      app.playback.scroll_y()
+    );
+    assert_eq!(app.playback.current_token_idx(), expected_after_cues);
   }
 }
