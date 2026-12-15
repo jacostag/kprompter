@@ -594,6 +594,27 @@ mod tests {
   }
 
   #[test]
+  fn egui_default_fonts_provide_proportional_and_monospace_glyphs() {
+    let fonts = egui::FontDefinitions::default();
+    assert!(
+      !fonts.font_data.is_empty(),
+      "egui default fonts must be enabled so HUD and Setup text render visibly"
+    );
+    assert!(
+      fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .is_some_and(|f| !f.is_empty())
+    );
+    assert!(
+      fonts
+        .families
+        .get(&egui::FontFamily::Monospace)
+        .is_some_and(|f| !f.is_empty())
+    );
+  }
+
+  #[test]
   fn egui_bridge_paints_offscreen_when_gpu_available() {
     let Ok(ctx) = WgpuContext::new() else {
       return;

@@ -11,7 +11,7 @@ calloop = "0.14"
 clap = { version = "4.6", features = ["derive"] }
 cosmic-text = "0.19"
 directories = "6.0"
-egui = "0.38"
+egui = { version = "0.38", features = ["default_fonts"] }
 egui-wgpu = { version = "0.38", default-features = false }
 glyphon = "0.12"
 ksni = { version = "0.3", default-features = false, features = ["async-io"] }
