@@ -52,6 +52,11 @@ impl InputRegionState {
     self.hud_visible
   }
 
+  /// Resets transient pointer-hover HUD visibility (e.g., when the overlay surface is destroyed).
+  pub fn reset_hover(&mut self) {
+    self.hud_visible = false;
+  }
+
   /// Computes the top-right corner pill rectangle clamped inside `(surface_w, surface_h)`.
   pub fn corner_pill_rect(surface_w: i32, surface_h: i32) -> RectI32 {
     let sw = surface_w.max(0);

@@ -228,3 +228,22 @@ fn zero_configure_falls_back_to_saved_geometry_and_fractional_scale_rounds_clean
   assert!((default_scale.scale_factor() - 1.0).abs() < 1e-4);
   assert_eq!(default_scale.logical_to_physical(780, 260), (780, 260));
 }
+
+#[test]
+fn reset_hover_clears_hud_visibility_without_changing_click_through_mode() {
+  let mut click_through = InputRegionState::new(true);
+  let pill = InputRegionState::corner_pill_rect(780, 260);
+  let _ = click_through.on_pointer_enter((pill.x + 2) as f64, (pill.y + 2) as f64, 780, 260);
+  assert!(click_through.hud_visible());
+  click_through.reset_hover();
+  assert!(!click_through.hud_visible());
+  assert!(click_through.is_click_through());
+  assert_eq!(click_through.active_rects(780, 260), vec![pill]);
+
+  let mut interactive = InputRegionState::new(false);
+  let _ = interactive.on_pointer_enter(100.0, 100.0, 780, 260);
+  assert!(interactive.hud_visible());
+  interactive.reset_hover();
+  assert!(!interactive.hud_visible());
+  assert!(!interactive.is_click_through());
+}

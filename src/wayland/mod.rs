@@ -89,6 +89,7 @@ const TIMER_INTERVAL: Duration = Duration::from_millis(33);
 const SPRING_SETTLE_DURATION: Duration = Duration::from_millis(750);
 const OCCLUDED_FRAME_TIMEOUT: Duration = Duration::from_millis(60);
 const LAYER_CLOSED_GRACE_PERIOD: Duration = Duration::from_millis(150);
+const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// Summary metadata for a connected Wayland `wl_output` used for monitor pinning and Setup UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,7 +306,7 @@ enum UiAsyncEvent {
 /// Drops `ConfiguredSurface` and `EguiSurfaceBridge` strictly before its underlying `Window` (`wl_surface`).
 pub struct SetupWindow {
   // GPU swapchain and egui renderer MUST drop before protocol add-ons and `window` (`wl_surface`).
-  gpu_surface: ConfiguredSurface,
+  gpu_surface: Option<ConfiguredSurface>,
   bridge: EguiSurfaceBridge,
   viewport: Option<OwnedViewport>,
   fractional_scale: Option<OwnedFractionalScale>,
@@ -365,6 +366,7 @@ struct WaylandRuntime {
   action_tx: Sender<UiAction>,
   async_tx: Sender<UiAsyncEvent>,
   playback_timer_armed: bool,
+  config_save_timer_armed: bool,
 
   // Bound Wayland globals & SCTK state trackers.
   registry_state: RegistryState,
@@ -426,11 +428,16 @@ pub struct WaylandApp {
   needs_redraw: bool,
   pending_reanchor_token: Option<usize>,
   config_dirty: bool,
+  config_save_after: Option<Instant>,
   last_tick: Instant,
   spring_settling_until: Option<Instant>,
   wayland: Option<WaylandRuntime>,
   #[cfg(test)]
   test_font_system: Option<glyphon::FontSystem>,
+  #[cfg(test)]
+  test_config_path: Option<PathBuf>,
+  #[cfg(test)]
+  test_xdg_shell_available: Option<bool>,
 }
 
 impl WaylandApp {
@@ -531,6 +538,7 @@ impl WaylandApp {
       action_tx,
       async_tx,
       playback_timer_armed: false,
+      config_save_timer_armed: false,
       registry_state,
       compositor,
       output_state,
@@ -586,11 +594,16 @@ impl WaylandApp {
       needs_redraw: true,
       pending_reanchor_token: None,
       config_dirty: false,
+      config_save_after: None,
       last_tick: Instant::now(),
       spring_settling_until: None,
       wayland: Some(runtime),
       #[cfg(test)]
       test_font_system: None,
+      #[cfg(test)]
+      test_config_path: None,
+      #[cfg(test)]
+      test_xdg_shell_available: None,
     };
 
     // Perform two roundtrips so `wl_output`/`zxdg_output_v1` info and `wl_seat` data devices settle.
@@ -649,9 +662,7 @@ impl WaylandApp {
       rt.tray = None;
     }
 
-    if app.config_dirty {
-      app.persist_config();
-    }
+    app.flush_config_if_dirty();
 
     Ok(())
   }
@@ -726,7 +737,7 @@ impl WaylandApp {
   /// Recreates the overlay surface on `mode` (`LayerShell` vs `XdgToplevel`) without losing script or scroll state.
   pub fn switch_shell_mode(&mut self, mode: ShellMode) {
     self.config.shell_mode = mode;
-    self.config_dirty = true;
+    self.schedule_debounced_config_save(Instant::now());
     self.drag.end();
     if self.wayland.is_some() && self.overlay_visible {
       self.destroy_overlay_surface();
@@ -819,7 +830,7 @@ impl WaylandApp {
       UiAction::AdjustWpm(delta) => {
         self.playback.adjust_wpm(delta);
         self.config.playback.manual_wpm = self.playback.manual_wpm();
-        self.config_dirty = true;
+        self.schedule_debounced_config_save(Instant::now());
         self.needs_redraw = true;
         self.sync_setup_draft_config();
       }
@@ -840,6 +851,7 @@ impl WaylandApp {
         self.exit = true;
         self.close_setup_window();
         self.destroy_overlay_surface();
+        self.flush_config_if_dirty();
         if let Some(rt) = &mut self.wayland {
           rt.tray = None;
         }
@@ -895,6 +907,10 @@ impl WaylandApp {
       self.exit = true;
     }
     if self.wayland.is_none() {
+      if !visible {
+        self.drag.end();
+        self.destroy_overlay_surface();
+      }
       return;
     }
     if visible {
@@ -920,7 +936,7 @@ impl WaylandApp {
   /// Updates the pinned output name and switches the `LayerSurface` to that monitor when active.
   pub fn set_pinned_output(&mut self, output_name: Option<String>) {
     self.config.pinned_output = output_name;
-    self.config_dirty = true;
+    self.schedule_debounced_config_save(Instant::now());
     self.maybe_rebind_pinned_output();
   }
 
@@ -1081,9 +1097,7 @@ impl WaylandApp {
     }
 
     self.sync_setup_draft_config();
-    if self.wayland.is_some() {
-      self.persist_config();
-    }
+    self.schedule_debounced_config_save(Instant::now());
   }
 
   fn sync_setup_draft_config(&mut self) {
@@ -1148,9 +1162,81 @@ impl WaylandApp {
     }
   }
 
+  fn schedule_debounced_config_save(&mut self, now: Instant) {
+    self.config_dirty = true;
+    self.config_save_after = Some(now + CONFIG_SAVE_DEBOUNCE);
+    self.ensure_config_save_timer();
+  }
+
+  fn flush_config_if_dirty(&mut self) {
+    self.config_save_after = None;
+    if self.config_dirty {
+      self.persist_config();
+    }
+  }
+
+  fn poll_debounced_config_save(&mut self, now: Instant) -> bool {
+    let Some(deadline) = self.config_save_after else {
+      return false;
+    };
+    if now < deadline {
+      return false;
+    }
+    self.flush_config_if_dirty();
+    true
+  }
+
+  fn ensure_config_save_timer(&mut self) {
+    let Some(deadline) = self.config_save_after else {
+      return;
+    };
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    if rt.config_save_timer_armed {
+      return;
+    }
+    let timer = Timer::from_deadline(deadline);
+    if rt
+      .loop_handle
+      .insert_source(timer, |_, _, app| app.on_config_save_timer())
+      .is_ok()
+    {
+      rt.config_save_timer_armed = true;
+    }
+  }
+
+  fn on_config_save_timer(&mut self) -> TimeoutAction {
+    let now = Instant::now();
+    if let Some(deadline) = self.config_save_after {
+      if now < deadline {
+        return TimeoutAction::ToInstant(deadline);
+      }
+      self.flush_config_if_dirty();
+    }
+    if let Some(rt) = &mut self.wayland {
+      rt.config_save_timer_armed = false;
+    }
+    TimeoutAction::Drop
+  }
+
   /// Persists the current configuration to `AppConfig::default_path()`.
   pub fn persist_config(&mut self) {
+    #[cfg(test)]
+    let path = if let Some(path) = &self.test_config_path {
+      path.clone()
+    } else if self.wayland.is_none() {
+      // Headless unit tests without an explicit test config path avoid touching user config.
+      self.config_dirty = false;
+      self.config_save_after = None;
+      return;
+    } else {
+      AppConfig::default_path()
+    };
+    #[cfg(not(test))]
     let path = AppConfig::default_path();
+
+    self.config_save_after = None;
     if let Err(err) = self.config.save(&path) {
       tracing::warn!("failed to save config to {}: {err}", path.display());
     } else {
@@ -1191,17 +1277,32 @@ impl WaylandApp {
       needs_redraw: false,
       pending_reanchor_token: None,
       config_dirty: false,
+      config_save_after: None,
       last_tick: Instant::now(),
       spring_settling_until: None,
       wayland: None,
       #[cfg(test)]
       test_font_system: None,
+      #[cfg(test)]
+      test_config_path: None,
+      #[cfg(test)]
+      test_xdg_shell_available: None,
     }
   }
 
   #[cfg(test)]
   pub(crate) fn set_has_tray_for_test(&mut self, has_tray: bool) {
     self.has_tray = has_tray;
+  }
+
+  #[cfg(test)]
+  pub(crate) fn set_config_path_for_test(&mut self, path: PathBuf) {
+    self.test_config_path = Some(path);
+  }
+
+  #[cfg(test)]
+  pub(crate) fn set_xdg_shell_available_for_test(&mut self, available: bool) {
+    self.test_xdg_shell_available = Some(available);
   }
 
   fn sync_tray(&mut self) {
@@ -1479,6 +1580,10 @@ impl WaylandApp {
   }
 
   fn destroy_overlay_surface(&mut self) {
+    self.keyboard_focus = false;
+    self.hud_pointer_captured = false;
+    self.input_region.reset_hover();
+
     let Some(rt) = &mut self.wayland else {
       return;
     };
@@ -1498,13 +1603,36 @@ impl WaylandApp {
     rt.resize_awaiting_configure = false;
     rt.xdg_was_resizing = false;
     rt.render_retry_after = None;
-    self.keyboard_focus = false;
-    self.hud_pointer_captured = false;
+  }
+
+  fn prepare_open_setup(&mut self, has_xdg_shell: bool) -> bool {
+    if !has_xdg_shell {
+      tracing::warn!("xdg-shell unavailable; cannot open Setup window");
+      self.setup_open = false;
+      return false;
+    }
+    self.setup_open = true;
+    self.needs_redraw = true;
+    true
   }
 
   fn open_setup_window(&mut self) {
-    self.setup_open = true;
-    self.needs_redraw = true;
+    let has_xdg_shell = match &self.wayland {
+      Some(rt) => rt.xdg_shell.is_some(),
+      None => {
+        #[cfg(test)]
+        {
+          self.test_xdg_shell_available.unwrap_or(true)
+        }
+        #[cfg(not(test))]
+        {
+          true
+        }
+      }
+    };
+    if !self.prepare_open_setup(has_xdg_shell) {
+      return;
+    }
 
     let Some(rt) = &mut self.wayland else {
       return;
@@ -1513,10 +1641,7 @@ impl WaylandApp {
       setup.needs_redraw = true;
       return;
     }
-    let Some(xdg_shell) = &rt.xdg_shell else {
-      tracing::warn!("xdg-shell unavailable; cannot open Setup window");
-      return;
-    };
+    let xdg_shell = rt.xdg_shell.as_ref().expect("xdg_shell checked present");
 
     rt.surface_serial = rt.surface_serial.wrapping_add(1);
     let scale_tag = rt.surface_serial;
@@ -1563,7 +1688,7 @@ impl WaylandApp {
     window.commit();
 
     rt.setup_window = Some(SetupWindow {
-      gpu_surface,
+      gpu_surface: Some(gpu_surface),
       bridge,
       viewport,
       fractional_scale,
@@ -1594,6 +1719,7 @@ impl WaylandApp {
       // Setting `setup_window = None` drops `ConfiguredSurface` + `EguiSurfaceBridge` before `Window`.
       rt.setup_window = None;
     }
+    self.flush_config_if_dirty();
     if !self.overlay_visible && !self.has_tray {
       self.exit = true;
     }
@@ -1873,6 +1999,8 @@ impl WaylandApp {
       self.render_setup_window();
     }
 
+    self.poll_debounced_config_save(now);
+    self.ensure_config_save_timer();
     self.ensure_playback_timer();
     self.sync_tray();
   }
@@ -2123,7 +2251,34 @@ impl WaylandApp {
       if !setup.configured {
         return;
       }
-      let (phys_w, phys_h) = setup.gpu_surface.size();
+      if setup.gpu_surface.is_none() {
+        let (phys_w, phys_h) = setup
+          .scale
+          .logical_to_physical(setup.logical_size.0, setup.logical_size.1);
+        let raw_display = wayland_display_handle(&rt.conn);
+        let raw_window = wayland_window_handle(setup.window.wl_surface());
+        match rt
+          .wgpu
+          .create_surface(raw_display, raw_window, phys_w, phys_h)
+        {
+          Ok(recreated) => {
+            setup.gpu_surface = Some(recreated);
+          }
+          Err(err) => {
+            tracing::warn!("failed to recreate wgpu Setup window surface: {err}");
+            setup.frame_pending = false;
+            setup.render_retry_after = Some(now + TIMER_INTERVAL);
+            setup.needs_redraw = true;
+            return;
+          }
+        }
+      }
+
+      let gpu_surface = setup
+        .gpu_surface
+        .as_ref()
+        .expect("setup gpu_surface ensured present");
+      let (phys_w, phys_h) = gpu_surface.size();
       if phys_w == 0 || phys_h == 0 {
         return;
       }
@@ -2134,7 +2289,7 @@ impl WaylandApp {
           .set_destination(setup.logical_size.0 as i32, setup.logical_size.1 as i32);
       }
 
-      let frame = match setup.gpu_surface.surface.get_current_texture() {
+      let frame = match gpu_surface.surface.get_current_texture() {
         wgpu::CurrentSurfaceTexture::Success(frame)
         | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
         wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -2144,7 +2299,7 @@ impl WaylandApp {
           return;
         }
         wgpu::CurrentSurfaceTexture::Outdated => {
-          setup.gpu_surface.reconfigure(&rt.wgpu);
+          gpu_surface.reconfigure(&rt.wgpu);
           setup.frame_pending = false;
           setup.render_retry_after = Some(now + TIMER_INTERVAL);
           setup.needs_redraw = true;
@@ -2154,11 +2309,13 @@ impl WaylandApp {
           tracing::warn!("wgpu Setup window surface lost; recreating");
           let raw_display = wayland_display_handle(&rt.conn);
           let raw_window = wayland_window_handle(setup.window.wl_surface());
+          // Drop the old `ConfiguredSurface` before creating a replacement on the same `wl_surface`.
+          setup.gpu_surface = None;
           if let Ok(recreated) = rt
             .wgpu
             .create_surface(raw_display, raw_window, phys_w, phys_h)
           {
-            setup.gpu_surface = recreated;
+            setup.gpu_surface = Some(recreated);
           }
           setup.frame_pending = false;
           setup.render_retry_after = Some(now + TIMER_INTERVAL);
@@ -2267,7 +2424,9 @@ impl WaylandApp {
     let (phys_w, phys_h) = setup
       .scale
       .logical_to_physical(setup.logical_size.0, setup.logical_size.1);
-    setup.gpu_surface.resize(&rt.wgpu, phys_w, phys_h);
+    if let Some(surface) = &mut setup.gpu_surface {
+      surface.resize(&rt.wgpu, phys_w, phys_h);
+    }
     if let Some(viewport) = &setup.viewport {
       viewport
         .0
@@ -2293,10 +2452,47 @@ impl WaylandApp {
     }
   }
 
-  fn update_pointer_cursor(&mut self, pointer: &wl_pointer::WlPointer, pos: (f64, f64)) {
+  fn is_pointer_in_hud(&self, x: f64, y: f64) -> bool {
     let (sw, sh) = (self.logical_size.0 as i32, self.logical_size.1 as i32);
-    let in_hud = self.input_region.hud_visible()
-      && InputRegionState::hud_strip_rect(sw, sh).contains(pos.0, pos.1);
+    self.input_region.hud_visible() && InputRegionState::hud_strip_rect(sw, sh).contains(x, y)
+  }
+
+  fn apply_hud_region_transition(&mut self, prev_hud: bool, rects: Option<Vec<RectI32>>) {
+    if let Some(rects) = rects {
+      self.apply_input_region(&rects);
+      self.sync_layer_interactivity();
+      self.needs_redraw = true;
+    } else if self.input_region.hud_visible() != prev_hud {
+      self.needs_redraw = true;
+    }
+  }
+
+  fn update_hud_hover_on_motion(&mut self, x: f64, y: f64) {
+    if self.hud_pointer_captured {
+      return;
+    }
+    let (sw, sh) = (self.logical_size.0 as i32, self.logical_size.1 as i32);
+    let prev_hud = self.input_region.hud_visible();
+    let rects = self.input_region.on_pointer_motion(x, y, sw, sh);
+    self.apply_hud_region_transition(prev_hud, rects);
+  }
+
+  fn release_hud_pointer_capture(&mut self, x: f64, y: f64) {
+    if !self.hud_pointer_captured {
+      return;
+    }
+    self.hud_pointer_captured = false;
+    self.update_hud_hover_on_motion(x, y);
+    if !self.input_region.hud_visible()
+      && let Some(rt) = &self.wayland
+      && let Some(hud) = &rt.overlay_hud
+    {
+      hud.borrow_mut().push_pointer_gone();
+    }
+  }
+
+  fn update_pointer_cursor(&mut self, pointer: &wl_pointer::WlPointer, pos: (f64, f64)) {
+    let in_hud = self.is_pointer_in_hud(pos.0, pos.1);
 
     let icon = if self.drag.is_active() {
       CursorIcon::Grabbing
@@ -2412,17 +2608,10 @@ impl WaylandApp {
     match event.kind {
       PointerEventKind::Enter { .. } => {
         let prev_hud = self.input_region.hud_visible();
-        if let Some(rects) =
-          self
-            .input_region
-            .on_pointer_enter(event.position.0, event.position.1, sw, sh)
-        {
-          self.apply_input_region(&rects);
-          self.sync_layer_interactivity();
-          self.needs_redraw = true;
-        } else if self.input_region.hud_visible() != prev_hud {
-          self.needs_redraw = true;
-        }
+        let rects = self
+          .input_region
+          .on_pointer_enter(event.position.0, event.position.1, sw, sh);
+        self.apply_hud_region_transition(prev_hud, rects);
         if self.input_region.hud_visible() {
           self.ensure_overlay_hud_ready();
           if let Some(rt) = &self.wayland
@@ -2439,13 +2628,8 @@ impl WaylandApp {
       }
       PointerEventKind::Leave { .. } => {
         let prev_hud = self.input_region.hud_visible();
-        if let Some(rects) = self.input_region.on_pointer_leave(sw, sh) {
-          self.apply_input_region(&rects);
-          self.sync_layer_interactivity();
-          self.needs_redraw = true;
-        } else if self.input_region.hud_visible() != prev_hud {
-          self.needs_redraw = true;
-        }
+        let rects = self.input_region.on_pointer_leave(sw, sh);
+        self.apply_hud_region_transition(prev_hud, rects);
         if let Some(rt) = &mut self.wayland {
           rt.current_cursor = None;
           if let Some(hud) = &rt.overlay_hud {
@@ -2463,18 +2647,7 @@ impl WaylandApp {
             .on_motion((event.position.0 + shift.0, event.position.1 + shift.1));
           self.needs_redraw = true;
         } else {
-          let prev_hud = self.input_region.hud_visible();
-          if let Some(rects) =
-            self
-              .input_region
-              .on_pointer_motion(event.position.0, event.position.1, sw, sh)
-          {
-            self.apply_input_region(&rects);
-            self.sync_layer_interactivity();
-            self.needs_redraw = true;
-          } else if self.input_region.hud_visible() != prev_hud {
-            self.needs_redraw = true;
-          }
+          self.update_hud_hover_on_motion(event.position.0, event.position.1);
           if self.input_region.hud_visible() {
             self.ensure_overlay_hud_ready();
             if let Some(rt) = &self.wayland
@@ -2488,17 +2661,7 @@ impl WaylandApp {
         }
       }
       PointerEventKind::Press { button, serial, .. } => {
-        let in_hud = self.input_region.hud_visible()
-          && InputRegionState::hud_strip_rect(sw, sh).contains(event.position.0, event.position.1);
-        let egui_wants = self
-          .wayland
-          .as_ref()
-          .and_then(|rt| rt.overlay_hud.as_ref())
-          .is_some_and(|hud| {
-            let ctx = hud.borrow().egui_context().clone();
-            ctx.is_pointer_over_egui() || ctx.egui_wants_pointer_input()
-          });
-        if self.input_region.hud_visible() && (in_hud || egui_wants) {
+        if self.is_pointer_in_hud(event.position.0, event.position.1) {
           if let Some(btn) = sctk_button_to_egui(button) {
             self.ensure_overlay_hud_ready();
             if let Some(rt) = &self.wayland
@@ -2553,7 +2716,7 @@ impl WaylandApp {
           self.drag.end();
           self.update_pointer_cursor(pointer, event.position);
           if self.config_dirty {
-            self.persist_config();
+            self.flush_config_if_dirty();
           }
           return;
         }
@@ -2569,7 +2732,8 @@ impl WaylandApp {
           self.needs_redraw = true;
         }
         if button == BTN_LEFT {
-          self.hud_pointer_captured = false;
+          self.release_hud_pointer_capture(event.position.0, event.position.1);
+          self.update_pointer_cursor(pointer, event.position);
         }
       }
       PointerEventKind::Axis { vertical, .. } => {
@@ -3124,7 +3288,7 @@ impl WindowHandler for WaylandApp {
     }
 
     if was_resizing && !is_resizing && self.config_dirty {
-      self.persist_config();
+      self.flush_config_if_dirty();
     }
 
     if first_configure || size_changed {
@@ -4148,5 +4312,184 @@ mod tests {
       app.playback.scroll_y()
     );
     assert_eq!(app.playback.current_token_idx(), expected_after_cues);
+  }
+
+  #[test]
+  fn destroy_overlay_surface_resets_hud_hover_focus_and_capture() {
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    app.handle_ui_action(UiAction::ToggleClickThrough);
+    let pill =
+      InputRegionState::corner_pill_rect(app.logical_size.0 as i32, app.logical_size.1 as i32);
+    let _ = app.input_region.on_pointer_enter(
+      (pill.x + 2) as f64,
+      (pill.y + 2) as f64,
+      app.logical_size.0 as i32,
+      app.logical_size.1 as i32,
+    );
+    app.keyboard_focus = true;
+    app.hud_pointer_captured = true;
+    assert!(app.input_region_state().hud_visible());
+
+    app.destroy_overlay_surface();
+    assert!(!app.input_region_state().hud_visible());
+    assert!(!app.keyboard_focus);
+    assert!(!app.hud_pointer_captured);
+    assert!(app.input_region_state().is_click_through());
+
+    // Hiding the overlay in interactive mode also resets hover without a pointer Leave event.
+    let mut interactive = WaylandApp::new_for_test(AppConfig::default());
+    interactive.set_has_tray_for_test(true);
+    let _ = interactive.input_region.on_pointer_enter(
+      50.0,
+      20.0,
+      interactive.logical_size.0 as i32,
+      interactive.logical_size.1 as i32,
+    );
+    assert!(interactive.input_region_state().hud_visible());
+    interactive.set_overlay_visible(false);
+    assert!(!interactive.input_region_state().hud_visible());
+  }
+
+  #[test]
+  fn click_through_hud_stays_open_mid_press_and_reconciles_on_release() {
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    app.handle_ui_action(UiAction::ToggleClickThrough);
+    let (sw, sh) = (app.logical_size.0 as i32, app.logical_size.1 as i32);
+    let pill = InputRegionState::corner_pill_rect(sw, sh);
+    let _ = app
+      .input_region
+      .on_pointer_enter((pill.x + 2) as f64, (pill.y + 2) as f64, sw, sh);
+    assert!(app.input_region_state().hud_visible());
+    assert!(app.is_pointer_in_hud((pill.x + 2) as f64, (pill.y + 2) as f64));
+
+    // Clicking inside HUD captures BTN_LEFT; dragging below the HUD strip mid-press must NOT collapse it.
+    app.hud_pointer_captured = true;
+    app.update_hud_hover_on_motion(200.0, 90.0);
+    assert!(
+      app.input_region_state().hud_visible(),
+      "HUD must remain visible while pointer is captured during press"
+    );
+
+    // Releasing BTN_LEFT while still inside the HUD keeps it visible.
+    app.release_hud_pointer_capture(200.0, 20.0);
+    assert!(!app.hud_pointer_captured);
+    assert!(app.input_region_state().hud_visible());
+
+    // Releasing BTN_LEFT outside the HUD collapses it back to the corner pill.
+    app.hud_pointer_captured = true;
+    app.release_hud_pointer_capture(200.0, 90.0);
+    assert!(!app.hud_pointer_captured);
+    assert!(!app.input_region_state().hud_visible());
+  }
+
+  #[test]
+  fn overlay_press_routing_ignores_area_below_hud_strip() {
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    let (sw, sh) = (app.logical_size.0 as i32, app.logical_size.1 as i32);
+    let _ = app.input_region.on_pointer_enter(200.0, 100.0, sw, sh);
+    assert!(app.input_region_state().hud_visible());
+
+    assert!(app.is_pointer_in_hud(200.0, 20.0));
+    assert!(!app.is_pointer_in_hud(200.0, f64::from(InputRegionState::HUD_HEIGHT)));
+    assert!(!app.is_pointer_in_hud(200.0, 80.0));
+
+    app.input_region.reset_hover();
+    assert!(!app.is_pointer_in_hud(200.0, 20.0));
+  }
+
+  #[test]
+  fn open_setup_window_resets_setup_open_when_xdg_shell_missing() {
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    app.set_xdg_shell_available_for_test(false);
+    app.needs_redraw = false;
+
+    app.handle_ui_action(UiAction::OpenSetup);
+    assert!(!app.is_setup_open());
+    assert!(!app.needs_redraw);
+
+    // Even if `--setup` pre-seeded `setup_open = true`, failing `xdg_shell` resets it cleanly.
+    app.setup_open = true;
+    app.open_setup_window();
+    assert!(!app.is_setup_open());
+  }
+
+  #[test]
+  fn debounced_config_save_defers_during_drags_and_flushes_on_deadline_close_and_quit() {
+    struct TempConfigGuard(PathBuf);
+    impl Drop for TempConfigGuard {
+      fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+      }
+    }
+
+    let unique = format!(
+      "kprompter-test-config-{}-{:?}.toml",
+      std::process::id(),
+      std::thread::current().id()
+    );
+    let cfg_path = std::env::temp_dir().join(unique);
+    let _guard = TempConfigGuard(cfg_path.clone());
+    let _ = std::fs::remove_file(&cfg_path);
+
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    app.set_config_path_for_test(cfg_path.clone());
+
+    // Dragging Setup sliders updates in-memory config and schedules a debounced save without disk I/O.
+    let mut cfg1 = app.config().clone();
+    cfg1.background_opacity = 0.52;
+    app.handle_ui_action(UiAction::UpdateConfig(cfg1));
+    assert!(
+      !cfg_path.exists(),
+      "UpdateConfig must not write synchronously"
+    );
+    assert!(app.config_dirty);
+    let first_deadline = app
+      .config_save_after
+      .expect("debounced deadline must be scheduled");
+
+    let mut cfg2 = app.config().clone();
+    cfg2.background_opacity = 0.61;
+    app.handle_ui_action(UiAction::UpdateConfig(cfg2));
+    assert!(!cfg_path.exists());
+    let second_deadline = app
+      .config_save_after
+      .expect("debounced deadline must remain armed");
+    assert!(second_deadline >= first_deadline);
+
+    // Polling before the deadline does not flush.
+    assert!(!app.poll_debounced_config_save(second_deadline - Duration::from_millis(50)));
+    assert!(!cfg_path.exists());
+
+    // Polling at/after the deadline flushes the latest config to disk.
+    assert!(app.poll_debounced_config_save(second_deadline));
+    assert!(!app.config_dirty);
+    assert_eq!(app.config_save_after, None);
+    let loaded = AppConfig::load_or_default(&cfg_path);
+    assert_eq!(loaded.warning, None);
+    assert!((loaded.config.background_opacity - 0.61).abs() < 1e-4);
+
+    // CloseSetup flushes immediately before the debounce deadline elapses.
+    app.handle_ui_action(UiAction::OpenSetup);
+    let mut cfg3 = app.config().clone();
+    cfg3.font.base_size_px = 46.0;
+    app.handle_ui_action(UiAction::UpdateConfig(cfg3));
+    assert!(app.config_dirty);
+    assert!(app.config_save_after.is_some());
+    app.handle_ui_action(UiAction::CloseSetup);
+    assert!(!app.config_dirty);
+    assert_eq!(app.config_save_after, None);
+    let loaded_close = AppConfig::load_or_default(&cfg_path);
+    assert!((loaded_close.config.font.base_size_px - 46.0).abs() < 1e-4);
+
+    // Quit flushes immediately as well.
+    let mut cfg4 = app.config().clone();
+    cfg4.reading_line_ratio = 0.35;
+    app.handle_ui_action(UiAction::UpdateConfig(cfg4));
+    assert!(app.config_dirty);
+    app.handle_ui_action(UiAction::Quit);
+    assert!(!app.config_dirty);
+    assert_eq!(app.config_save_after, None);
+    let loaded_quit = AppConfig::load_or_default(&cfg_path);
+    assert!((loaded_quit.config.reading_line_ratio - 0.35).abs() < 1e-4);
   }
 }

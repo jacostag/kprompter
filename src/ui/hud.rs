@@ -87,7 +87,11 @@ pub fn draw_overlay_hud(egui_ctx: &egui::Context, snapshot: &HudSnapshot) -> Vec
               }
 
               if ui.selectable_label(snapshot.setup_open, "Setup").clicked() {
-                actions.push(UiAction::OpenSetup);
+                actions.push(if snapshot.setup_open {
+                  UiAction::CloseSetup
+                } else {
+                  UiAction::OpenSetup
+                });
               }
 
               if ui.button("Hide").clicked() {

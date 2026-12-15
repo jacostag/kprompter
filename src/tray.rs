@@ -1,4 +1,5 @@
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::thread::JoinHandle;
 
 use thiserror::Error;
 
@@ -148,11 +149,111 @@ impl ksni::Tray for KprompterTray {
   }
 }
 
-struct TrayGuard(ksni::Handle<KprompterTray>);
+#[derive(Default)]
+struct TrayWorkerQueue {
+  pending: Option<TrayStateSnapshot>,
+  shutdown: bool,
+}
+
+struct TrayWorkerShared {
+  queue: Mutex<TrayWorkerQueue>,
+  cv: Condvar,
+}
+
+struct TrayUpdateWorker {
+  shared: Arc<TrayWorkerShared>,
+  thread: Option<JoinHandle<()>>,
+}
+
+impl TrayUpdateWorker {
+  fn spawn<F>(mut apply: F) -> std::io::Result<Self>
+  where
+    F: FnMut(TrayStateSnapshot) + Send + 'static,
+  {
+    let shared = Arc::new(TrayWorkerShared {
+      queue: Mutex::new(TrayWorkerQueue::default()),
+      cv: Condvar::new(),
+    });
+    let worker_shared = Arc::clone(&shared);
+    let thread = std::thread::Builder::new()
+      .name("kprompter-tray-updater".to_string())
+      .spawn(move || {
+        loop {
+          let next = {
+            let mut guard = worker_shared
+              .queue
+              .lock()
+              .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !guard.shutdown && guard.pending.is_none() {
+              guard = worker_shared
+                .cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if guard.shutdown {
+              break;
+            }
+            guard.pending.take()
+          };
+          if let Some(snapshot) = next {
+            apply(snapshot);
+          }
+        }
+      })?;
+    Ok(Self {
+      shared,
+      thread: Some(thread),
+    })
+  }
+
+  fn enqueue(&self, snapshot: TrayStateSnapshot) {
+    let mut guard = self
+      .shared
+      .queue
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.shutdown {
+      return;
+    }
+    guard.pending = Some(snapshot);
+    self.shared.cv.notify_one();
+  }
+
+  fn signal_shutdown(&self) {
+    let mut guard = self
+      .shared
+      .queue
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.shutdown = true;
+    guard.pending = None;
+    self.shared.cv.notify_all();
+  }
+
+  fn shutdown(&mut self) {
+    self.signal_shutdown();
+    if let Some(thread) = self.thread.take() {
+      let _ = thread.join();
+    }
+  }
+}
+
+impl Drop for TrayUpdateWorker {
+  fn drop(&mut self) {
+    self.shutdown();
+  }
+}
+
+struct TrayGuard {
+  handle: ksni::Handle<KprompterTray>,
+  worker: TrayUpdateWorker,
+}
 
 impl Drop for TrayGuard {
   fn drop(&mut self) {
-    drop(self.0.shutdown());
+    self.worker.signal_shutdown();
+    drop(self.handle.shutdown());
+    self.worker.shutdown();
   }
 }
 
@@ -175,16 +276,28 @@ impl TrayHandle {
       snapshot: initial,
     };
     let handle = crate::render::block_on(tray.spawn())?;
+    let worker_handle = handle.clone();
+    let worker = match TrayUpdateWorker::spawn(move |snapshot| {
+      let _ = crate::render::block_on(worker_handle.update(move |tray| {
+        tray.snapshot = snapshot;
+      }));
+    }) {
+      Ok(worker) => worker,
+      Err(err) => {
+        drop(handle.shutdown());
+        return Err(TrayError::Dbus(format!(
+          "failed to spawn tray update worker: {err}"
+        )));
+      }
+    };
     Ok(Self {
-      guard: Arc::new(TrayGuard(handle)),
+      guard: Arc::new(TrayGuard { handle, worker }),
     })
   }
 
-  /// Updates the tray menu labels, checkmark state, and tooltip from `snapshot`.
+  /// Schedules a non-blocking coalesced tray menu/tooltip update from `snapshot`.
   pub fn update(&self, snapshot: TrayStateSnapshot) {
-    crate::render::block_on(self.guard.0.update(move |tray| {
-      tray.snapshot = snapshot;
-    }));
+    self.guard.worker.enqueue(snapshot);
   }
 }
 
@@ -545,5 +658,82 @@ mod tests {
       MenuItem::Checkmark(item) => assert!(item.checked),
       other => panic!("expected CheckmarkItem, got {other:?}"),
     }
+  }
+
+  #[test]
+  fn tray_update_worker_is_non_blocking_coalesces_snapshots_and_shuts_down_cleanly() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (started_tx, started_rx) = mpsc::channel::<TrayStateSnapshot>();
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<TrayStateSnapshot>();
+
+    let mut worker = TrayUpdateWorker::spawn(move |snapshot| {
+      let _ = started_tx.send(snapshot);
+      let _ = gate_rx.recv();
+      let _ = done_tx.send(snapshot);
+    })
+    .expect("worker thread must spawn");
+
+    let s1 = TrayStateSnapshot {
+      overlay_visible: true,
+      is_playing: false,
+      click_through: false,
+    };
+    let s2 = TrayStateSnapshot {
+      overlay_visible: true,
+      is_playing: true,
+      click_through: false,
+    };
+    let s3 = TrayStateSnapshot {
+      overlay_visible: true,
+      is_playing: true,
+      click_through: true,
+    };
+    let s4 = TrayStateSnapshot {
+      overlay_visible: false,
+      is_playing: false,
+      click_through: true,
+    };
+
+    worker.enqueue(s1);
+    assert_eq!(
+      started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should start processing s1"),
+      s1
+    );
+
+    // While `apply(s1)` is stalled on `gate_rx`, enqueueing s2..s4 must return immediately and coalesce.
+    let t0 = Instant::now();
+    worker.enqueue(s2);
+    worker.enqueue(s3);
+    worker.enqueue(s4);
+    assert!(
+      t0.elapsed() < Duration::from_millis(50),
+      "enqueue must not block while D-Bus update stalls"
+    );
+
+    // Unblock s1 and allow s4 to proceed.
+    gate_tx.send(()).unwrap();
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), s1);
+
+    assert_eq!(
+      started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should deliver latest coalesced snapshot s4"),
+      s4
+    );
+    gate_tx.send(()).unwrap();
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), s4);
+    assert!(
+      started_rx.try_recv().is_err(),
+      "intermediate snapshots s2/s3 must have been coalesced"
+    );
+
+    // Shutdown & join completes cleanly while worker is idle.
+    worker.shutdown();
+    assert!(worker.thread.is_none());
   }
 }

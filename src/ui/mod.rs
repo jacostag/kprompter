@@ -405,4 +405,56 @@ mod tests {
     );
     assert_eq!(file_uri_to_path("https://example.com/a.md"), None);
   }
+
+  #[test]
+  fn overlay_hud_setup_button_toggles_open_and_close() {
+    fn click_setup(ctx: &egui::Context, setup_open: bool) -> Vec<UiAction> {
+      let snapshot = HudSnapshot {
+        is_playing: false,
+        is_countdown: false,
+        wpm: 140,
+        click_through: false,
+        overlay_visible: true,
+        setup_open,
+        theme: ThemePreset::DarkTranslucent,
+      };
+      let (out, _) = run_hud_frame(ctx, &snapshot, Vec::new());
+      let (text_items, _) = collect_shapes_info(out);
+      let setup_center = text_items
+        .iter()
+        .find(|(t, _)| t == "Setup")
+        .map(|(_, rect)| rect.center())
+        .expect("Setup button rect must exist");
+      let (press_out, _) = run_hud_frame(
+        ctx,
+        &snapshot,
+        vec![
+          egui::Event::PointerMoved(setup_center),
+          egui::Event::PointerButton {
+            pos: setup_center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+          },
+        ],
+      );
+      press_out.drop_without_applying_deltas();
+      let (release_out, actions) = run_hud_frame(
+        ctx,
+        &snapshot,
+        vec![egui::Event::PointerButton {
+          pos: setup_center,
+          button: egui::PointerButton::Primary,
+          pressed: false,
+          modifiers: egui::Modifiers::NONE,
+        }],
+      );
+      release_out.drop_without_applying_deltas();
+      actions
+    }
+
+    let ctx = egui::Context::default();
+    assert_eq!(click_setup(&ctx, false), vec![UiAction::OpenSetup]);
+    assert_eq!(click_setup(&ctx, true), vec![UiAction::CloseSetup]);
+  }
 }
