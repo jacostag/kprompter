@@ -1,9 +1,11 @@
 pub mod markdown;
+pub mod normalize;
 pub mod watcher;
 
 use std::ops::Range;
 
-pub use markdown::{heading_scale, parse_markdown};
+pub use markdown::{heading_scale, parse_markdown, parse_markdown_with_language};
+pub use normalize::{expand_spoken_variants, extract_hotwords, phonetic_hash};
 pub use watcher::ScriptWatcher;
 
 /// Parsed Markdown script with block structure for rendering and a flat token stream for playback/alignment.
@@ -54,6 +56,8 @@ pub struct ScriptToken {
   pub token_id: u32,
   pub raw_text: String,
   pub normalized: String,
+  pub spoken_variants: Vec<String>,
+  pub phonetic_keys: Vec<u32>,
   pub is_spoken: bool,
   pub y_top: f32,
   pub y_bottom: f32,

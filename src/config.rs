@@ -85,6 +85,47 @@ impl Default for PlaybackConfig {
   }
 }
 
+/// PipeWire / microphone audio input configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+  pub source_node: Option<String>,
+  pub muted: bool,
+}
+
+/// Language mode for spoken-form text normalization and ASR model matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechLanguage {
+  #[default]
+  English,
+  Spanish,
+  Multilingual,
+}
+
+/// Real-time speech recognition, VAD, and hotword biasing configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpeechConfig {
+  pub active_model: String,
+  pub language: SpeechLanguage,
+  pub asr_threads: u8,
+  pub vad_silence_ms: u16,
+  pub hotwords_enabled: bool,
+}
+
+impl Default for SpeechConfig {
+  fn default() -> Self {
+    Self {
+      active_model: "zipformer-en-int8".to_string(),
+      language: SpeechLanguage::English,
+      asr_threads: 2,
+      vad_silence_ms: 200,
+      hotwords_enabled: true,
+    }
+  }
+}
+
 /// Result of loading configuration, preserving defaults alongside any non-fatal warning.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigLoadResult {
@@ -109,6 +150,8 @@ pub struct AppConfig {
   pub mirror_vertical: bool,
   pub font: FontConfig,
   pub playback: PlaybackConfig,
+  pub audio: AudioConfig,
+  pub speech: SpeechConfig,
 }
 
 impl Default for AppConfig {
@@ -127,6 +170,8 @@ impl Default for AppConfig {
       mirror_vertical: false,
       font: FontConfig::default(),
       playback: PlaybackConfig::default(),
+      audio: AudioConfig::default(),
+      speech: SpeechConfig::default(),
     }
   }
 }
@@ -137,6 +182,13 @@ impl AppConfig {
     directories::BaseDirs::new()
       .map(|dirs| dirs.config_dir().join("kprompter").join("config.toml"))
       .unwrap_or_else(|| PathBuf::from(".config/kprompter/config.toml"))
+  }
+
+  /// Returns the XDG-compliant speech model directory (`~/.local/share/kprompter/models`).
+  pub fn models_dir() -> PathBuf {
+    directories::BaseDirs::new()
+      .map(|dirs| dirs.data_local_dir().join("kprompter").join("models"))
+      .unwrap_or_else(|| PathBuf::from(".local/share/kprompter/models"))
   }
 
   /// Parses configuration from a TOML string, falling back to defaults with a warning on error.

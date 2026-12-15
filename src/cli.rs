@@ -1,8 +1,8 @@
 use std::io::Read;
 use std::path::PathBuf;
 
-use clap::Parser;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
+use clap::{Parser, Subcommand};
 
 use crate::config::{AppConfig, ShellMode};
 
@@ -14,12 +14,43 @@ pub enum ScriptSource {
   Stdin,
 }
 
+/// Top-level CLI subcommands for `kprompter`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum CliCommand {
+  /// List, download, verify, or remove local speech recognition and VAD models
+  #[command(subcommand)]
+  Models(ModelsSubcommand),
+}
+
+/// Subcommands under `kprompter models`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ModelsSubcommand {
+  /// List available models and their installation status
+  List,
+  /// Download and verify a model by identifier
+  Download {
+    /// Model identifier (e.g. `zipformer-en-int8`)
+    model_id: String,
+  },
+  /// Verify SHA-256 checksums for one or all installed models
+  Verify {
+    /// Optional model identifier; verifies all installed models if omitted
+    model_id: Option<String>,
+  },
+  /// Remove an installed model from the local cache
+  Remove {
+    /// Model identifier to remove
+    model_id: String,
+  },
+}
+
 /// Command-line flags and script source options for `kprompter`.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
   name = "kprompter",
   version,
-  about = "Native Wayland voice-synced teleprompter"
+  about = "Native Wayland voice-synced teleprompter",
+  subcommand_precedence_over_arg = true
 )]
 pub struct CliArgs {
   /// Optional Markdown script path, or '-' to read from stdin
@@ -37,6 +68,14 @@ pub struct CliArgs {
   /// Override manual WPM scroll speed
   #[arg(long, value_name = "WPM")]
   pub wpm: Option<u16>,
+
+  /// Start in Voice Sync mode on launch when a speech model is installed
+  #[arg(long)]
+  pub voice: bool,
+
+  /// Optional management subcommand
+  #[command(subcommand)]
+  pub command: Option<CliCommand>,
 }
 
 fn shell_mode_parser() -> impl clap::builder::TypedValueParser<Value = ShellMode> {

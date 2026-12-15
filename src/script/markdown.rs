@@ -2,6 +2,9 @@ use std::ops::Range;
 
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
+use crate::config::SpeechLanguage;
+
+use super::normalize::{expand_spoken_variants, phonetic_keys_for_variants};
 use super::{BlockKind, ScriptBlock, ScriptDocument, ScriptToken, StyleFlags, StyledSpan};
 
 /// Returns the font-size multiplier for a Markdown heading level `1..=6`.
@@ -22,7 +25,17 @@ pub fn heading_scale(level: u8) -> f32 {
 /// cue tokens without rendering them, flags inline `[...]` cues as non-spoken cue spans, and
 /// optionally marks blockquotes as non-spoken cues when `blockquotes_are_cues` is `true`.
 pub fn parse_markdown(input: &str, blockquotes_are_cues: bool) -> ScriptDocument {
-  let mut builder = ScriptBuilder::new(blockquotes_are_cues);
+  parse_markdown_with_language(input, blockquotes_are_cues, SpeechLanguage::English)
+}
+
+/// Parses Markdown script text into structured render blocks and a flat token stream using
+/// language-aware spoken-form variant expansion.
+pub fn parse_markdown_with_language(
+  input: &str,
+  blockquotes_are_cues: bool,
+  language: SpeechLanguage,
+) -> ScriptDocument {
+  let mut builder = ScriptBuilder::new(blockquotes_are_cues, language);
   let parser = Parser::new_ext(input, Options::empty());
 
   for event in parser {
@@ -33,6 +46,7 @@ pub fn parse_markdown(input: &str, blockquotes_are_cues: bool) -> ScriptDocument
 
 struct ScriptBuilder {
   blockquotes_are_cues: bool,
+  language: SpeechLanguage,
   blocks: Vec<ScriptBlock>,
   tokens: Vec<ScriptToken>,
   spoken_word_count: usize,
@@ -48,9 +62,10 @@ struct ScriptBuilder {
 }
 
 impl ScriptBuilder {
-  fn new(blockquotes_are_cues: bool) -> Self {
+  fn new(blockquotes_are_cues: bool, language: SpeechLanguage) -> Self {
     Self {
       blockquotes_are_cues,
+      language,
       blocks: Vec::new(),
       tokens: Vec::new(),
       spoken_word_count: 0,
@@ -374,6 +389,13 @@ impl ScriptBuilder {
 
   fn emit_token(&mut self, raw_text: String, normalized: String, is_spoken: bool) -> u32 {
     let token_id = self.tokens.len() as u32;
+    let (spoken_variants, phonetic_keys) = if is_spoken {
+      let variants = expand_spoken_variants(&raw_text, self.language);
+      let keys = phonetic_keys_for_variants(&variants);
+      (variants, keys)
+    } else {
+      (Vec::new(), Vec::new())
+    };
     if is_spoken {
       self.spoken_word_count += 1;
     }
@@ -381,6 +403,8 @@ impl ScriptBuilder {
       token_id,
       raw_text,
       normalized,
+      spoken_variants,
+      phonetic_keys,
       is_spoken,
       y_top: 0.0,
       y_bottom: 0.0,
