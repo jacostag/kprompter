@@ -67,6 +67,7 @@ use crate::render::{
   ConfiguredSurface, RawDisplayHandle, RawWindowHandle, RenderError, WgpuContext,
 };
 use crate::script::{ScriptDocument, ScriptWatcher, parse_markdown, reanchor_cursor};
+use crate::tray::{TrayHandle, TrayStateSnapshot};
 use crate::ui::{
   HudSnapshot, SetupUiState, UiAction, copy_clipboard_text, draw_overlay_hud, draw_setup_ui,
   file_uri_to_path, open_markdown_file_dialog, read_clipboard_text,
@@ -358,6 +359,8 @@ struct WaylandRuntime {
   seats: Vec<SeatObject>,
   dnd_offers: Vec<PendingDndOffer>,
   script_watcher: Option<ScriptWatcher>,
+  tray: Option<TrayHandle>,
+  last_tray_snapshot: Option<TrayStateSnapshot>,
   reload_tx: Sender<PathBuf>,
   action_tx: Sender<UiAction>,
   async_tx: Sender<UiAsyncEvent>,
@@ -522,6 +525,8 @@ impl WaylandApp {
       seats: Vec::new(),
       dnd_offers: Vec::new(),
       script_watcher: None,
+      tray: None,
+      last_tray_snapshot: None,
       reload_tx,
       action_tx,
       async_tx,
@@ -610,6 +615,25 @@ impl WaylandApp {
       app.open_setup_window();
     }
 
+    let initial_tray_snapshot = app.tray_snapshot();
+    if let Some(tray_tx) = app.ui_action_sender() {
+      match TrayHandle::spawn(tray_tx, initial_tray_snapshot) {
+        Ok(handle) => {
+          app.has_tray = true;
+          if let Some(rt) = &mut app.wayland {
+            rt.tray = Some(handle);
+            rt.last_tray_snapshot = Some(initial_tray_snapshot);
+          }
+        }
+        Err(err) => {
+          tracing::warn!(
+            "StatusNotifierItem tray unavailable; continuing without tray icon: {err}"
+          );
+          app.has_tray = false;
+        }
+      }
+    }
+
     WaylandSource::new(conn, event_queue)
       .insert(loop_handle)
       .map_err(|err| AppError::EventLoop(err.to_string()))?;
@@ -619,6 +643,10 @@ impl WaylandApp {
         .dispatch(None, &mut app)
         .map_err(|err| AppError::EventLoop(err.to_string()))?;
       app.post_dispatch();
+    }
+
+    if let Some(rt) = &mut app.wayland {
+      rt.tray = None;
     }
 
     if app.config_dirty {
@@ -681,6 +709,18 @@ impl WaylandApp {
   /// Returns a [`calloop::channel::Sender`] for dispatching [`UiAction`] commands into the main loop.
   pub fn ui_action_sender(&self) -> Option<Sender<UiAction>> {
     self.wayland.as_ref().map(|rt| rt.action_tx.clone())
+  }
+
+  /// Returns a [`TrayStateSnapshot`] mirroring overlay visibility, playback, and click-through state.
+  pub fn tray_snapshot(&self) -> TrayStateSnapshot {
+    TrayStateSnapshot {
+      overlay_visible: self.overlay_visible,
+      is_playing: matches!(
+        self.playback.state(),
+        PlaybackState::Playing | PlaybackState::Countdown { .. }
+      ),
+      click_through: self.input_region.is_click_through(),
+    }
   }
 
   /// Recreates the overlay surface on `mode` (`LayerShell` vs `XdgToplevel`) without losing script or scroll state.
@@ -748,7 +788,7 @@ impl WaylandApp {
         }
       }
       Keysym::Escape => {
-        if self.has_tray {
+        if self.has_tray || self.setup_open {
           self.set_overlay_visible(false);
         } else {
           self.overlay_visible = false;
@@ -796,10 +836,13 @@ impl WaylandApp {
         self.close_setup_window();
       }
       UiAction::Quit => {
-        self.close_setup_window();
-        self.destroy_overlay_surface();
         self.overlay_visible = false;
         self.exit = true;
+        self.close_setup_window();
+        self.destroy_overlay_surface();
+        if let Some(rt) = &mut self.wayland {
+          rt.tray = None;
+        }
       }
       UiAction::OpenFileDialog => {
         if let Some(rt) = &self.wayland {
@@ -826,6 +869,7 @@ impl WaylandApp {
         self.apply_updated_config(new_cfg);
       }
     }
+    self.sync_tray();
   }
 
   /// Toggles click-through mode and updates `wl_region` + layer-shell keyboard interactivity.
@@ -838,6 +882,7 @@ impl WaylandApp {
     self.apply_input_region(&rects);
     self.sync_layer_interactivity();
     self.needs_redraw = true;
+    self.sync_tray();
   }
 
   /// Shows or hides the overlay surface, cleanly tearing down or recreating GPU/Wayland resources.
@@ -846,17 +891,25 @@ impl WaylandApp {
       return;
     }
     self.overlay_visible = visible;
+    if !visible && !self.has_tray && !self.setup_open {
+      self.exit = true;
+    }
     if self.wayland.is_none() {
       return;
     }
     if visible {
       if let Err(err) = self.create_overlay_surface() {
         tracing::error!("failed to show overlay surface: {err}");
+        self.overlay_visible = false;
+        if !self.has_tray && !self.setup_open {
+          self.exit = true;
+        }
       }
     } else {
       self.drag.end();
       self.destroy_overlay_surface();
     }
+    self.sync_tray();
   }
 
   /// Toggles overlay surface visibility.
@@ -894,6 +947,7 @@ impl WaylandApp {
       setup.state.script_dirty = false;
       setup.needs_redraw = true;
     }
+    self.sync_tray();
   }
 
   fn rebuild_doc_layout(&mut self, doc: &mut ScriptDocument) -> Option<f32> {
@@ -1142,6 +1196,28 @@ impl WaylandApp {
       wayland: None,
       #[cfg(test)]
       test_font_system: None,
+    }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn set_has_tray_for_test(&mut self, has_tray: bool) {
+    self.has_tray = has_tray;
+  }
+
+  fn sync_tray(&mut self) {
+    if self.exit {
+      return;
+    }
+    let snapshot = self.tray_snapshot();
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    if rt.last_tray_snapshot == Some(snapshot) {
+      return;
+    }
+    if let Some(tray) = &rt.tray {
+      tray.update(snapshot);
+      rt.last_tray_snapshot = Some(snapshot);
     }
   }
 
@@ -1518,6 +1594,9 @@ impl WaylandApp {
       // Setting `setup_window = None` drops `ConfiguredSurface` + `EguiSurfaceBridge` before `Window`.
       rt.setup_window = None;
     }
+    if !self.overlay_visible && !self.has_tray {
+      self.exit = true;
+    }
   }
 
   fn maybe_rebind_pinned_output(&mut self) {
@@ -1795,6 +1874,7 @@ impl WaylandApp {
     }
 
     self.ensure_playback_timer();
+    self.sync_tray();
   }
 
   fn flush_drag_step(&mut self, allow_resize_defer: bool) -> bool {
@@ -2936,9 +3016,6 @@ impl WindowHandler for WaylandApp {
       .is_some_and(|s| &s.window == window);
     if matches_setup {
       self.close_setup_window();
-      if !self.overlay_visible && !self.has_tray {
-        self.exit = true;
-      }
       return;
     }
 

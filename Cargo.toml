@@ -25,7 +25,3 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wgpu = "30.0"
 wl-clipboard-rs = "0.9"
-
-# Scaffolded Phase 1 dependencies are wired incrementally in Tasks 2-8.
-[lints.cargo]
-unused_dependencies = "allow"
