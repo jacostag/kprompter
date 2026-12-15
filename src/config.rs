@@ -1,0 +1,202 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Wayland shell mode used to host the teleprompter overlay surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellMode {
+  #[default]
+  LayerShell,
+  XdgToplevel,
+}
+
+/// Visual color theme preset for the teleprompter overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+  #[default]
+  DarkTranslucent,
+  Light,
+  ChromaGreen,
+  ChromaBlue,
+}
+
+/// Logical pixel geometry and positioning margins for the overlay window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayGeometry {
+  pub width: u32,
+  pub height: u32,
+  pub top_margin: i32,
+  pub horizontal_offset: i32,
+}
+
+impl Default for OverlayGeometry {
+  fn default() -> Self {
+    Self {
+      width: 780,
+      height: 260,
+      top_margin: 8,
+      horizontal_offset: 0,
+    }
+  }
+}
+
+/// Typography configuration for Markdown script rendering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FontConfig {
+  pub family: String,
+  pub base_size_px: f32,
+  pub line_height: f32,
+  pub padding_x: f32,
+}
+
+impl Default for FontConfig {
+  fn default() -> Self {
+    Self {
+      family: "Sans".to_string(),
+      base_size_px: 34.0,
+      line_height: 1.45,
+      padding_x: 32.0,
+    }
+  }
+}
+
+/// Playback speed, countdown, and progress readout configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackConfig {
+  pub manual_wpm: u16,
+  pub countdown_enabled: bool,
+  pub countdown_seconds: u8,
+  pub show_progress_eta: bool,
+}
+
+impl Default for PlaybackConfig {
+  fn default() -> Self {
+    Self {
+      manual_wpm: 140,
+      countdown_enabled: true,
+      countdown_seconds: 3,
+      show_progress_eta: true,
+    }
+  }
+}
+
+/// Result of loading configuration, preserving defaults alongside any non-fatal warning.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigLoadResult {
+  pub config: AppConfig,
+  pub warning: Option<String>,
+}
+
+/// Persistent XDG TOML configuration for Kprompter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+  pub shell_mode: ShellMode,
+  pub overlay_interactive_default: bool,
+  pub pinned_output: Option<String>,
+  pub geometry: OverlayGeometry,
+  pub theme: ThemePreset,
+  pub background_opacity: f32,
+  pub reading_line_ratio: f32,
+  pub frosted_blur: bool,
+  pub blockquotes_are_cues: bool,
+  pub mirror_horizontal: bool,
+  pub mirror_vertical: bool,
+  pub font: FontConfig,
+  pub playback: PlaybackConfig,
+}
+
+impl Default for AppConfig {
+  fn default() -> Self {
+    Self {
+      shell_mode: ShellMode::default(),
+      overlay_interactive_default: true,
+      pinned_output: None,
+      geometry: OverlayGeometry::default(),
+      theme: ThemePreset::default(),
+      background_opacity: 0.78,
+      reading_line_ratio: 0.28,
+      frosted_blur: false,
+      blockquotes_are_cues: false,
+      mirror_horizontal: false,
+      mirror_vertical: false,
+      font: FontConfig::default(),
+      playback: PlaybackConfig::default(),
+    }
+  }
+}
+
+impl AppConfig {
+  /// Returns the XDG-compliant configuration file path (`~/.config/kprompter/config.toml`).
+  pub fn default_path() -> PathBuf {
+    directories::BaseDirs::new()
+      .map(|dirs| dirs.config_dir().join("kprompter").join("config.toml"))
+      .unwrap_or_else(|| PathBuf::from(".config/kprompter/config.toml"))
+  }
+
+  /// Parses configuration from a TOML string, falling back to defaults with a warning on error.
+  pub fn load_from_str(raw: &str) -> ConfigLoadResult {
+    match toml::from_str::<Self>(raw) {
+      Ok(config) => ConfigLoadResult {
+        config,
+        warning: None,
+      },
+      Err(err) => ConfigLoadResult {
+        config: Self::default(),
+        warning: Some(format!("Invalid configuration TOML, using defaults: {err}")),
+      },
+    }
+  }
+
+  /// Loads configuration from disk or returns defaults; missing files do not emit a warning.
+  pub fn load_or_default(path: &Path) -> ConfigLoadResult {
+    match std::fs::read_to_string(path) {
+      Ok(raw) => Self::load_from_str(&raw),
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => ConfigLoadResult {
+        config: Self::default(),
+        warning: None,
+      },
+      Err(err) => ConfigLoadResult {
+        config: Self::default(),
+        warning: Some(format!(
+          "Failed to read config at {}, using defaults: {err}",
+          path.display()
+        )),
+      },
+    }
+  }
+
+  /// Persists the configuration as pretty-printed TOML, creating parent directories if needed.
+  pub fn save(&self, path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+      && !parent.as_os_str().is_empty()
+    {
+      std::fs::create_dir_all(parent)?;
+    }
+
+    let encoded = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
+    let tmp_name = format!(
+      ".{}.tmp.{}",
+      path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml"),
+      std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    if let Err(err) = std::fs::write(&tmp_path, encoded) {
+      let _ = std::fs::remove_file(&tmp_path);
+      return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+      let _ = std::fs::remove_file(&tmp_path);
+      return Err(err);
+    }
+    Ok(())
+  }
+}
