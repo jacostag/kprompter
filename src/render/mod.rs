@@ -51,10 +51,26 @@ pub struct ConfiguredSurface {
 impl WgpuContext {
   /// Creates a shared GPU context using Vulkan with GL fallback.
   pub fn new() -> Result<Self, RenderError> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    Self::new_internal(None)
+  }
+
+  /// Creates a shared GPU context bound to a platform display handle for Wayland Vulkan/GLES support.
+  ///
+  /// The caller must ensure that the underlying display referenced by `raw_display` remains valid
+  /// until this [`WgpuContext`] is dropped.
+  pub fn new_with_display(raw_display: RawDisplayHandle) -> Result<Self, RenderError> {
+    Self::new_internal(Some(raw_display))
+  }
+
+  fn new_internal(raw_display: Option<RawDisplayHandle>) -> Result<Self, RenderError> {
+    let mut desc = wgpu::InstanceDescriptor {
       backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
       ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
+    };
+    if let Some(raw) = raw_display {
+      desc.display = Some(Box::new(RawDisplayWrapper(raw)));
+    }
+    let instance = wgpu::Instance::new(desc);
 
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
       power_preference: wgpu::PowerPreference::LowPower,
@@ -194,6 +210,22 @@ pub(crate) fn select_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentM
     wgpu::PresentMode::Fifo
   } else {
     modes[0]
+  }
+}
+
+#[derive(Debug)]
+struct RawDisplayWrapper(RawDisplayHandle);
+
+// SAFETY: Caller of `WgpuContext::new_with_display` guarantees the underlying platform display
+// handle remains valid for the lifetime of `WgpuContext` and is safe to pass to GPU backends.
+unsafe impl Send for RawDisplayWrapper {}
+// SAFETY: Same display-lifetime guarantee as `Send` for `RawDisplayWrapper`.
+unsafe impl Sync for RawDisplayWrapper {}
+
+impl wgpu::rwh::HasDisplayHandle for RawDisplayWrapper {
+  fn display_handle(&self) -> Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
+    // SAFETY: Caller guarantees `self.0` outlives `WgpuContext`.
+    Ok(unsafe { wgpu::rwh::DisplayHandle::borrow_raw(self.0) })
   }
 }
 

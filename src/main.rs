@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use clap::Parser as _;
 use kprompter::cli::{CliArgs, ScriptSource, read_stdin_script};
 use kprompter::config::AppConfig;
+use kprompter::wayland::WaylandApp;
 use tracing_subscriber::EnvFilter;
 
 fn init_tracing() {
@@ -52,8 +53,13 @@ fn main() -> ExitCode {
     manual_wpm = config.playback.manual_wpm,
     open_setup = args.setup,
     has_script = initial_script.is_some(),
-    "kprompter bootstrap initialized"
+    "starting kprompter Wayland session"
   );
+
+  if let Err(err) = WaylandApp::run(config, initial_script, args.setup) {
+    eprintln!("kprompter: {err}");
+    return ExitCode::FAILURE;
+  }
 
   ExitCode::SUCCESS
 }

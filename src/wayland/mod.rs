@@ -1,3 +1,2505 @@
 pub mod drag;
 pub mod fractional_scale;
 pub mod input_region;
+
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::ptr::NonNull;
+use std::time::{Duration, Instant};
+
+use calloop::channel::{self, Sender};
+use calloop::timer::{TimeoutAction, Timer};
+use calloop::{EventLoop, LoopHandle, PostAction, RegistrationToken};
+use smithay_client_toolkit::compositor::{
+  CompositorHandler, CompositorState, FrameCallbackData, Region,
+};
+use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
+use smithay_client_toolkit::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
+use smithay_client_toolkit::data_device_manager::data_offer::{DataOfferHandler, DragOffer};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::reexports::client as wayland_client;
+use smithay_client_toolkit::reexports::protocols as wayland_protocols;
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState, SimpleGlobal};
+use smithay_client_toolkit::seat::keyboard::{
+  KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers,
+};
+use smithay_client_toolkit::seat::pointer::{
+  BTN_LEFT, CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
+};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::wlr_layer::{
+  Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+  LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::shell::xdg::XdgSurface as _;
+use smithay_client_toolkit::shell::xdg::window::{
+  Window, WindowConfigure, WindowDecorations, WindowHandler,
+};
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::{delegate_registry, registry_handlers};
+use thiserror::Error;
+use wayland_client::globals::{BindError, GlobalError, registry_queue_init};
+use wayland_client::protocol::wl_data_device::WlDataDevice;
+use wayland_client::protocol::wl_data_device_manager::DndAction;
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
+use wayland_client::{Connection, Dispatch, DispatchError, Proxy, QueueHandle};
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
+  self, WpFractionalScaleV1,
+};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols::xdg::shell::client::xdg_toplevel;
+
+use crate::config::{AppConfig, OverlayGeometry, ShellMode};
+use crate::playback::{PlaybackController, PlaybackState};
+use crate::render::overlay::{OverlayFrameParams, OverlayRenderer};
+use crate::render::{
+  ConfiguredSurface, RawDisplayHandle, RawWindowHandle, RenderError, WgpuContext,
+};
+use crate::script::{ScriptDocument, ScriptWatcher, parse_markdown, reanchor_cursor};
+
+use drag::{DragMode, DragResizeController};
+use fractional_scale::FractionalScale;
+use input_region::{InputRegionState, RectI32};
+
+const APP_ID: &str = "org.kprompter.Kprompter";
+const APP_TITLE: &str = "Kprompter";
+const SCROLL_NOTCH_PX: f32 = 48.0;
+const TIMER_INTERVAL: Duration = Duration::from_millis(33);
+const SPRING_SETTLE_DURATION: Duration = Duration::from_millis(750);
+const OCCLUDED_FRAME_TIMEOUT: Duration = Duration::from_millis(60);
+
+/// Summary metadata for a connected Wayland `wl_output` used for monitor pinning and Setup UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputInfo {
+  pub name: String,
+  pub description: String,
+  pub logical_size: (u32, u32),
+}
+
+/// Active Wayland shell role backing the teleprompter overlay window.
+#[derive(Debug)]
+pub enum OverlayShell {
+  Layer(LayerSurface),
+  Xdg(Window),
+}
+
+impl OverlayShell {
+  /// Returns the underlying Wayland surface for this overlay shell.
+  pub fn wl_surface(&self) -> &wl_surface::WlSurface {
+    match self {
+      Self::Layer(layer) => layer.wl_surface(),
+      Self::Xdg(window) => window.wl_surface(),
+    }
+  }
+
+  /// Commits pending double-buffered state to the Wayland surface.
+  pub fn commit(&self) {
+    match self {
+      Self::Layer(layer) => layer.commit(),
+      Self::Xdg(window) => window.commit(),
+    }
+  }
+}
+
+/// Errors returned while initializing or running the Wayland event loop.
+#[derive(Debug, Error)]
+pub enum AppError {
+  #[error("failed to connect to Wayland compositor: {0}")]
+  Connect(#[from] wayland_client::ConnectError),
+  #[error("failed to enumerate Wayland globals: {0}")]
+  GlobalList(#[from] GlobalError),
+  #[error("failed to bind required Wayland global: {0}")]
+  Bind(#[from] BindError),
+  #[error("Wayland dispatch error: {0}")]
+  Dispatch(#[from] DispatchError),
+  #[error("event loop error: {0}")]
+  EventLoop(String),
+  #[error("GPU renderer error: {0}")]
+  Render(#[from] RenderError),
+  #[error("Wayland compositor provides neither wlr-layer-shell nor xdg-shell")]
+  NoShellAvailable,
+  #[error("I/O error: {0}")]
+  Io(#[from] std::io::Error),
+}
+
+/// Selects the target output index from `outputs`, preferring `pinned_name` and falling back to `0`.
+///
+/// Returns `None` when `outputs` is empty, without mutating any caller configuration.
+pub fn select_output(outputs: &[OutputInfo], pinned_name: Option<&str>) -> Option<usize> {
+  if outputs.is_empty() {
+    return None;
+  }
+  if let Some(pinned) = pinned_name
+    && let Some(idx) = outputs.iter().position(|out| out.name == pinned)
+  {
+    return Some(idx);
+  }
+  Some(0)
+}
+
+#[derive(Debug)]
+struct OwnedViewport(WpViewport);
+
+impl Drop for OwnedViewport {
+  fn drop(&mut self) {
+    self.0.destroy();
+  }
+}
+
+#[derive(Debug)]
+struct OwnedFractionalScale(WpFractionalScaleV1);
+
+impl Drop for OwnedFractionalScale {
+  fn drop(&mut self) {
+    self.0.destroy();
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SurfaceScaleTag(u64);
+
+#[derive(Debug)]
+enum PointerWrapper {
+  Themed(ThemedPointer),
+  Plain(wl_pointer::WlPointer),
+}
+
+impl PointerWrapper {
+  fn wl_pointer(&self) -> &wl_pointer::WlPointer {
+    match self {
+      Self::Themed(themed) => themed.pointer(),
+      Self::Plain(ptr) => ptr,
+    }
+  }
+}
+
+impl Drop for PointerWrapper {
+  fn drop(&mut self) {
+    if let Self::Plain(ptr) = self
+      && ptr.version() >= 3
+    {
+      ptr.release();
+    }
+  }
+}
+
+#[derive(Debug)]
+struct SeatObject {
+  seat: wl_seat::WlSeat,
+  keyboard: Option<wl_keyboard::WlKeyboard>,
+  pointer: Option<PointerWrapper>,
+  data_device: Option<DataDevice>,
+}
+
+struct PendingDndOffer {
+  offer: DragOffer,
+  data: Vec<u8>,
+  token: Option<RegistrationToken>,
+}
+
+struct TrackedOutput {
+  info: OutputInfo,
+  wl_output: wl_output::WlOutput,
+}
+
+/// Wayland runtime resources ordered strictly for safe protocol/GPU teardown.
+struct WaylandRuntime {
+  // GPU swapchain surface MUST drop before its underlying `wl_surface` (`shell`).
+  overlay_gpu: Option<ConfiguredSurface>,
+  overlay_renderer: Option<OverlayRenderer>,
+  // Protocol add-on objects MUST drop before their associated `wl_surface`.
+  viewport: Option<OwnedViewport>,
+  fractional_scale: Option<OwnedFractionalScale>,
+  shell: Option<OverlayShell>,
+
+  // GPU context MUST drop after surfaces and before `conn`.
+  wgpu: WgpuContext,
+
+  // Seat objects and pending DnD pipes drop before globals and connection.
+  seats: Vec<SeatObject>,
+  dnd_offers: Vec<PendingDndOffer>,
+  script_watcher: Option<ScriptWatcher>,
+  reload_tx: Sender<PathBuf>,
+  playback_timer_armed: bool,
+
+  // Bound Wayland globals & SCTK state trackers.
+  registry_state: RegistryState,
+  compositor: CompositorState,
+  output_state: OutputState,
+  seat_state: SeatState,
+  shm: Option<Shm>,
+  layer_shell: Option<LayerShell>,
+  xdg_shell: Option<XdgShell>,
+  data_device_manager: Option<DataDeviceManagerState>,
+  viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
+  fractional_scale_manager: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
+
+  tracked_outputs: Vec<TrackedOutput>,
+  active_wl_output: Option<wl_output::WlOutput>,
+  active_output_name: Option<String>,
+  current_interactivity: Option<KeyboardInteractivity>,
+  current_cursor: Option<CursorIcon>,
+  surface_serial: u64,
+  active_scale_tag: u64,
+
+  configured: bool,
+  frame_pending: bool,
+  frame_callback_active: bool,
+  xdg_was_resizing: bool,
+  layer_closed_pending_check: bool,
+  last_render_at: Instant,
+
+  qh: QueueHandle<WaylandApp>,
+  loop_handle: LoopHandle<'static, WaylandApp>,
+  conn: Connection,
+}
+
+/// Main Wayland application controller driving the dual-shell overlay, playback, and live reload.
+pub struct WaylandApp {
+  config: AppConfig,
+  playback: PlaybackController,
+  input_region: InputRegionState,
+  drag: DragResizeController,
+  drag_start_geom: OverlayGeometry,
+  scale: FractionalScale,
+  logical_size: (u32, u32),
+  script_doc: ScriptDocument,
+  script_path: Option<PathBuf>,
+  content_height: f32,
+  outputs: Vec<OutputInfo>,
+  overlay_visible: bool,
+  setup_open: bool,
+  has_tray: bool,
+  keyboard_focus: bool,
+  exit: bool,
+  needs_relayout: bool,
+  needs_redraw: bool,
+  config_dirty: bool,
+  last_tick: Instant,
+  spring_settling_until: Option<Instant>,
+  wayland: Option<WaylandRuntime>,
+}
+
+impl WaylandApp {
+  /// Connects to the Wayland compositor and runs the event loop until exit.
+  pub fn run(
+    config: AppConfig,
+    initial_script: Option<(String, Option<PathBuf>)>,
+    open_setup: bool,
+  ) -> Result<(), AppError> {
+    let conn = Connection::connect_to_env()?;
+    let (globals, mut event_queue) = registry_queue_init(&conn)?;
+    let qh = event_queue.handle();
+
+    let mut event_loop: EventLoop<'static, WaylandApp> =
+      EventLoop::try_new().map_err(|err| AppError::EventLoop(err.to_string()))?;
+    let loop_handle = event_loop.handle();
+
+    let compositor = CompositorState::bind(&globals, &qh)?;
+    let output_state = OutputState::new(&globals, &qh);
+    let seat_state = SeatState::new(&globals, &qh);
+    let registry_state = RegistryState::new(&globals);
+    let layer_shell = LayerShell::bind(&globals, &qh).ok();
+    let xdg_shell = XdgShell::bind(&globals, &qh).ok();
+    if layer_shell.is_none() && xdg_shell.is_none() {
+      return Err(AppError::NoShellAvailable);
+    }
+    let shm = Shm::bind(&globals, &qh).ok();
+    let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
+    let viewporter = SimpleGlobal::<WpViewporter, 1>::bind(&globals, &qh).ok();
+    let fractional_scale_manager =
+      SimpleGlobal::<WpFractionalScaleManagerV1, 1>::bind(&globals, &qh).ok();
+
+    let raw_display = wayland_display_handle(&conn);
+    let wgpu = WgpuContext::new_with_display(raw_display)?;
+
+    let (reload_tx, reload_rx) = channel::channel::<PathBuf>();
+    loop_handle
+      .insert_source(reload_rx, |event, _, app| {
+        if let channel::Event::Msg(path) = event {
+          app.handle_script_file_changed(path);
+        }
+      })
+      .map_err(|err| AppError::EventLoop(err.to_string()))?;
+
+    let initial_w = config.geometry.width.max(DragResizeController::MIN_WIDTH);
+    let initial_h = config.geometry.height.max(DragResizeController::MIN_HEIGHT);
+
+    let (script_doc, script_path) = match initial_script {
+      Some((text, path)) => (parse_markdown(&text, config.blockquotes_are_cues), path),
+      None => (ScriptDocument::default(), None),
+    };
+
+    let playback = PlaybackController::new(
+      config.playback.manual_wpm,
+      config.playback.countdown_enabled,
+      config.playback.countdown_seconds,
+    );
+    let input_region = InputRegionState::new(!config.overlay_interactive_default);
+
+    let runtime = WaylandRuntime {
+      overlay_gpu: None,
+      overlay_renderer: None,
+      viewport: None,
+      fractional_scale: None,
+      shell: None,
+      wgpu,
+      seats: Vec::new(),
+      dnd_offers: Vec::new(),
+      script_watcher: None,
+      reload_tx,
+      playback_timer_armed: false,
+      registry_state,
+      compositor,
+      output_state,
+      seat_state,
+      shm,
+      layer_shell,
+      xdg_shell,
+      data_device_manager,
+      viewporter,
+      fractional_scale_manager,
+      tracked_outputs: Vec::new(),
+      active_wl_output: None,
+      active_output_name: None,
+      current_interactivity: None,
+      current_cursor: None,
+      surface_serial: 0,
+      active_scale_tag: 0,
+      configured: false,
+      frame_pending: false,
+      frame_callback_active: false,
+      xdg_was_resizing: false,
+      layer_closed_pending_check: false,
+      last_render_at: Instant::now(),
+      qh,
+      loop_handle: loop_handle.clone(),
+      conn: conn.clone(),
+    };
+
+    let mut app = Self {
+      config,
+      playback,
+      input_region,
+      drag: DragResizeController::default(),
+      drag_start_geom: OverlayGeometry::default(),
+      scale: FractionalScale::default(),
+      logical_size: (initial_w, initial_h),
+      script_doc,
+      script_path: script_path.clone(),
+      content_height: 0.0,
+      outputs: Vec::new(),
+      overlay_visible: true,
+      setup_open: open_setup,
+      has_tray: false,
+      keyboard_focus: false,
+      exit: false,
+      needs_relayout: true,
+      needs_redraw: true,
+      config_dirty: false,
+      last_tick: Instant::now(),
+      spring_settling_until: None,
+      wayland: Some(runtime),
+    };
+
+    // Perform two roundtrips so `wl_output`/`zxdg_output_v1` info and `wl_seat` data devices settle.
+    event_queue.roundtrip(&mut app)?;
+    event_queue.roundtrip(&mut app)?;
+
+    app.rebuild_outputs(None);
+    app.sync_initial_seats();
+
+    if let Some(path) = script_path {
+      app.start_script_watcher(path);
+    }
+
+    if app.overlay_visible {
+      app.create_overlay_surface()?;
+    }
+
+    WaylandSource::new(conn, event_queue)
+      .insert(loop_handle)
+      .map_err(|err| AppError::EventLoop(err.to_string()))?;
+
+    while !app.exit {
+      event_loop
+        .dispatch(None, &mut app)
+        .map_err(|err| AppError::EventLoop(err.to_string()))?;
+      app.post_dispatch();
+    }
+
+    if app.config_dirty {
+      app.persist_config();
+    }
+
+    Ok(())
+  }
+
+  /// Selects the target output index from `outputs`, preferring `pinned_name` and falling back to `0`.
+  pub fn select_output(outputs: &[OutputInfo], pinned_name: Option<&str>) -> Option<usize> {
+    select_output(outputs, pinned_name)
+  }
+
+  /// Returns the currently discovered outputs.
+  pub fn outputs(&self) -> &[OutputInfo] {
+    &self.outputs
+  }
+
+  /// Returns a shared reference to the active runtime configuration.
+  pub fn config(&self) -> &AppConfig {
+    &self.config
+  }
+
+  /// Returns a mutable reference to the active runtime configuration.
+  pub fn config_mut(&mut self) -> &mut AppConfig {
+    &mut self.config
+  }
+
+  /// Returns a shared reference to the playback controller.
+  pub fn playback(&self) -> &PlaybackController {
+    &self.playback
+  }
+
+  /// Returns the current click-through / hover HUD input-region tracker.
+  pub fn input_region_state(&self) -> &InputRegionState {
+    &self.input_region
+  }
+
+  /// Returns true when the overlay surface is marked visible.
+  pub fn is_overlay_visible(&self) -> bool {
+    self.overlay_visible
+  }
+
+  /// Returns true when the Setup window is currently requested open.
+  pub fn is_setup_open(&self) -> bool {
+    self.setup_open
+  }
+
+  /// Returns true when the application event loop should exit.
+  pub fn should_exit(&self) -> bool {
+    self.exit
+  }
+
+  /// Recreates the overlay surface on `mode` (`LayerShell` vs `XdgToplevel`) without losing script or scroll state.
+  pub fn switch_shell_mode(&mut self, mode: ShellMode) {
+    self.config.shell_mode = mode;
+    self.config_dirty = true;
+    self.drag.end();
+    if self.wayland.is_some() && self.overlay_visible {
+      self.destroy_overlay_surface();
+      if let Err(err) = self.create_overlay_surface() {
+        tracing::error!("failed to recreate overlay surface during shell switch: {err}");
+      }
+    }
+  }
+
+  /// Commits a Wayland `wl_region` restricting pointer input on the overlay surface to `rects`.
+  pub fn apply_input_region(&self, rects: &[RectI32]) {
+    if self.set_input_region_pending(rects)
+      && let Some(rt) = &self.wayland
+      && let Some(shell) = &rt.shell
+    {
+      shell.wl_surface().commit();
+    }
+  }
+
+  fn set_input_region_pending(&self, rects: &[RectI32]) -> bool {
+    let Some(rt) = &self.wayland else {
+      return false;
+    };
+    let Some(shell) = &rt.shell else {
+      return false;
+    };
+    let Ok(region) = Region::new(&rt.compositor) else {
+      tracing::warn!("failed to allocate wl_region for input region");
+      return false;
+    };
+    for rect in rects {
+      if rect.width > 0 && rect.height > 0 {
+        region.add(rect.x, rect.y, rect.width, rect.height);
+      }
+    }
+    shell
+      .wl_surface()
+      .set_input_region(Some(region.wl_region()));
+    true
+  }
+
+  /// Dispatches an overlay keyboard shortcut (`Space`, `Up`/`Down`, `R`/`Home`, `C`, `S`, `Escape`).
+  pub fn handle_key_shortcut(&mut self, keysym: Keysym) {
+    match keysym {
+      Keysym::space => {
+        self.playback.toggle_play_pause();
+        self.last_tick = Instant::now();
+        self.needs_redraw = true;
+        self.ensure_playback_timer();
+      }
+      Keysym::Up => {
+        self.playback.adjust_wpm(10);
+        self.config.playback.manual_wpm = self.playback.manual_wpm();
+        self.config_dirty = true;
+        self.needs_redraw = true;
+      }
+      Keysym::Down => {
+        self.playback.adjust_wpm(-10);
+        self.config.playback.manual_wpm = self.playback.manual_wpm();
+        self.config_dirty = true;
+        self.needs_redraw = true;
+      }
+      Keysym::r | Keysym::R | Keysym::Home => {
+        self.playback.reset_to_top(true);
+        self.last_tick = Instant::now();
+        self.spring_settling_until = None;
+        self.needs_redraw = true;
+        self.ensure_playback_timer();
+      }
+      Keysym::c | Keysym::C => {
+        self.toggle_click_through();
+      }
+      Keysym::s | Keysym::S => {
+        self.setup_open = !self.setup_open;
+        self.needs_redraw = true;
+      }
+      Keysym::Escape => {
+        if self.has_tray {
+          self.set_overlay_visible(false);
+        } else {
+          self.overlay_visible = false;
+          self.exit = true;
+        }
+      }
+      _ => {}
+    }
+  }
+
+  /// Toggles click-through mode and updates `wl_region` + layer-shell keyboard interactivity.
+  pub fn toggle_click_through(&mut self) {
+    if !self.input_region.is_click_through() && self.drag.is_active() {
+      self.drag.end();
+    }
+    let (w, h) = (self.logical_size.0 as i32, self.logical_size.1 as i32);
+    let rects = self.input_region.toggle_click_through(w, h);
+    self.apply_input_region(&rects);
+    self.sync_layer_interactivity();
+    self.needs_redraw = true;
+  }
+
+  /// Shows or hides the overlay surface, cleanly tearing down or recreating GPU/Wayland resources.
+  pub fn set_overlay_visible(&mut self, visible: bool) {
+    if self.overlay_visible == visible {
+      return;
+    }
+    self.overlay_visible = visible;
+    if self.wayland.is_none() {
+      return;
+    }
+    if visible {
+      if let Err(err) = self.create_overlay_surface() {
+        tracing::error!("failed to show overlay surface: {err}");
+      }
+    } else {
+      self.drag.end();
+      self.destroy_overlay_surface();
+    }
+  }
+
+  /// Toggles overlay surface visibility.
+  pub fn toggle_overlay_visible(&mut self) {
+    self.set_overlay_visible(!self.overlay_visible);
+  }
+
+  /// Updates the pinned output name and switches the `LayerSurface` to that monitor when active.
+  pub fn set_pinned_output(&mut self, output_name: Option<String>) {
+    self.config.pinned_output = output_name;
+    self.config_dirty = true;
+    self.maybe_rebind_pinned_output();
+  }
+
+  /// Replaces the active script from raw Markdown text and optional backing file path.
+  pub fn load_script_text(&mut self, text: String, path: Option<PathBuf>) {
+    self.script_doc = parse_markdown(&text, self.config.blockquotes_are_cues);
+    self.script_path = path.clone();
+    self.playback.reset_to_top(false);
+    self.spring_settling_until = None;
+    self.needs_relayout = true;
+    self.needs_redraw = true;
+    if let Some(file_path) = path {
+      self.start_script_watcher(file_path);
+    } else if let Some(rt) = &mut self.wayland {
+      rt.script_watcher = None;
+    }
+  }
+
+  /// Persists the current configuration to `AppConfig::default_path()`.
+  pub fn persist_config(&mut self) {
+    let path = AppConfig::default_path();
+    if let Err(err) = self.config.save(&path) {
+      tracing::warn!("failed to save config to {}: {err}", path.display());
+    } else {
+      self.config_dirty = false;
+    }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn new_for_test(config: AppConfig) -> Self {
+    let playback = PlaybackController::new(
+      config.playback.manual_wpm,
+      config.playback.countdown_enabled,
+      config.playback.countdown_seconds,
+    );
+    let input_region = InputRegionState::new(!config.overlay_interactive_default);
+    let logical_w = config.geometry.width.max(DragResizeController::MIN_WIDTH);
+    let logical_h = config.geometry.height.max(DragResizeController::MIN_HEIGHT);
+    Self {
+      config,
+      playback,
+      input_region,
+      drag: DragResizeController::default(),
+      drag_start_geom: OverlayGeometry::default(),
+      scale: FractionalScale::default(),
+      logical_size: (logical_w, logical_h),
+      script_doc: ScriptDocument::default(),
+      script_path: None,
+      content_height: 0.0,
+      outputs: Vec::new(),
+      overlay_visible: true,
+      setup_open: false,
+      has_tray: false,
+      keyboard_focus: false,
+      exit: false,
+      needs_relayout: true,
+      needs_redraw: false,
+      config_dirty: false,
+      last_tick: Instant::now(),
+      spring_settling_until: None,
+      wayland: None,
+    }
+  }
+
+  fn overlay_wl_surface(&self) -> Option<wl_surface::WlSurface> {
+    self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.shell.as_ref())
+      .map(|s| s.wl_surface().clone())
+  }
+
+  fn active_output_logical_size(&self) -> (u32, u32) {
+    let Some(rt) = &self.wayland else {
+      return (0, 0);
+    };
+    if let Some(active) = &rt.active_wl_output
+      && let Some(tracked) = rt.tracked_outputs.iter().find(|t| &t.wl_output == active)
+    {
+      return tracked.info.logical_size;
+    }
+    self
+      .outputs
+      .first()
+      .map_or((0, 0), |info| info.logical_size)
+  }
+
+  fn reading_line_y(&self) -> f32 {
+    self.logical_size.1 as f32 * self.config.reading_line_ratio.clamp(0.0, 1.0)
+  }
+
+  fn is_animating(&self) -> bool {
+    if matches!(
+      self.playback.state(),
+      PlaybackState::Playing | PlaybackState::Countdown { .. }
+    ) {
+      return true;
+    }
+    if self.drag.is_active() {
+      return true;
+    }
+    self
+      .spring_settling_until
+      .is_some_and(|deadline| Instant::now() < deadline)
+  }
+
+  fn mark_spring_settling(&mut self) {
+    self.spring_settling_until = Some(Instant::now() + SPRING_SETTLE_DURATION);
+    self.ensure_playback_timer();
+  }
+
+  fn rebuild_outputs(&mut self, excluding: Option<&wl_output::WlOutput>) {
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    let mut tracked = Vec::new();
+    let mut infos = Vec::new();
+    for wl_out in rt.output_state.outputs() {
+      if excluding == Some(&wl_out) {
+        continue;
+      }
+      let Some(info) = rt.output_state.info(&wl_out) else {
+        continue;
+      };
+      let name = info
+        .name
+        .clone()
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("output-{}", info.id));
+      let description = info.description.clone().unwrap_or_default();
+      let logical_size = resolve_output_logical_size(&info);
+      let out_info = OutputInfo {
+        name,
+        description,
+        logical_size,
+      };
+      infos.push(out_info.clone());
+      tracked.push(TrackedOutput {
+        info: out_info,
+        wl_output: wl_out,
+      });
+    }
+    rt.tracked_outputs = tracked;
+    self.outputs = infos;
+  }
+
+  fn sync_initial_seats(&mut self) {
+    let seats: Vec<wl_seat::WlSeat> = self
+      .wayland
+      .as_ref()
+      .map(|rt| rt.seat_state.seats().collect())
+      .unwrap_or_default();
+    for seat in seats {
+      self.ensure_seat_tracked(&seat);
+    }
+  }
+
+  fn ensure_seat_tracked(&mut self, seat: &wl_seat::WlSeat) {
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    if rt.seats.iter().any(|s| &s.seat == seat) {
+      return;
+    }
+    let data_device = rt
+      .data_device_manager
+      .as_ref()
+      .map(|mgr| mgr.get_data_device(&rt.qh, seat));
+    rt.seats.push(SeatObject {
+      seat: seat.clone(),
+      keyboard: None,
+      pointer: None,
+      data_device,
+    });
+  }
+
+  fn create_overlay_surface(&mut self) -> Result<(), AppError> {
+    let out_idx = select_output(&self.outputs, self.config.pinned_output.as_deref());
+
+    let Some(rt) = &mut self.wayland else {
+      return Ok(());
+    };
+
+    let (target_wl_output, target_name, out_w) = match out_idx {
+      Some(idx) => {
+        let tracked = &rt.tracked_outputs[idx];
+        (
+          Some(tracked.wl_output.clone()),
+          Some(tracked.info.name.clone()),
+          tracked.info.logical_size.0,
+        )
+      }
+      None => (None, None, 0),
+    };
+
+    let use_layer_shell = match (self.config.shell_mode, &rt.layer_shell, &rt.xdg_shell) {
+      (ShellMode::LayerShell, Some(_), _) => true,
+      (ShellMode::LayerShell, None, Some(_)) => {
+        tracing::info!("zwlr_layer_shell_v1 unavailable; falling back to xdg_toplevel overlay");
+        false
+      }
+      (ShellMode::XdgToplevel, _, Some(_)) => false,
+      (ShellMode::XdgToplevel, Some(_), None) => {
+        tracing::info!("xdg_wm_base unavailable; falling back to wlr-layer-shell overlay");
+        true
+      }
+      (_, None, None) => return Err(AppError::NoShellAvailable),
+    };
+
+    rt.surface_serial = rt.surface_serial.wrapping_add(1);
+    let scale_tag = rt.surface_serial;
+    let surface = rt.compositor.create_surface(&rt.qh);
+
+    let viewport = rt
+      .viewporter
+      .as_ref()
+      .and_then(|vp| vp.get().ok())
+      .map(|vp| OwnedViewport(vp.get_viewport(&surface, &rt.qh, ())));
+
+    let fractional_scale = rt
+      .fractional_scale_manager
+      .as_ref()
+      .and_then(|fsm| fsm.get().ok())
+      .map(|fsm| {
+        OwnedFractionalScale(fsm.get_fractional_scale(&surface, &rt.qh, SurfaceScaleTag(scale_tag)))
+      });
+
+    let init_w = self
+      .config
+      .geometry
+      .width
+      .max(DragResizeController::MIN_WIDTH);
+    let init_h = self
+      .config
+      .geometry
+      .height
+      .max(DragResizeController::MIN_HEIGHT);
+    self.logical_size = (init_w, init_h);
+
+    let (shell, interactivity) = if use_layer_shell {
+      let layer_shell = rt
+        .layer_shell
+        .as_ref()
+        .expect("layer_shell checked present");
+      let layer = layer_shell.create_layer_surface(
+        &rt.qh,
+        surface,
+        Layer::Overlay,
+        Some(APP_ID),
+        target_wl_output.as_ref(),
+      );
+      layer.set_layer(Layer::Overlay);
+      layer.set_exclusive_zone(-1);
+      layer.set_size(init_w, init_h);
+      apply_layer_anchor_and_margin(&layer, self.config.geometry, out_w);
+
+      let interactivity = desired_layer_interactivity(&self.input_region);
+      layer.set_keyboard_interactivity(interactivity);
+      (OverlayShell::Layer(layer), Some(interactivity))
+    } else {
+      let xdg_shell = rt.xdg_shell.as_ref().expect("xdg_shell checked present");
+      let window = xdg_shell.create_window(surface, WindowDecorations::RequestClient, &rt.qh);
+      window.set_app_id(APP_ID);
+      window.set_title(APP_TITLE);
+      window.set_min_size(Some((
+        DragResizeController::MIN_WIDTH,
+        DragResizeController::MIN_HEIGHT,
+      )));
+      window.set_window_geometry(0, 0, init_w, init_h);
+      (OverlayShell::Xdg(window), None)
+    };
+
+    let (phys_w, phys_h) = self.scale.logical_to_physical(init_w, init_h);
+    let raw_display = wayland_display_handle(&rt.conn);
+    let raw_window = wayland_window_handle(shell.wl_surface());
+    let configured_surface = rt
+      .wgpu
+      .create_surface(raw_display, raw_window, phys_w, phys_h)?;
+
+    let renderer_needs_init = rt
+      .overlay_renderer
+      .as_ref()
+      .is_none_or(|r| r.format() != configured_surface.format());
+    if renderer_needs_init {
+      rt.overlay_renderer = Some(OverlayRenderer::new(&rt.wgpu, configured_surface.format()));
+    }
+
+    rt.overlay_gpu = Some(configured_surface);
+    rt.viewport = viewport;
+    rt.fractional_scale = fractional_scale;
+    rt.shell = Some(shell);
+    rt.active_wl_output = target_wl_output;
+    rt.active_output_name = target_name;
+    rt.current_interactivity = interactivity;
+    rt.active_scale_tag = scale_tag;
+    rt.configured = false;
+    rt.frame_pending = false;
+    rt.frame_callback_active = false;
+    rt.xdg_was_resizing = false;
+    rt.layer_closed_pending_check = false;
+
+    self.needs_relayout = true;
+    self.needs_redraw = true;
+
+    let rects = self.input_region.active_rects(init_w as i32, init_h as i32);
+    self.set_input_region_pending(&rects);
+
+    if let Some(rt) = &self.wayland
+      && let Some(shell) = &rt.shell
+    {
+      shell.commit();
+    }
+
+    Ok(())
+  }
+
+  fn destroy_overlay_surface(&mut self) {
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    // Drop GPU swapchain surface before destroying Wayland surface / viewport / fractional scale.
+    rt.overlay_gpu = None;
+    rt.viewport = None;
+    rt.fractional_scale = None;
+    rt.shell = None;
+    rt.active_wl_output = None;
+    rt.active_output_name = None;
+    rt.current_interactivity = None;
+    rt.configured = false;
+    rt.frame_pending = false;
+    rt.frame_callback_active = false;
+    rt.xdg_was_resizing = false;
+    rt.layer_closed_pending_check = false;
+    self.keyboard_focus = false;
+  }
+
+  fn maybe_rebind_pinned_output(&mut self) {
+    let desired_idx = select_output(&self.outputs, self.config.pinned_output.as_deref());
+    let Some(rt) = &self.wayland else {
+      return;
+    };
+    let desired_name = desired_idx.map(|i| self.outputs[i].name.clone());
+    let is_layer = matches!(&rt.shell, Some(OverlayShell::Layer(_)));
+    let should_rebind = self.overlay_visible
+      && ((is_layer && rt.active_output_name != desired_name)
+        || (rt.shell.is_none() && desired_idx.is_some()));
+
+    if should_rebind {
+      self.destroy_overlay_surface();
+      if desired_idx.is_some()
+        && let Err(err) = self.create_overlay_surface()
+      {
+        tracing::error!("failed to bind overlay to output: {err}");
+      }
+    }
+  }
+
+  fn sync_layer_interactivity(&mut self) {
+    let target = desired_layer_interactivity(&self.input_region);
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    if let Some(OverlayShell::Layer(layer)) = &rt.shell
+      && rt.current_interactivity != Some(target)
+    {
+      layer.set_keyboard_interactivity(target);
+      rt.current_interactivity = Some(target);
+      layer.wl_surface().commit();
+    }
+  }
+
+  fn apply_surface_scale_and_size(&mut self, logical_w: u32, logical_h: u32) {
+    self.logical_size = (logical_w.max(1), logical_h.max(1));
+    let (phys_w, phys_h) = self
+      .scale
+      .logical_to_physical(self.logical_size.0, self.logical_size.1);
+
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    if let Some(surface) = &mut rt.overlay_gpu {
+      surface.resize(&rt.wgpu, phys_w, phys_h);
+    }
+    if let Some(viewport) = &rt.viewport {
+      viewport
+        .0
+        .set_destination(self.logical_size.0 as i32, self.logical_size.1 as i32);
+    } else if let Some(shell) = &rt.shell {
+      let int_scale = self.scale.scale_factor().round().max(1.0) as u32;
+      let _ = match shell {
+        OverlayShell::Layer(l) => l.set_buffer_scale(int_scale),
+        OverlayShell::Xdg(w) => w.set_buffer_scale(int_scale),
+      };
+    }
+  }
+
+  fn start_script_watcher(&mut self, path: PathBuf) {
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    let tx = rt.reload_tx.clone();
+    match ScriptWatcher::start(path.clone(), move |changed| {
+      let _ = tx.send(changed);
+    }) {
+      Ok(watcher) => {
+        rt.script_watcher = Some(watcher);
+      }
+      Err(err) => {
+        tracing::warn!(
+          "failed to watch script {} for live reload: {err}",
+          path.display()
+        );
+        rt.script_watcher = None;
+      }
+    }
+  }
+
+  fn handle_script_file_changed(&mut self, path: PathBuf) {
+    if self.script_path.as_ref() != Some(&path) {
+      return;
+    }
+    let text = match std::fs::read_to_string(&path) {
+      Ok(contents) => contents,
+      Err(err) => {
+        tracing::warn!("failed to reload modified script {}: {err}", path.display());
+        return;
+      }
+    };
+
+    let mut new_doc = parse_markdown(&text, self.config.blockquotes_are_cues);
+    let logical_w = self.logical_size.0 as f32;
+    let scale = self.scale.scale_factor();
+
+    let new_height = if let Some(rt) = &mut self.wayland
+      && let Some(renderer) = &mut rt.overlay_renderer
+    {
+      renderer.rebuild_layout(&mut new_doc, &self.config, logical_w, scale)
+    } else {
+      self.needs_relayout = true;
+      0.0
+    };
+
+    let old_cursor = self.playback.current_token_idx();
+    let new_cursor = reanchor_cursor(&self.script_doc, old_cursor, &new_doc);
+    let reading_line_y = self.reading_line_y();
+
+    self.script_doc = new_doc;
+    self.content_height = new_height;
+    self.needs_relayout = false;
+    self
+      .playback
+      .set_target_token(new_cursor, &self.script_doc.tokens, reading_line_y);
+    self.mark_spring_settling();
+    self.needs_redraw = true;
+  }
+
+  fn handle_dnd_drop_bytes(&mut self, raw: &[u8]) {
+    let Ok(uri_list) = std::str::from_utf8(raw) else {
+      tracing::warn!("ignoring dropped URI list with invalid UTF-8");
+      return;
+    };
+    let Some(path) = parse_dnd_uri_list(uri_list) else {
+      tracing::info!("ignored drag-and-drop payload without a Markdown (.md) file URI");
+      return;
+    };
+    match std::fs::read_to_string(&path) {
+      Ok(text) => {
+        tracing::info!("loaded dropped script {}", path.display());
+        self.load_script_text(text, Some(path));
+      }
+      Err(err) => {
+        tracing::warn!("failed to read dropped script {}: {err}", path.display());
+      }
+    }
+  }
+
+  fn ensure_playback_timer(&mut self) {
+    if !self.is_animating() {
+      return;
+    }
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    if rt.playback_timer_armed {
+      return;
+    }
+    let timer = Timer::from_duration(TIMER_INTERVAL);
+    if rt
+      .loop_handle
+      .insert_source(timer, |_, _, app| app.on_playback_timer())
+      .is_ok()
+    {
+      rt.playback_timer_armed = true;
+    }
+  }
+
+  fn on_playback_timer(&mut self) -> TimeoutAction {
+    if !self.is_animating() {
+      if let Some(rt) = &mut self.wayland {
+        rt.playback_timer_armed = false;
+      }
+      return TimeoutAction::Drop;
+    }
+
+    let now = Instant::now();
+    let (configured, visible, frame_pending, frame_stale) = match &self.wayland {
+      Some(rt) => (
+        rt.configured,
+        self.overlay_visible,
+        rt.frame_pending,
+        now.saturating_duration_since(rt.last_render_at) >= OCCLUDED_FRAME_TIMEOUT,
+      ),
+      None => (false, false, false, false),
+    };
+
+    if configured && visible && (!frame_pending || frame_stale) {
+      self.needs_redraw = true;
+      self.render_and_schedule();
+    } else if matches!(
+      self.playback.state(),
+      PlaybackState::Playing | PlaybackState::Countdown { .. }
+    ) {
+      // Keep advancing WPM / countdown progression cleanly even while occluded.
+      let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
+      self.last_tick = now;
+      let reading_line_y = self.reading_line_y();
+      self.playback.tick(
+        dt,
+        &self.script_doc.tokens,
+        reading_line_y,
+        self.content_height,
+      );
+    }
+
+    TimeoutAction::ToDuration(TIMER_INTERVAL)
+  }
+
+  fn post_dispatch(&mut self) {
+    let closed_unhandled = self
+      .wayland
+      .as_mut()
+      .is_some_and(|rt| std::mem::replace(&mut rt.layer_closed_pending_check, false));
+
+    if closed_unhandled {
+      if self.has_tray {
+        self.overlay_visible = false;
+      } else {
+        self.overlay_visible = false;
+        self.exit = true;
+        return;
+      }
+    }
+
+    let can_draw_now = self
+      .wayland
+      .as_ref()
+      .is_some_and(|rt| rt.configured && !rt.frame_pending && self.overlay_visible);
+
+    if can_draw_now && (self.needs_redraw || self.is_animating()) {
+      self.render_and_schedule();
+    }
+    self.ensure_playback_timer();
+  }
+
+  fn flush_drag_step(&mut self, commit_if_resized: bool) -> bool {
+    if !self.drag.is_active() {
+      return false;
+    }
+    let output_size = self.active_output_logical_size();
+    let Some(next_geom) = self.drag.flush_on_frame(output_size) else {
+      return false;
+    };
+    let size_changed = next_geom.width != self.config.geometry.width
+      || next_geom.height != self.config.geometry.height;
+    self.config.geometry = next_geom;
+    self.config_dirty = true;
+    self.needs_redraw = true;
+
+    let Some(rt) = &mut self.wayland else {
+      return false;
+    };
+    if let Some(OverlayShell::Layer(layer)) = &rt.shell {
+      if size_changed {
+        layer.set_size(next_geom.width, next_geom.height);
+      }
+      apply_layer_anchor_and_margin(layer, next_geom, output_size.0);
+      if size_changed && commit_if_resized {
+        if !rt.frame_callback_active {
+          let wl_surface = layer.wl_surface();
+          wl_surface.frame(&rt.qh, FrameCallbackData(wl_surface.clone()));
+          rt.frame_callback_active = true;
+        }
+        rt.frame_pending = true;
+        rt.last_render_at = Instant::now();
+        layer.wl_surface().commit();
+        return true;
+      }
+    }
+    false
+  }
+
+  fn render_and_schedule(&mut self) {
+    if !self.overlay_visible {
+      return;
+    }
+    let configured = self.wayland.as_ref().is_some_and(|rt| rt.configured);
+    if !configured {
+      return;
+    }
+
+    // Flush throttled layer-shell drag/resize before drawing; if size changed, wait for configure.
+    if self.flush_drag_step(true) {
+      return;
+    }
+
+    let now = Instant::now();
+    let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
+    self.last_tick = now;
+
+    if self.needs_relayout {
+      let logical_w = self.logical_size.0 as f32;
+      let scale = self.scale.scale_factor();
+      if let Some(rt) = &mut self.wayland
+        && let Some(renderer) = &mut rt.overlay_renderer
+      {
+        self.content_height =
+          renderer.rebuild_layout(&mut self.script_doc, &self.config, logical_w, scale);
+        self.needs_relayout = false;
+      }
+    }
+
+    let reading_line_y = self.reading_line_y();
+    let prev_scroll = self.playback.scroll_y();
+    let scroll_y = self.playback.tick(
+      dt,
+      &self.script_doc.tokens,
+      reading_line_y,
+      self.content_height,
+    );
+    if (scroll_y - prev_scroll).abs() <= 0.05
+      && !matches!(
+        self.playback.state(),
+        PlaybackState::Playing | PlaybackState::Countdown { .. }
+      )
+      && self
+        .spring_settling_until
+        .is_some_and(|deadline| now >= deadline)
+    {
+      self.spring_settling_until = None;
+    }
+
+    let progress = self
+      .playback
+      .progress(&self.script_doc.tokens, self.content_height);
+    let corner_pill =
+      InputRegionState::corner_pill_rect(self.logical_size.0 as i32, self.logical_size.1 as i32);
+    let params = OverlayFrameParams::from_config(
+      &self.config,
+      self.scale.scale_factor(),
+      scroll_y,
+      self.playback.state(),
+      progress,
+      !self.script_doc.blocks.is_empty(),
+      self.input_region.is_click_through(),
+      corner_pill,
+    );
+
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    let (Some(shell), Some(gpu_surface), Some(renderer)) = (
+      rt.shell.as_ref(),
+      rt.overlay_gpu.as_ref(),
+      rt.overlay_renderer.as_mut(),
+    ) else {
+      return;
+    };
+
+    if let Some(viewport) = &rt.viewport {
+      viewport
+        .0
+        .set_destination(self.logical_size.0 as i32, self.logical_size.1 as i32);
+    }
+
+    if !rt.frame_callback_active {
+      let surface = shell.wl_surface();
+      surface.frame(&rt.qh, FrameCallbackData(surface.clone()));
+      rt.frame_callback_active = true;
+    }
+    rt.frame_pending = true;
+    rt.last_render_at = now;
+    self.needs_redraw = false;
+
+    match renderer.render_frame(&rt.wgpu, gpu_surface, params, |_| Vec::new(), |_| {}) {
+      Ok(()) => {}
+      Err(RenderError::SurfaceLost) => {
+        tracing::warn!("wgpu overlay surface lost; recreating");
+        let (phys_w, phys_h) = self
+          .scale
+          .logical_to_physical(self.logical_size.0, self.logical_size.1);
+        let raw_display = wayland_display_handle(&rt.conn);
+        let raw_window = wayland_window_handle(shell.wl_surface());
+        rt.overlay_gpu = None;
+        if let Ok(recreated) = rt
+          .wgpu
+          .create_surface(raw_display, raw_window, phys_w, phys_h)
+        {
+          rt.overlay_gpu = Some(recreated);
+        }
+        rt.frame_pending = false;
+        self.needs_redraw = true;
+      }
+      Err(err) => {
+        tracing::warn!("overlay render_frame failed: {err}");
+      }
+    }
+  }
+
+  fn update_pointer_cursor(&mut self, pointer: &wl_pointer::WlPointer, pos: (f64, f64)) {
+    let icon = if self.input_region.is_click_through() {
+      CursorIcon::Default
+    } else if self.drag.is_active() {
+      CursorIcon::Grabbing
+    } else {
+      match self.drag.hit_test_edge(pos.0, pos.1, self.config.geometry) {
+        DragMode::ResizeLeft => CursorIcon::WResize,
+        DragMode::ResizeRight => CursorIcon::EResize,
+        DragMode::ResizeBottom => CursorIcon::SResize,
+        DragMode::ResizeBottomLeft => CursorIcon::SwResize,
+        DragMode::ResizeBottomRight => CursorIcon::SeResize,
+        DragMode::Move | DragMode::None => CursorIcon::Default,
+      }
+    };
+
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    if rt.current_cursor == Some(icon) {
+      return;
+    }
+    rt.current_cursor = Some(icon);
+    if let Some(seat_obj) = rt.seats.iter().find(|s| {
+      s.pointer
+        .as_ref()
+        .is_some_and(|p| p.wl_pointer() == pointer)
+    }) && let Some(PointerWrapper::Themed(themed)) = &seat_obj.pointer
+    {
+      let _ = themed.set_cursor(&rt.conn, icon);
+    }
+  }
+
+  fn spawn_pointer(&mut self, qh: &QueueHandle<Self>, seat: &wl_seat::WlSeat) -> PointerWrapper {
+    let Some(rt) = &mut self.wayland else {
+      unreachable!("runtime must exist when spawning pointer");
+    };
+    if let Some(shm) = &rt.shm {
+      let cursor_surface = rt.compositor.create_surface(qh);
+      if let Ok(themed) = rt.seat_state.get_pointer_with_theme::<Self, ()>(
+        qh,
+        seat,
+        shm.wl_shm(),
+        cursor_surface,
+        ThemeSpec::System,
+      ) {
+        return PointerWrapper::Themed(themed);
+      }
+    }
+    let ptr = rt
+      .seat_state
+      .get_pointer(qh, seat)
+      .expect("seat reported Pointer capability");
+    PointerWrapper::Plain(ptr)
+  }
+}
+
+fn resolve_output_logical_size(info: &smithay_client_toolkit::output::OutputInfo) -> (u32, u32) {
+  if let Some((w, h)) = info.logical_size
+    && w > 0
+    && h > 0
+  {
+    return (w as u32, h as u32);
+  }
+  let scale = info.scale_factor.max(1) as u32;
+  if let Some(mode) = info
+    .modes
+    .iter()
+    .find(|m| m.current)
+    .or_else(|| info.modes.first())
+  {
+    let w = (mode.dimensions.0.max(0) as u32) / scale;
+    let h = (mode.dimensions.1.max(0) as u32) / scale;
+    return (w.max(1), h.max(1));
+  }
+  (0, 0)
+}
+
+fn desired_layer_interactivity(input_region: &InputRegionState) -> KeyboardInteractivity {
+  if !input_region.is_click_through() || input_region.hud_visible() {
+    KeyboardInteractivity::OnDemand
+  } else {
+    KeyboardInteractivity::None
+  }
+}
+
+fn apply_layer_anchor_and_margin(layer: &LayerSurface, geom: OverlayGeometry, output_w: u32) {
+  let top = geom.top_margin.max(0);
+  if geom.horizontal_offset != 0 && output_w > 0 {
+    layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+    let left = ((i64::from(output_w) - i64::from(geom.width)) / 2
+      + i64::from(geom.horizontal_offset))
+    .clamp(0, i64::from(i32::MAX)) as i32;
+    layer.set_margin(top, 0, 0, left);
+  } else {
+    layer.set_anchor(Anchor::TOP);
+    layer.set_margin(top, 0, 0, 0);
+  }
+}
+
+fn drag_surface_origin_delta(
+  start: OverlayGeometry,
+  current: OverlayGeometry,
+  output_w: u32,
+) -> (f64, f64) {
+  let start_left =
+    (i64::from(output_w) - i64::from(start.width)) / 2 + i64::from(start.horizontal_offset);
+  let cur_left =
+    (i64::from(output_w) - i64::from(current.width)) / 2 + i64::from(current.horizontal_offset);
+  (
+    (cur_left - start_left) as f64,
+    f64::from(current.top_margin - start.top_margin),
+  )
+}
+
+fn wayland_display_handle(conn: &Connection) -> RawDisplayHandle {
+  let ptr = NonNull::new(conn.backend().display_ptr().cast())
+    .expect("Wayland display pointer must be non-null");
+  RawDisplayHandle::Wayland(wgpu::rwh::WaylandDisplayHandle::new(ptr))
+}
+
+fn wayland_window_handle(surface: &wl_surface::WlSurface) -> RawWindowHandle {
+  let ptr =
+    NonNull::new(surface.id().as_ptr().cast()).expect("wl_surface proxy pointer must be non-null");
+  RawWindowHandle::Wayland(wgpu::rwh::WaylandWindowHandle::new(ptr))
+}
+
+/// Extracts the first Markdown (`.md` / `.markdown`) `file://` URI path from a `text/uri-list` payload.
+pub(crate) fn parse_dnd_uri_list(raw: &str) -> Option<PathBuf> {
+  for line in raw.lines() {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+      continue;
+    }
+    let path_str = if let Some(rest) = trimmed.strip_prefix("file://localhost/") {
+      format!("/{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("file:///") {
+      format!("/{rest}")
+    } else {
+      continue;
+    };
+    let decoded = percent_decode(&path_str)?;
+    let path = PathBuf::from(decoded);
+    let is_md = path
+      .extension()
+      .and_then(|ext| ext.to_str())
+      .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"));
+    if is_md {
+      return Some(path);
+    }
+  }
+  None
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+  let bytes = input.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] == b'%' && i + 2 < bytes.len() {
+      let hi = hex_val(bytes[i + 1]);
+      let lo = hex_val(bytes[i + 2]);
+      if let (Some(h), Some(l)) = (hi, lo) {
+        out.push((h << 4) | l);
+        i += 3;
+        continue;
+      }
+    }
+    out.push(bytes[i]);
+    i += 1;
+  }
+  String::from_utf8(out).ok()
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+  match byte {
+    b'0'..=b'9' => Some(byte - b'0'),
+    b'a'..=b'f' => Some(byte - b'a' + 10),
+    b'A'..=b'F' => Some(byte - b'A' + 10),
+    _ => None,
+  }
+}
+
+fn resize_edge_for_drag_mode(mode: DragMode) -> Option<xdg_toplevel::ResizeEdge> {
+  match mode {
+    DragMode::ResizeLeft => Some(xdg_toplevel::ResizeEdge::Left),
+    DragMode::ResizeRight => Some(xdg_toplevel::ResizeEdge::Right),
+    DragMode::ResizeBottom => Some(xdg_toplevel::ResizeEdge::Bottom),
+    DragMode::ResizeBottomLeft => Some(xdg_toplevel::ResizeEdge::BottomLeft),
+    DragMode::ResizeBottomRight => Some(xdg_toplevel::ResizeEdge::BottomRight),
+    DragMode::Move | DragMode::None => None,
+  }
+}
+
+impl CompositorHandler for WaylandApp {
+  fn scale_factor_changed(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    surface: &wl_surface::WlSurface,
+    new_factor: i32,
+  ) {
+    if self.overlay_wl_surface().as_ref() != Some(surface) {
+      return;
+    }
+    let has_fractional = self
+      .wayland
+      .as_ref()
+      .is_some_and(|rt| rt.fractional_scale.is_some() && rt.viewport.is_some());
+    if has_fractional {
+      return;
+    }
+    let next = FractionalScale::from_scale_120((new_factor.max(1) as u32) * 120);
+    if next != self.scale {
+      self.scale = next;
+      self.apply_surface_scale_and_size(self.logical_size.0, self.logical_size.1);
+      self.needs_relayout = true;
+      self.needs_redraw = true;
+    }
+  }
+
+  fn transform_changed(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    _surface: &wl_surface::WlSurface,
+    _new_transform: wl_output::Transform,
+  ) {
+  }
+
+  fn frame(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    surface: &wl_surface::WlSurface,
+    _time: u32,
+  ) {
+    if self.overlay_wl_surface().as_ref() != Some(surface) {
+      return;
+    }
+    if let Some(rt) = &mut self.wayland {
+      rt.frame_pending = false;
+      rt.frame_callback_active = false;
+    }
+    if self.needs_redraw || self.is_animating() {
+      self.render_and_schedule();
+    }
+  }
+
+  fn surface_enter(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    _surface: &wl_surface::WlSurface,
+    _output: &wl_output::WlOutput,
+  ) {
+  }
+
+  fn surface_leave(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    _surface: &wl_surface::WlSurface,
+    _output: &wl_output::WlOutput,
+  ) {
+  }
+}
+
+impl OutputHandler for WaylandApp {
+  fn output_state(&mut self) -> &mut OutputState {
+    &mut self
+      .wayland
+      .as_mut()
+      .expect("Wayland runtime initialized")
+      .output_state
+  }
+
+  fn new_output(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    _output: wl_output::WlOutput,
+  ) {
+    self.rebuild_outputs(None);
+    self.maybe_rebind_pinned_output();
+  }
+
+  fn update_output(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    _output: wl_output::WlOutput,
+  ) {
+    self.rebuild_outputs(None);
+    self.maybe_rebind_pinned_output();
+  }
+
+  fn output_destroyed(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    output: wl_output::WlOutput,
+  ) {
+    self.rebuild_outputs(Some(&output));
+
+    let lost_active = self
+      .wayland
+      .as_ref()
+      .is_some_and(|rt| rt.active_wl_output.as_ref() == Some(&output));
+
+    if let Some(rt) = &mut self.wayland {
+      rt.layer_closed_pending_check = false;
+    }
+
+    if lost_active && self.overlay_visible {
+      self.drag.end();
+      self.destroy_overlay_surface();
+      if select_output(&self.outputs, self.config.pinned_output.as_deref()).is_some() {
+        if let Err(err) = self.create_overlay_surface() {
+          tracing::error!("failed to recreate overlay on fallback output: {err}");
+        }
+      } else {
+        tracing::warn!("all Wayland outputs disconnected; waiting for output reconnect");
+      }
+    }
+  }
+}
+
+impl LayerShellHandler for WaylandApp {
+  fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+    let matches_current = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.shell.as_ref())
+      .is_some_and(|s| matches!(s, OverlayShell::Layer(cur) if cur == layer));
+    if !matches_current {
+      return;
+    }
+    self.drag.end();
+    self.destroy_overlay_surface();
+    if let Some(rt) = &mut self.wayland {
+      rt.layer_closed_pending_check = true;
+    }
+  }
+
+  fn configure(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    layer: &LayerSurface,
+    configure: LayerSurfaceConfigure,
+    _serial: u32,
+  ) {
+    let matches_current = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.shell.as_ref())
+      .is_some_and(|s| matches!(s, OverlayShell::Layer(cur) if cur == layer));
+    if !matches_current {
+      return;
+    }
+
+    let (w, h) =
+      DragResizeController::resolve_configure_size(configure.new_size, self.config.geometry);
+    let size_changed = w != self.logical_size.0 || h != self.logical_size.1;
+    self.config.geometry.width = w;
+    self.config.geometry.height = h;
+    self.apply_surface_scale_and_size(w, h);
+
+    let first_configure = self.wayland.as_ref().is_some_and(|rt| !rt.configured);
+    if let Some(rt) = &mut self.wayland {
+      rt.configured = true;
+      rt.frame_pending = false;
+    }
+
+    if first_configure || size_changed {
+      let rects = self.input_region.active_rects(w as i32, h as i32);
+      self.apply_input_region(&rects);
+      self.needs_relayout = true;
+    }
+    self.needs_redraw = true;
+    self.render_and_schedule();
+  }
+}
+
+impl WindowHandler for WaylandApp {
+  fn request_close(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, window: &Window) {
+    let matches_overlay = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.shell.as_ref())
+      .is_some_and(|s| matches!(s, OverlayShell::Xdg(w) if w == window));
+    if !matches_overlay {
+      return;
+    }
+    if self.has_tray {
+      self.set_overlay_visible(false);
+    } else {
+      self.overlay_visible = false;
+      self.exit = true;
+    }
+  }
+
+  fn configure(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    window: &Window,
+    configure: WindowConfigure,
+    _serial: u32,
+  ) {
+    let matches_overlay = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.shell.as_ref())
+      .is_some_and(|s| matches!(s, OverlayShell::Xdg(w) if w == window));
+    if !matches_overlay {
+      return;
+    }
+
+    let w = configure
+      .new_size
+      .0
+      .map_or(self.config.geometry.width, |v| v.get())
+      .max(DragResizeController::MIN_WIDTH);
+    let h = configure
+      .new_size
+      .1
+      .map_or(self.config.geometry.height, |v| v.get())
+      .max(DragResizeController::MIN_HEIGHT);
+
+    let size_changed = w != self.logical_size.0 || h != self.logical_size.1;
+    let is_resizing = configure.is_resizing();
+    let was_resizing = self.wayland.as_ref().is_some_and(|rt| rt.xdg_was_resizing);
+
+    if size_changed {
+      self.config.geometry.width = w;
+      self.config.geometry.height = h;
+      self.config_dirty = true;
+    }
+
+    window.set_window_geometry(0, 0, w, h);
+    self.apply_surface_scale_and_size(w, h);
+
+    let first_configure = self.wayland.as_ref().is_some_and(|rt| !rt.configured);
+    if let Some(rt) = &mut self.wayland {
+      rt.configured = true;
+      rt.frame_pending = false;
+      rt.xdg_was_resizing = is_resizing;
+    }
+
+    if was_resizing && !is_resizing && self.config_dirty {
+      self.persist_config();
+    }
+
+    if first_configure || size_changed {
+      let rects = self.input_region.active_rects(w as i32, h as i32);
+      self.apply_input_region(&rects);
+      self.needs_relayout = true;
+    }
+    self.needs_redraw = true;
+    self.render_and_schedule();
+  }
+}
+
+impl SeatHandler for WaylandApp {
+  fn seat_state(&mut self) -> &mut SeatState {
+    &mut self
+      .wayland
+      .as_mut()
+      .expect("Wayland runtime initialized")
+      .seat_state
+  }
+
+  fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+    self.ensure_seat_tracked(&seat);
+  }
+
+  fn new_capability(
+    &mut self,
+    _conn: &Connection,
+    qh: &QueueHandle<Self>,
+    seat: wl_seat::WlSeat,
+    capability: Capability,
+  ) {
+    self.ensure_seat_tracked(&seat);
+
+    if capability == Capability::Keyboard {
+      let needs_kbd = self
+        .wayland
+        .as_ref()
+        .and_then(|rt| rt.seats.iter().find(|s| s.seat == seat))
+        .is_some_and(|s| s.keyboard.is_none());
+      if needs_kbd {
+        let kbd = self
+          .wayland
+          .as_mut()
+          .unwrap()
+          .seat_state
+          .get_keyboard(qh, &seat, None);
+        if let Ok(keyboard) = kbd
+          && let Some(seat_obj) = self
+            .wayland
+            .as_mut()
+            .unwrap()
+            .seats
+            .iter_mut()
+            .find(|s| s.seat == seat)
+        {
+          seat_obj.keyboard = Some(keyboard);
+        }
+      }
+    }
+
+    if capability == Capability::Pointer {
+      let needs_ptr = self
+        .wayland
+        .as_ref()
+        .and_then(|rt| rt.seats.iter().find(|s| s.seat == seat))
+        .is_some_and(|s| s.pointer.is_none());
+      if needs_ptr {
+        let ptr = self.spawn_pointer(qh, &seat);
+        if let Some(seat_obj) = self
+          .wayland
+          .as_mut()
+          .unwrap()
+          .seats
+          .iter_mut()
+          .find(|s| s.seat == seat)
+        {
+          seat_obj.pointer = Some(ptr);
+        }
+      }
+    }
+  }
+
+  fn remove_capability(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    seat: wl_seat::WlSeat,
+    capability: Capability,
+  ) {
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    let Some(seat_obj) = rt.seats.iter_mut().find(|s| s.seat == seat) else {
+      return;
+    };
+    if capability == Capability::Keyboard
+      && let Some(kbd) = seat_obj.keyboard.take()
+    {
+      kbd.release();
+    }
+    if capability == Capability::Pointer {
+      seat_obj.pointer = None;
+    }
+  }
+
+  fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+    if let Some(rt) = &mut self.wayland {
+      rt.seats.retain(|s| s.seat != seat);
+    }
+  }
+}
+
+impl KeyboardHandler for WaylandApp {
+  fn enter(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    _keyboard: &wl_keyboard::WlKeyboard,
+    surface: &wl_surface::WlSurface,
+    _serial: u32,
+    _raw: &[u32],
+    _keysyms: &[Keysym],
+  ) {
+    if self.overlay_wl_surface().as_ref() == Some(surface) {
+      self.keyboard_focus = true;
+    }
+  }
+
+  fn leave(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    _keyboard: &wl_keyboard::WlKeyboard,
+    surface: &wl_surface::WlSurface,
+    _serial: u32,
+  ) {
+    if self.overlay_wl_surface().as_ref() == Some(surface) {
+      self.keyboard_focus = false;
+    }
+  }
+
+  fn press_key(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    _keyboard: &wl_keyboard::WlKeyboard,
+    _serial: u32,
+    event: KeyEvent,
+  ) {
+    if self.keyboard_focus {
+      self.handle_key_shortcut(event.keysym);
+    }
+  }
+
+  fn repeat_key(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    _keyboard: &wl_keyboard::WlKeyboard,
+    _serial: u32,
+    event: KeyEvent,
+  ) {
+    if self.keyboard_focus && matches!(event.keysym, Keysym::Up | Keysym::Down) {
+      self.handle_key_shortcut(event.keysym);
+    }
+  }
+
+  fn release_key(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    _keyboard: &wl_keyboard::WlKeyboard,
+    _serial: u32,
+    _event: KeyEvent,
+  ) {
+  }
+
+  fn update_modifiers(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    _keyboard: &wl_keyboard::WlKeyboard,
+    _serial: u32,
+    _modifiers: Modifiers,
+    _raw_modifiers: RawModifiers,
+    _layout: u32,
+  ) {
+  }
+}
+
+impl PointerHandler for WaylandApp {
+  fn pointer_frame(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    pointer: &wl_pointer::WlPointer,
+    events: &[PointerEvent],
+  ) {
+    let Some(overlay_surface) = self.overlay_wl_surface() else {
+      return;
+    };
+
+    for event in events {
+      if event.surface != overlay_surface {
+        continue;
+      }
+
+      let (sw, sh) = (self.logical_size.0 as i32, self.logical_size.1 as i32);
+      match event.kind {
+        PointerEventKind::Enter { .. } => {
+          let prev_hud = self.input_region.hud_visible();
+          if let Some(rects) =
+            self
+              .input_region
+              .on_pointer_enter(event.position.0, event.position.1, sw, sh)
+          {
+            self.apply_input_region(&rects);
+            self.sync_layer_interactivity();
+            self.needs_redraw = true;
+          } else if self.input_region.hud_visible() != prev_hud {
+            self.needs_redraw = true;
+          }
+          self.update_pointer_cursor(pointer, event.position);
+        }
+        PointerEventKind::Leave { .. } => {
+          let prev_hud = self.input_region.hud_visible();
+          if let Some(rects) = self.input_region.on_pointer_leave(sw, sh) {
+            self.apply_input_region(&rects);
+            self.sync_layer_interactivity();
+            self.needs_redraw = true;
+          } else if self.input_region.hud_visible() != prev_hud {
+            self.needs_redraw = true;
+          }
+        }
+        PointerEventKind::Motion { .. } => {
+          if self.drag.is_active() {
+            let out_w = self.active_output_logical_size().0;
+            let shift =
+              drag_surface_origin_delta(self.drag_start_geom, self.config.geometry, out_w);
+            self
+              .drag
+              .on_motion((event.position.0 + shift.0, event.position.1 + shift.1));
+            self.needs_redraw = true;
+          } else {
+            let prev_hud = self.input_region.hud_visible();
+            if let Some(rects) =
+              self
+                .input_region
+                .on_pointer_motion(event.position.0, event.position.1, sw, sh)
+            {
+              self.apply_input_region(&rects);
+              self.sync_layer_interactivity();
+              self.needs_redraw = true;
+            } else if self.input_region.hud_visible() != prev_hud {
+              self.needs_redraw = true;
+            }
+            self.update_pointer_cursor(pointer, event.position);
+          }
+        }
+        PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
+          if !self.input_region.is_click_through() {
+            let mode =
+              self
+                .drag
+                .hit_test_edge(event.position.0, event.position.1, self.config.geometry);
+            let is_layer = self
+              .wayland
+              .as_ref()
+              .and_then(|rt| rt.shell.as_ref())
+              .is_some_and(|s| matches!(s, OverlayShell::Layer(_)));
+            if is_layer {
+              if mode != DragMode::None {
+                self.drag.begin(mode, event.position, self.config.geometry);
+                self.drag_start_geom = self.config.geometry;
+                self.update_pointer_cursor(pointer, event.position);
+                self.ensure_playback_timer();
+              }
+            } else if let Some(rt) = &self.wayland
+              && let Some(OverlayShell::Xdg(window)) = &rt.shell
+              && let Some(seat_obj) = rt.seats.iter().find(|s| {
+                s.pointer
+                  .as_ref()
+                  .is_some_and(|p| p.wl_pointer() == pointer)
+              })
+            {
+              if mode == DragMode::Move {
+                window.move_(&seat_obj.seat, serial);
+              } else if let Some(edge) = resize_edge_for_drag_mode(mode) {
+                window.resize(&seat_obj.seat, serial, edge);
+              }
+            }
+          }
+        }
+        PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+          if self.drag.is_active() {
+            self.flush_drag_step(true);
+            self.drag.end();
+            self.update_pointer_cursor(pointer, event.position);
+            if self.config_dirty {
+              self.persist_config();
+            }
+          }
+        }
+        PointerEventKind::Axis { vertical, .. } => {
+          let dy_px = if vertical.absolute.abs() > f64::EPSILON {
+            vertical.absolute as f32
+          } else if vertical.value120 != 0 {
+            (vertical.value120 as f32 / 120.0) * SCROLL_NOTCH_PX
+          } else if vertical.discrete != 0 {
+            vertical.discrete as f32 * SCROLL_NOTCH_PX
+          } else {
+            0.0
+          };
+          if dy_px.abs() > f32::EPSILON {
+            let reading_line_y = self.reading_line_y();
+            self.playback.manual_scroll_delta(
+              dy_px,
+              &self.script_doc.tokens,
+              reading_line_y,
+              self.content_height,
+            );
+            self.mark_spring_settling();
+            self.needs_redraw = true;
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+}
+
+impl ShmHandler for WaylandApp {
+  fn shm_state(&mut self) -> &mut Shm {
+    self
+      .wayland
+      .as_mut()
+      .expect("Wayland runtime initialized")
+      .shm
+      .as_mut()
+      .expect("wl_shm initialized")
+  }
+}
+
+impl DataDeviceHandler for WaylandApp {
+  fn enter(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    data_device: &WlDataDevice,
+    _x: f64,
+    _y: f64,
+    surface: &wl_surface::WlSurface,
+  ) {
+    if self.overlay_wl_surface().as_ref() != Some(surface) {
+      return;
+    }
+    let Some(rt) = &self.wayland else {
+      return;
+    };
+    let Some(device) = rt
+      .seats
+      .iter()
+      .filter_map(|s| s.data_device.as_ref())
+      .find(|d| d.inner() == data_device)
+    else {
+      return;
+    };
+    let Some(offer) = device.data().drag_offer() else {
+      return;
+    };
+    let accepts = offer.with_mime_types(|mimes| mimes.iter().any(|m| m == "text/uri-list"));
+    if accepts {
+      offer.accept_mime_type(offer.serial, Some("text/uri-list".to_string()));
+      offer.set_actions(DndAction::Copy, DndAction::Copy);
+    } else {
+      offer.accept_mime_type(offer.serial, None);
+    }
+  }
+
+  fn leave(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _data_device: &WlDataDevice) {}
+
+  fn motion(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    _data_device: &WlDataDevice,
+    _x: f64,
+    _y: f64,
+  ) {
+  }
+
+  fn selection(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    _data_device: &WlDataDevice,
+  ) {
+  }
+
+  fn drop_performed(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    data_device: &WlDataDevice,
+  ) {
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    let Some(device) = rt
+      .seats
+      .iter()
+      .filter_map(|s| s.data_device.as_ref())
+      .find(|d| d.inner() == data_device)
+    else {
+      return;
+    };
+    let Some(offer) = device.data().drag_offer() else {
+      return;
+    };
+    let has_uri_list = offer.with_mime_types(|mimes| mimes.iter().any(|m| m == "text/uri-list"));
+    if !has_uri_list {
+      offer.finish();
+      offer.destroy();
+      return;
+    }
+
+    let read_pipe = match offer.receive("text/uri-list".to_string()) {
+      Ok(pipe) => pipe,
+      Err(err) => {
+        tracing::warn!("failed to receive dropped text/uri-list offer: {err}");
+        offer.finish();
+        offer.destroy();
+        return;
+      }
+    };
+
+    let offer_clone = offer.clone();
+    let loop_handle = rt.loop_handle.clone();
+    rt.dnd_offers.push(PendingDndOffer {
+      offer: offer.clone(),
+      data: Vec::new(),
+      token: None,
+    });
+
+    match loop_handle.insert_source(read_pipe, move |_, file_ev, app| {
+      let Some(rt) = &mut app.wayland else {
+        return PostAction::Remove;
+      };
+      let Some(pos) = rt.dnd_offers.iter().position(|o| o.offer == offer_clone) else {
+        return PostAction::Remove;
+      };
+      let mut pending = rt.dnd_offers.swap_remove(pos);
+
+      // SAFETY: `calloop` guarantees `file_ev` stays open while the callback runs.
+      let file: &mut File = unsafe { file_ev.get_mut() };
+      let mut reader = BufReader::new(file);
+      let consumed = match reader.fill_buf() {
+        Ok([]) => {
+          pending.offer.finish();
+          pending.offer.destroy();
+          app.handle_dnd_drop_bytes(&pending.data);
+          return PostAction::Remove;
+        }
+        Ok(buf) => {
+          pending.data.extend_from_slice(buf);
+          let len = buf.len();
+          rt.dnd_offers.push(pending);
+          len
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+          rt.dnd_offers.push(pending);
+          return PostAction::Continue;
+        }
+        Err(err) => {
+          tracing::warn!("error reading DnD URI list pipe: {err}");
+          pending.offer.finish();
+          pending.offer.destroy();
+          return PostAction::Remove;
+        }
+      };
+      reader.consume(consumed);
+      PostAction::Continue
+    }) {
+      Ok(token) => {
+        if let Some(last) = rt.dnd_offers.last_mut() {
+          last.token = Some(token);
+        }
+      }
+      Err(err) => {
+        tracing::warn!("failed to register DnD read pipe in event loop: {err}");
+        if let Some(pos) = rt.dnd_offers.iter().position(|o| o.offer == offer) {
+          let pending = rt.dnd_offers.swap_remove(pos);
+          pending.offer.finish();
+          pending.offer.destroy();
+        }
+      }
+    }
+  }
+}
+
+impl DataOfferHandler for WaylandApp {
+  fn source_actions(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    offer: &mut DragOffer,
+    actions: DndAction,
+  ) {
+    if actions.contains(DndAction::Copy) {
+      offer.set_actions(DndAction::Copy, DndAction::Copy);
+    } else if !actions.is_empty() {
+      offer.set_actions(actions, actions);
+    }
+  }
+
+  fn selected_action(
+    &mut self,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+    _offer: &mut DragOffer,
+    _actions: DndAction,
+  ) {
+  }
+}
+
+impl ProvidesRegistryState for WaylandApp {
+  fn registry(&mut self) -> &mut RegistryState {
+    &mut self
+      .wayland
+      .as_mut()
+      .expect("Wayland runtime initialized")
+      .registry_state
+  }
+
+  registry_handlers![OutputState, SeatState];
+}
+
+impl Dispatch<WpFractionalScaleV1, SurfaceScaleTag> for WaylandApp {
+  fn event(
+    state: &mut Self,
+    _proxy: &WpFractionalScaleV1,
+    event: wp_fractional_scale_v1::Event,
+    data: &SurfaceScaleTag,
+    _conn: &Connection,
+    _qh: &QueueHandle<Self>,
+  ) {
+    let is_active = state
+      .wayland
+      .as_ref()
+      .is_some_and(|rt| rt.active_scale_tag == data.0);
+    if !is_active {
+      return;
+    }
+    if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+      let next = FractionalScale::from_scale_120(scale);
+      if next != state.scale {
+        state.scale = next;
+        state.apply_surface_scale_and_size(state.logical_size.0, state.logical_size.1);
+        state.needs_relayout = true;
+        state.needs_redraw = true;
+      }
+    }
+  }
+}
+
+delegate_registry!(WaylandApp);
+wayland_client::delegate_noop!(WaylandApp: ignore WpViewporter);
+wayland_client::delegate_noop!(WaylandApp: ignore WpViewport);
+wayland_client::delegate_noop!(WaylandApp: ignore WpFractionalScaleManagerV1);
+smithay_client_toolkit::delegate_dispatch2!(WaylandApp);
+
+#[cfg(test)]
+mod tests {
+  use std::path::PathBuf;
+
+  use smithay_client_toolkit::seat::keyboard::Keysym;
+
+  use super::*;
+  use crate::config::AppConfig;
+  use crate::playback::PlaybackState;
+
+  #[test]
+  fn select_output_picks_pinned_and_falls_back_without_mutating_config() {
+    let cfg = AppConfig {
+      pinned_output: Some("DP-2".to_string()),
+      ..AppConfig::default()
+    };
+
+    let outputs = vec![
+      OutputInfo {
+        name: "eDP-1".to_string(),
+        description: "Built-in Display".to_string(),
+        logical_size: (1920, 1080),
+      },
+      OutputInfo {
+        name: "DP-2".to_string(),
+        description: "Studio Monitor".to_string(),
+        logical_size: (2560, 1440),
+      },
+    ];
+
+    assert_eq!(
+      select_output(&outputs, cfg.pinned_output.as_deref()),
+      Some(1)
+    );
+    assert_eq!(
+      WaylandApp::select_output(&outputs, cfg.pinned_output.as_deref()),
+      Some(1)
+    );
+
+    let disconnected = vec![outputs[0].clone()];
+    assert_eq!(
+      select_output(&disconnected, cfg.pinned_output.as_deref()),
+      Some(0)
+    );
+    assert_eq!(cfg.pinned_output.as_deref(), Some("DP-2"));
+    assert_eq!(select_output(&outputs, None), Some(0));
+  }
+
+  #[test]
+  fn select_output_returns_none_when_empty() {
+    assert_eq!(select_output(&[], Some("DP-2")), None);
+    assert_eq!(select_output(&[], None), None);
+  }
+
+  #[test]
+  fn keyboard_shortcuts_update_playback_click_through_setup_and_exit() {
+    let cfg = AppConfig::default();
+    let mut app = WaylandApp::new_for_test(cfg);
+    assert_eq!(app.playback().state(), PlaybackState::Paused);
+    assert_eq!(app.playback().manual_wpm(), 140);
+    assert!(!app.input_region_state().is_click_through());
+    assert!(!app.is_setup_open());
+    assert!(app.is_overlay_visible());
+    assert!(!app.should_exit());
+
+    app.handle_key_shortcut(Keysym::space);
+    assert_eq!(app.playback().state(), PlaybackState::Playing);
+    app.handle_key_shortcut(Keysym::space);
+    assert_eq!(app.playback().state(), PlaybackState::Paused);
+
+    app.handle_key_shortcut(Keysym::Up);
+    assert_eq!(app.playback().manual_wpm(), 150);
+    assert_eq!(app.config().playback.manual_wpm, 150);
+    app.handle_key_shortcut(Keysym::Down);
+    assert_eq!(app.playback().manual_wpm(), 140);
+    assert_eq!(app.config().playback.manual_wpm, 140);
+
+    app.handle_key_shortcut(Keysym::r);
+    assert!(matches!(
+      app.playback().state(),
+      PlaybackState::Countdown { .. }
+    ));
+
+    app.handle_key_shortcut(Keysym::Home);
+    assert!(matches!(
+      app.playback().state(),
+      PlaybackState::Countdown { .. }
+    ));
+
+    app.handle_key_shortcut(Keysym::c);
+    assert!(app.input_region_state().is_click_through());
+    app.handle_key_shortcut(Keysym::C);
+    assert!(!app.input_region_state().is_click_through());
+
+    app.handle_key_shortcut(Keysym::s);
+    assert!(app.is_setup_open());
+    app.handle_key_shortcut(Keysym::S);
+    assert!(!app.is_setup_open());
+
+    app.handle_key_shortcut(Keysym::Escape);
+    assert!(!app.is_overlay_visible());
+    assert!(app.should_exit());
+  }
+
+  #[test]
+  fn parse_dnd_uri_list_extracts_first_markdown_file() {
+    let payload = "# comment\r\nfile:///tmp/photo.png\r\nfile:///home/user/My%20Script.md\r\n";
+    assert_eq!(
+      parse_dnd_uri_list(payload),
+      Some(PathBuf::from("/home/user/My Script.md"))
+    );
+
+    let localhost = "file://localhost/tmp/notes.MARKDOWN\n";
+    assert_eq!(
+      parse_dnd_uri_list(localhost),
+      Some(PathBuf::from("/tmp/notes.MARKDOWN"))
+    );
+
+    assert_eq!(parse_dnd_uri_list("file:///tmp/image.png\r\n"), None);
+    assert_eq!(parse_dnd_uri_list(""), None);
+  }
+
+  #[test]
+  fn drag_surface_origin_delta_compensates_for_layer_shift() {
+    let start = OverlayGeometry {
+      width: 780,
+      height: 260,
+      top_margin: 8,
+      horizontal_offset: 0,
+    };
+    let shifted = OverlayGeometry {
+      width: 780,
+      height: 260,
+      top_margin: 20,
+      horizontal_offset: 25,
+    };
+    assert_eq!(
+      drag_surface_origin_delta(start, shifted, 1920),
+      (25.0, 12.0)
+    );
+  }
+}
