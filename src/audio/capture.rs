@@ -581,37 +581,23 @@ fn run_capture_loop(
     }
   };
 
-  let mut audio_info = AudioInfoRaw::new();
-  audio_info.set_format(AudioFormat::F32LE);
-  audio_info.set_rate(TARGET_SAMPLE_RATE);
-  audio_info.set_channels(1);
-
-  let format_obj = spa::pod::Object {
-    type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
-    id: spa::param::ParamType::EnumFormat.as_raw(),
-    properties: audio_info.into(),
-  };
-
-  let serialized = match PodSerializer::serialize(
-    std::io::Cursor::new(Vec::new()),
-    &spa::pod::Value::Object(format_obj),
-  ) {
-    Ok((cursor, _)) => cursor.into_inner(),
+  let pod_buffers = match build_capture_format_pods() {
+    Ok(pods) => pods,
     Err(err) => {
-      let _ = ready_tx.send(Err(AudioError::StreamError(format!(
-        "failed to serialize PipeWire audio format pod: {err}"
-      ))));
+      let _ = ready_tx.send(Err(err));
       return;
     }
   };
-
-  let Some(pod) = Pod::from_bytes(&serialized) else {
+  let (Some(preferred_pod), Some(fallback_pod)) = (
+    Pod::from_bytes(&pod_buffers[0]),
+    Pod::from_bytes(&pod_buffers[1]),
+  ) else {
     let _ = ready_tx.send(Err(AudioError::StreamError(
       "serialized PipeWire audio format pod was invalid".to_string(),
     )));
     return;
   };
-  let mut params = [pod];
+  let mut params = [preferred_pod, fallback_pod];
 
   if let Err(err) = stream.connect(
     spa::utils::Direction::Input,
@@ -635,6 +621,52 @@ fn run_capture_loop(
   drop(stream);
   drop(_core_listener);
   drop(_quit_receiver);
+}
+
+fn build_audio_enum_format_pod(
+  format: AudioFormat,
+  rate: Option<u32>,
+  channels: Option<u32>,
+) -> Result<Vec<u8>, AudioError> {
+  let mut audio_info = AudioInfoRaw::new();
+  audio_info.set_format(format);
+  if let Some(rate) = rate {
+    audio_info.set_rate(rate);
+  }
+  if let Some(channels) = channels {
+    audio_info.set_channels(channels);
+  }
+
+  let format_obj = spa::pod::Object {
+    type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+    id: spa::param::ParamType::EnumFormat.as_raw(),
+    properties: audio_info.into(),
+  };
+
+  let (cursor, _) = PodSerializer::serialize(
+    std::io::Cursor::new(Vec::new()),
+    &spa::pod::Value::Object(format_obj),
+  )
+  .map_err(|err| {
+    AudioError::StreamError(format!(
+      "failed to serialize PipeWire audio format pod: {err}"
+    ))
+  })?;
+
+  let bytes = cursor.into_inner();
+  if Pod::from_bytes(&bytes).is_none() {
+    return Err(AudioError::StreamError(
+      "serialized PipeWire audio format pod was invalid".to_string(),
+    ));
+  }
+  Ok(bytes)
+}
+
+fn build_capture_format_pods() -> Result<[Vec<u8>; 2], AudioError> {
+  let preferred =
+    build_audio_enum_format_pod(AudioFormat::F32LE, Some(TARGET_SAMPLE_RATE), Some(1))?;
+  let fallback = build_audio_enum_format_pod(AudioFormat::F32LE, None, None)?;
+  Ok([preferred, fallback])
 }
 
 fn is_audio_source_media_class(media_class: &str) -> bool {
@@ -712,5 +744,37 @@ mod tests {
       1024,
     );
     assert!(matches!(res, Err(AudioError::PipeWireUnavailable(_))));
+  }
+
+  #[test]
+  fn builds_preferred_16khz_mono_and_unconstrained_f32le_fallback_pods() {
+    let [preferred_bytes, fallback_bytes] =
+      build_capture_format_pods().expect("format pods should serialize cleanly");
+
+    let preferred_pod = Pod::from_bytes(&preferred_bytes).expect("valid preferred pod");
+    let (media_type, media_subtype) =
+      format_utils::parse_format(preferred_pod).expect("preferred format header");
+    assert_eq!(media_type, MediaType::Audio);
+    assert_eq!(media_subtype, MediaSubtype::Raw);
+    let mut preferred_info = AudioInfoRaw::new();
+    preferred_info
+      .parse(preferred_pod)
+      .expect("preferred AudioInfoRaw parse");
+    assert_eq!(preferred_info.format(), AudioFormat::F32LE);
+    assert_eq!(preferred_info.rate(), TARGET_SAMPLE_RATE);
+    assert_eq!(preferred_info.channels(), 1);
+
+    let fallback_pod = Pod::from_bytes(&fallback_bytes).expect("valid fallback pod");
+    let (fb_type, fb_subtype) =
+      format_utils::parse_format(fallback_pod).expect("fallback format header");
+    assert_eq!(fb_type, MediaType::Audio);
+    assert_eq!(fb_subtype, MediaSubtype::Raw);
+    let mut fallback_info = AudioInfoRaw::new();
+    fallback_info
+      .parse(fallback_pod)
+      .expect("fallback AudioInfoRaw parse");
+    assert_eq!(fallback_info.format(), AudioFormat::F32LE);
+    assert_eq!(fallback_info.rate(), 0);
+    assert_eq!(fallback_info.channels(), 0);
   }
 }
