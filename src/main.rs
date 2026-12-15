@@ -1,9 +1,11 @@
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser as _;
-use kprompter::cli::{CliArgs, ScriptSource, read_stdin_script};
+use kprompter::cli::{CliArgs, CliCommand, ModelsSubcommand, ScriptSource, read_stdin_script};
 use kprompter::config::AppConfig;
+use kprompter::speech::{DownloadStage, ModelError, ModelKind, ModelManager};
 use kprompter::wayland::WaylandApp;
 use tracing_subscriber::EnvFilter;
 
@@ -27,6 +29,151 @@ fn load_initial_script(source: ScriptSource) -> Result<Option<(String, Option<Pa
   }
 }
 
+fn run_models_subcommand(
+  subcmd: ModelsSubcommand,
+  mgr: &ModelManager,
+  active_model: &str,
+) -> ExitCode {
+  match subcmd {
+    ModelsSubcommand::List => {
+      println!("Models directory: {}", mgr.root_dir().display());
+      for spec in ModelManager::registry() {
+        let status = if mgr.is_installed(spec.id) {
+          "installed"
+        } else {
+          "not installed"
+        };
+        let kind = match spec.kind {
+          ModelKind::Vad => "vad",
+          ModelKind::StreamingAsr => "asr",
+        };
+        let lang = format!("{:?}", spec.language).to_lowercase();
+        let active = if spec.id == active_model {
+          " [active]"
+        } else {
+          ""
+        };
+        println!(
+          "  {:<32} {:<4} {:<12} {:>4} MB  {}{}",
+          spec.id, kind, lang, spec.approx_size_mb, status, active
+        );
+      }
+      ExitCode::SUCCESS
+    }
+    ModelsSubcommand::Download { model_id } => {
+      println!("Downloading '{model_id}'...");
+      let mut last_stage: Option<DownloadStage> = None;
+      let mut last_reported_mb: u64 = 0;
+      match mgr.download_model(&model_id, |progress| {
+        let current_mb = progress.downloaded_bytes / (1024 * 1024);
+        let stage_changed = last_stage != Some(progress.stage);
+        match progress.stage {
+          DownloadStage::Downloading => {
+            if stage_changed || current_mb >= last_reported_mb + 5 {
+              last_reported_mb = current_mb;
+              if let Some(total) = progress.total_bytes {
+                let total_mb = total / (1024 * 1024);
+                println!("  downloading: {current_mb} / {total_mb} MiB");
+              } else {
+                println!("  downloading: {current_mb} MiB");
+              }
+              let _ = std::io::stdout().flush();
+            }
+          }
+          DownloadStage::Verifying if stage_changed => {
+            println!("  verifying SHA-256...");
+          }
+          DownloadStage::Extracting if stage_changed => {
+            println!("  extracting model files...");
+          }
+          DownloadStage::Completed | DownloadStage::Verifying | DownloadStage::Extracting => {}
+        }
+        last_stage = Some(progress.stage);
+      }) {
+        Ok(path) => {
+          println!("Installed '{model_id}' to {}", path.display());
+          if ModelManager::find_spec(&model_id).is_some_and(|s| s.kind == ModelKind::StreamingAsr)
+            && !mgr.is_installed("silero-vad")
+          {
+            println!(
+              "Note: 'silero-vad' is also required for Voice Sync (run: kprompter models download silero-vad)"
+            );
+          }
+          ExitCode::SUCCESS
+        }
+        Err(err) => {
+          eprintln!("kprompter: {err}");
+          if matches!(err, ModelError::UnknownModel(_)) {
+            let ids = ModelManager::registry()
+              .iter()
+              .map(|spec| spec.id)
+              .collect::<Vec<_>>()
+              .join(", ");
+            eprintln!("Available models: {ids}");
+          }
+          ExitCode::FAILURE
+        }
+      }
+    }
+    ModelsSubcommand::Verify { model_id } => match model_id {
+      Some(id) => match mgr.verify_installed(&id) {
+        Ok(true) => {
+          println!("{id}: OK");
+          ExitCode::SUCCESS
+        }
+        Ok(false) => {
+          eprintln!("kprompter: {id}: FAILED verification");
+          ExitCode::FAILURE
+        }
+        Err(err) => {
+          eprintln!("kprompter: {err}");
+          ExitCode::FAILURE
+        }
+      },
+      None => {
+        let mut checked = 0_usize;
+        let mut all_ok = true;
+        for spec in ModelManager::registry() {
+          if !mgr.model_dir(spec.id).exists() {
+            continue;
+          }
+          checked += 1;
+          match mgr.verify_installed(spec.id) {
+            Ok(true) => println!("{}: OK", spec.id),
+            Ok(false) => {
+              eprintln!("kprompter: {}: FAILED verification", spec.id);
+              all_ok = false;
+            }
+            Err(err) => {
+              eprintln!("kprompter: {}: {err}", spec.id);
+              all_ok = false;
+            }
+          }
+        }
+        if checked == 0 {
+          println!("No models installed in {}", mgr.root_dir().display());
+          return ExitCode::SUCCESS;
+        }
+        if all_ok {
+          ExitCode::SUCCESS
+        } else {
+          ExitCode::FAILURE
+        }
+      }
+    },
+    ModelsSubcommand::Remove { model_id } => match mgr.remove_model(&model_id) {
+      Ok(()) => {
+        println!("Removed model '{model_id}'");
+        ExitCode::SUCCESS
+      }
+      Err(err) => {
+        eprintln!("kprompter: {err}");
+        ExitCode::FAILURE
+      }
+    },
+  }
+}
+
 fn main() -> ExitCode {
   init_tracing();
 
@@ -39,6 +186,11 @@ fn main() -> ExitCode {
 
   let mut config = load_result.config;
   args.apply_overrides(&mut config);
+
+  if let Some(CliCommand::Models(subcmd)) = args.command {
+    let mgr = ModelManager::new(AppConfig::models_dir());
+    return run_models_subcommand(subcmd, &mgr, &config.speech.active_model);
+  }
 
   let initial_script = match load_initial_script(args.script_source()) {
     Ok(script) => script,
@@ -62,4 +214,86 @@ fn main() -> ExitCode {
   }
 
   ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn models_cli_list_verify_remove_return_expected_exit_codes() {
+    let dir = std::env::temp_dir().join(format!("kprompter_cli_models_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mgr = ModelManager::new(dir.clone());
+
+    assert_eq!(
+      run_models_subcommand(ModelsSubcommand::List, &mgr, "zipformer-en-int8"),
+      ExitCode::SUCCESS
+    );
+    assert_eq!(
+      run_models_subcommand(
+        ModelsSubcommand::Verify { model_id: None },
+        &mgr,
+        "zipformer-en-int8"
+      ),
+      ExitCode::SUCCESS
+    );
+    assert_eq!(
+      run_models_subcommand(
+        ModelsSubcommand::Verify {
+          model_id: Some("silero-vad".to_string()),
+        },
+        &mgr,
+        "zipformer-en-int8",
+      ),
+      ExitCode::FAILURE
+    );
+
+    let vad = ModelManager::find_spec("silero-vad").unwrap();
+    let installed = mgr
+      .install_from_reader(vad, &b"vad-bytes"[..], None, |_| {})
+      .unwrap();
+    assert_eq!(
+      run_models_subcommand(
+        ModelsSubcommand::Verify { model_id: None },
+        &mgr,
+        "zipformer-en-int8",
+      ),
+      ExitCode::SUCCESS
+    );
+
+    std::fs::write(installed.join("silero_vad.onnx"), b"tampered").unwrap();
+    assert_eq!(
+      run_models_subcommand(
+        ModelsSubcommand::Verify {
+          model_id: Some("silero-vad".to_string()),
+        },
+        &mgr,
+        "zipformer-en-int8",
+      ),
+      ExitCode::FAILURE
+    );
+    assert_eq!(
+      run_models_subcommand(
+        ModelsSubcommand::Remove {
+          model_id: "silero-vad".to_string(),
+        },
+        &mgr,
+        "zipformer-en-int8",
+      ),
+      ExitCode::SUCCESS
+    );
+    assert_eq!(
+      run_models_subcommand(
+        ModelsSubcommand::Download {
+          model_id: "nonexistent".to_string(),
+        },
+        &mgr,
+        "zipformer-en-int8",
+      ),
+      ExitCode::FAILURE
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 }

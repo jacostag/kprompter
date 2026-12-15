@@ -1,6 +1,11 @@
 pub mod aligner;
+pub mod models;
 
 pub use aligner::{AlignerConfig, AlignmentUpdate, RecoveryKind, ScriptConstrainedAligner};
+pub use models::{
+  DownloadProgress, DownloadStage, InstalledModelPaths, ModelError, ModelKind, ModelManager,
+  ModelSpec, sha256_hex,
+};
 
 /// Snapshot of the speech-aligned reading position and pacing published for playback kinematics.
 #[derive(Debug, Clone, Copy, PartialEq)]

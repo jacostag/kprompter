@@ -7,6 +7,7 @@ description = "Native Wayland voice-synced teleprompter overlay"
 [dependencies]
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "file_chooser"] }
 bytemuck = { version = "1.25", features = ["derive"] }
+bzip2 = "0.6"
 calloop = "0.14"
 clap = { version = "4.6", features = ["derive"] }
 cosmic-text = "0.19"
@@ -18,10 +19,13 @@ ksni = { version = "0.3", default-features = false, features = ["async-io"] }
 notify = "8.2"
 pulldown-cmark = "0.13"
 serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.11"
 smithay-client-toolkit = { version = "0.21", features = ["system"] }
+tar = { version = "0.4", default-features = false }
 thiserror = "2.0"
 toml = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 wgpu = "30.0"
 wl-clipboard-rs = "0.9"
