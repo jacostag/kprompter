@@ -757,6 +757,9 @@ impl OverlayRenderer {
 
   /// Renders a single overlay frame (scrim, edge-faded text, unfaded progress/countdown, and HUD).
   ///
+  /// Returns `Ok(true)` when a frame was submitted and presented to the surface, or `Ok(false)`
+  /// when rendering was skipped cleanly (zero surface size, `Timeout`, `Occluded`, or `Outdated`).
+  ///
   /// `hud_prepare` runs before any render pass begins so it can safely record staging uploads
   /// (such as `egui_wgpu::Renderer::update_buffers`) onto the unlocked `CommandEncoder` and return
   /// any extra command buffers. `hud_render` runs inside the final active render pass after text,
@@ -771,21 +774,21 @@ impl OverlayRenderer {
     params: OverlayFrameParams,
     hud_prepare: impl FnOnce(&mut wgpu::CommandEncoder) -> Vec<wgpu::CommandBuffer>,
     hud_render: impl FnOnce(&mut wgpu::RenderPass<'static>),
-  ) -> Result<(), RenderError> {
+  ) -> Result<bool, RenderError> {
     let (phys_w, phys_h) = surface.size();
     if phys_w == 0 || phys_h == 0 {
-      return Ok(());
+      return Ok(false);
     }
 
     let frame = match surface.surface.get_current_texture() {
       wgpu::CurrentSurfaceTexture::Success(frame)
       | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
       wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-        return Ok(());
+        return Ok(false);
       }
       wgpu::CurrentSurfaceTexture::Outdated => {
         surface.reconfigure(ctx);
-        return Ok(());
+        return Ok(false);
       }
       wgpu::CurrentSurfaceTexture::Lost => return Err(RenderError::SurfaceLost),
       wgpu::CurrentSurfaceTexture::Validation => return Err(RenderError::SurfaceValidation),
@@ -800,7 +803,7 @@ impl OverlayRenderer {
     ctx.queue.submit(cmd_bufs);
     ctx.queue.present(frame);
     self.atlas.trim();
-    Ok(())
+    Ok(true)
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1351,7 +1354,7 @@ mod tests {
       egui_renderer: &std::cell::RefCell<egui_wgpu::Renderer>,
       paint_jobs: &[egui::ClippedPrimitive],
       screen_desc: &egui_wgpu::ScreenDescriptor,
-    ) -> Result<(), RenderError> {
+    ) -> Result<bool, RenderError> {
       renderer.render_frame(
         ctx,
         surface,

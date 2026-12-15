@@ -73,6 +73,7 @@ const SCROLL_NOTCH_PX: f32 = 48.0;
 const TIMER_INTERVAL: Duration = Duration::from_millis(33);
 const SPRING_SETTLE_DURATION: Duration = Duration::from_millis(750);
 const OCCLUDED_FRAME_TIMEOUT: Duration = Duration::from_millis(60);
+const LAYER_CLOSED_GRACE_PERIOD: Duration = Duration::from_millis(150);
 
 /// Summary metadata for a connected Wayland `wl_output` used for monitor pinning and Setup UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +209,76 @@ struct TrackedOutput {
   wl_output: wl_output::WlOutput,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClosedResolution {
+  Idle,
+  Pending,
+  Expired,
+}
+
+/// Tracks active and recently-closed layer-shell outputs across `closed` / `output_destroyed` orderings.
+#[derive(Debug)]
+struct LayerLifecycleState<O> {
+  active_output: Option<O>,
+  pending_closed_output: Option<O>,
+  pending_closed_deadline: Option<Instant>,
+}
+
+impl<O> Default for LayerLifecycleState<O> {
+  fn default() -> Self {
+    Self {
+      active_output: None,
+      pending_closed_output: None,
+      pending_closed_deadline: None,
+    }
+  }
+}
+
+impl<O: PartialEq + Clone> LayerLifecycleState<O> {
+  fn on_surface_created(&mut self, output: Option<O>) {
+    self.active_output = output;
+    self.pending_closed_output = None;
+    self.pending_closed_deadline = None;
+  }
+
+  fn on_surface_destroyed(&mut self) {
+    self.active_output = None;
+  }
+
+  fn on_layer_closed(&mut self, now: Instant, grace: Duration) {
+    if let Some(active) = self.active_output.take() {
+      self.pending_closed_output = Some(active);
+    }
+    self.pending_closed_deadline = Some(now + grace);
+  }
+
+  fn on_output_destroyed(&mut self, destroyed: &O) -> bool {
+    let matches_active = self.active_output.as_ref() == Some(destroyed);
+    let matches_pending = self.pending_closed_output.as_ref() == Some(destroyed);
+    if matches_active {
+      self.active_output = None;
+    }
+    if matches_pending {
+      self.pending_closed_output = None;
+      self.pending_closed_deadline = None;
+    }
+    matches_active || matches_pending
+  }
+
+  fn poll_closed_timeout(&mut self, now: Instant) -> ClosedResolution {
+    let Some(deadline) = self.pending_closed_deadline else {
+      return ClosedResolution::Idle;
+    };
+    if now < deadline {
+      ClosedResolution::Pending
+    } else {
+      self.pending_closed_output = None;
+      self.pending_closed_deadline = None;
+      ClosedResolution::Expired
+    }
+  }
+}
+
 /// Wayland runtime resources ordered strictly for safe protocol/GPU teardown.
 struct WaylandRuntime {
   // GPU swapchain surface MUST drop before its underlying `wl_surface` (`shell`).
@@ -241,18 +312,20 @@ struct WaylandRuntime {
   fractional_scale_manager: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
 
   tracked_outputs: Vec<TrackedOutput>,
-  active_wl_output: Option<wl_output::WlOutput>,
+  layer_lifecycle: LayerLifecycleState<wl_output::WlOutput>,
   active_output_name: Option<String>,
   current_interactivity: Option<KeyboardInteractivity>,
   current_cursor: Option<CursorIcon>,
   surface_serial: u64,
   active_scale_tag: u64,
 
+  initialized: bool,
   configured: bool,
   frame_pending: bool,
-  frame_callback_active: bool,
+  frame_callback_queued: bool,
+  resize_awaiting_configure: bool,
   xdg_was_resizing: bool,
-  layer_closed_pending_check: bool,
+  render_retry_after: Option<Instant>,
   last_render_at: Instant,
 
   qh: QueueHandle<WaylandApp>,
@@ -366,17 +439,19 @@ impl WaylandApp {
       viewporter,
       fractional_scale_manager,
       tracked_outputs: Vec::new(),
-      active_wl_output: None,
+      layer_lifecycle: LayerLifecycleState::default(),
       active_output_name: None,
       current_interactivity: None,
       current_cursor: None,
       surface_serial: 0,
       active_scale_tag: 0,
+      initialized: false,
       configured: false,
       frame_pending: false,
-      frame_callback_active: false,
+      frame_callback_queued: false,
+      resize_awaiting_configure: false,
       xdg_was_resizing: false,
-      layer_closed_pending_check: false,
+      render_retry_after: None,
       last_render_at: Instant::now(),
       qh,
       loop_handle: loop_handle.clone(),
@@ -414,12 +489,16 @@ impl WaylandApp {
 
     app.rebuild_outputs(None);
     app.sync_initial_seats();
+    if let Some(rt) = &mut app.wayland {
+      rt.initialized = true;
+    }
 
     if let Some(path) = script_path {
       app.start_script_watcher(path);
     }
 
-    if app.overlay_visible {
+    let has_shell = app.wayland.as_ref().is_some_and(|rt| rt.shell.is_some());
+    if should_create_initial_overlay(app.overlay_visible, has_shell) {
       app.create_overlay_surface()?;
     }
 
@@ -694,7 +773,7 @@ impl WaylandApp {
     let Some(rt) = &self.wayland else {
       return (0, 0);
     };
-    if let Some(active) = &rt.active_wl_output
+    if let Some(active) = &rt.layer_lifecycle.active_output
       && let Some(tracked) = rt.tracked_outputs.iter().find(|t| &t.wl_output == active)
     {
       return tracked.info.logical_size;
@@ -909,15 +988,20 @@ impl WaylandApp {
     rt.viewport = viewport;
     rt.fractional_scale = fractional_scale;
     rt.shell = Some(shell);
-    rt.active_wl_output = target_wl_output;
-    rt.active_output_name = target_name;
+    rt.layer_lifecycle.on_surface_created(if use_layer_shell {
+      target_wl_output
+    } else {
+      None
+    });
+    rt.active_output_name = if use_layer_shell { target_name } else { None };
     rt.current_interactivity = interactivity;
     rt.active_scale_tag = scale_tag;
     rt.configured = false;
     rt.frame_pending = false;
-    rt.frame_callback_active = false;
+    rt.frame_callback_queued = false;
+    rt.resize_awaiting_configure = false;
     rt.xdg_was_resizing = false;
-    rt.layer_closed_pending_check = false;
+    rt.render_retry_after = None;
 
     self.needs_relayout = true;
     self.needs_redraw = true;
@@ -943,14 +1027,15 @@ impl WaylandApp {
     rt.viewport = None;
     rt.fractional_scale = None;
     rt.shell = None;
-    rt.active_wl_output = None;
+    rt.layer_lifecycle.on_surface_destroyed();
     rt.active_output_name = None;
     rt.current_interactivity = None;
     rt.configured = false;
     rt.frame_pending = false;
-    rt.frame_callback_active = false;
+    rt.frame_callback_queued = false;
+    rt.resize_awaiting_configure = false;
     rt.xdg_was_resizing = false;
-    rt.layer_closed_pending_check = false;
+    rt.render_retry_after = None;
     self.keyboard_focus = false;
   }
 
@@ -1095,7 +1180,12 @@ impl WaylandApp {
   }
 
   fn ensure_playback_timer(&mut self) {
-    if !self.is_animating() {
+    let needs_timer = self.is_animating()
+      || self
+        .wayland
+        .as_ref()
+        .is_some_and(|rt| rt.render_retry_after.is_some() || rt.resize_awaiting_configure);
+    if !needs_timer {
       return;
     }
     let Some(rt) = &mut self.wayland else {
@@ -1114,8 +1204,24 @@ impl WaylandApp {
     }
   }
 
+  fn arm_layer_closed_timer(&mut self) {
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    let timer = Timer::from_duration(LAYER_CLOSED_GRACE_PERIOD + Duration::from_millis(10));
+    let _ = rt.loop_handle.insert_source(timer, |_, _, app| {
+      app.post_dispatch();
+      TimeoutAction::Drop
+    });
+  }
+
   fn on_playback_timer(&mut self) -> TimeoutAction {
-    if !self.is_animating() {
+    let needs_timer = self.is_animating()
+      || self
+        .wayland
+        .as_ref()
+        .is_some_and(|rt| rt.render_retry_after.is_some() || rt.resize_awaiting_configure);
+    if !needs_timer {
       if let Some(rt) = &mut self.wayland {
         rt.playback_timer_armed = false;
       }
@@ -1123,19 +1229,24 @@ impl WaylandApp {
     }
 
     let now = Instant::now();
-    let (configured, visible, frame_pending, frame_stale) = match &self.wayland {
+    let (configured, visible, frame_pending, frame_stale, retry_ready) = match &self.wayland {
       Some(rt) => (
         rt.configured,
         self.overlay_visible,
         rt.frame_pending,
         now.saturating_duration_since(rt.last_render_at) >= OCCLUDED_FRAME_TIMEOUT,
+        rt.render_retry_after.is_none_or(|t| now >= t),
       ),
-      None => (false, false, false, false),
+      None => (false, false, false, false, false),
     };
 
-    if configured && visible && (!frame_pending || frame_stale) {
+    if frame_stale && let Some(rt) = &mut self.wayland {
+      rt.resize_awaiting_configure = false;
+    }
+
+    if configured && visible && retry_ready && (!frame_pending || frame_stale) {
       self.needs_redraw = true;
-      self.render_and_schedule();
+      self.render_and_schedule(true);
     } else if matches!(
       self.playback.state(),
       PlaybackState::Playing | PlaybackState::Countdown { .. }
@@ -1156,12 +1267,12 @@ impl WaylandApp {
   }
 
   fn post_dispatch(&mut self) {
-    let closed_unhandled = self
-      .wayland
-      .as_mut()
-      .is_some_and(|rt| std::mem::replace(&mut rt.layer_closed_pending_check, false));
+    let now = Instant::now();
+    let closed_resolution = self.wayland.as_mut().map_or(ClosedResolution::Idle, |rt| {
+      rt.layer_lifecycle.poll_closed_timeout(now)
+    });
 
-    if closed_unhandled {
+    if closed_resolution == ClosedResolution::Expired {
       if self.has_tray {
         self.overlay_visible = false;
       } else {
@@ -1171,18 +1282,21 @@ impl WaylandApp {
       }
     }
 
-    let can_draw_now = self
-      .wayland
-      .as_ref()
-      .is_some_and(|rt| rt.configured && !rt.frame_pending && self.overlay_visible);
+    let can_draw_now = self.wayland.as_ref().is_some_and(|rt| {
+      rt.configured
+        && !rt.frame_pending
+        && !rt.resize_awaiting_configure
+        && rt.render_retry_after.is_none_or(|t| now >= t)
+        && self.overlay_visible
+    });
 
     if can_draw_now && (self.needs_redraw || self.is_animating()) {
-      self.render_and_schedule();
+      self.render_and_schedule(true);
     }
     self.ensure_playback_timer();
   }
 
-  fn flush_drag_step(&mut self, commit_if_resized: bool) -> bool {
+  fn flush_drag_step(&mut self, allow_resize_defer: bool) -> bool {
     if !self.drag.is_active() {
       return false;
     }
@@ -1204,13 +1318,8 @@ impl WaylandApp {
         layer.set_size(next_geom.width, next_geom.height);
       }
       apply_layer_anchor_and_margin(layer, next_geom, output_size.0);
-      if size_changed && commit_if_resized {
-        if !rt.frame_callback_active {
-          let wl_surface = layer.wl_surface();
-          wl_surface.frame(&rt.qh, FrameCallbackData(wl_surface.clone()));
-          rt.frame_callback_active = true;
-        }
-        rt.frame_pending = true;
+      if size_changed && allow_resize_defer {
+        rt.resize_awaiting_configure = true;
         rt.last_render_at = Instant::now();
         layer.wl_surface().commit();
         return true;
@@ -1219,7 +1328,7 @@ impl WaylandApp {
     false
   }
 
-  fn render_and_schedule(&mut self) {
+  fn render_and_schedule(&mut self, allow_drag_flush: bool) {
     if !self.overlay_visible {
       return;
     }
@@ -1228,8 +1337,11 @@ impl WaylandApp {
       return;
     }
 
-    // Flush throttled layer-shell drag/resize before drawing; if size changed, wait for configure.
-    if self.flush_drag_step(true) {
+    let awaiting_configure = self
+      .wayland
+      .as_ref()
+      .is_some_and(|rt| rt.resize_awaiting_configure);
+    if should_flush_drag_now(allow_drag_flush, awaiting_configure) && self.flush_drag_step(true) {
       return;
     }
 
@@ -1302,17 +1414,26 @@ impl WaylandApp {
         .set_destination(self.logical_size.0 as i32, self.logical_size.1 as i32);
     }
 
-    if !rt.frame_callback_active {
+    if !rt.frame_callback_queued {
       let surface = shell.wl_surface();
       surface.frame(&rt.qh, FrameCallbackData(surface.clone()));
-      rt.frame_callback_active = true;
+      rt.frame_callback_queued = true;
     }
-    rt.frame_pending = true;
-    rt.last_render_at = now;
-    self.needs_redraw = false;
 
     match renderer.render_frame(&rt.wgpu, gpu_surface, params, |_| Vec::new(), |_| {}) {
-      Ok(()) => {}
+      Ok(true) => {
+        rt.frame_pending = true;
+        rt.last_render_at = now;
+        rt.render_retry_after = None;
+        self.needs_redraw = false;
+      }
+      Ok(false) => {
+        // Swapchain skipped present (zero-size, Timeout, Occluded, or Outdated): do not wait on an
+        // uncommitted frame callback and keep `needs_redraw = true` for timer/next configure retry.
+        rt.frame_pending = false;
+        rt.render_retry_after = Some(now + TIMER_INTERVAL);
+        self.needs_redraw = true;
+      }
       Err(RenderError::SurfaceLost) => {
         tracing::warn!("wgpu overlay surface lost; recreating");
         let (phys_w, phys_h) = self
@@ -1328,10 +1449,14 @@ impl WaylandApp {
           rt.overlay_gpu = Some(recreated);
         }
         rt.frame_pending = false;
+        rt.render_retry_after = Some(now + TIMER_INTERVAL);
         self.needs_redraw = true;
       }
       Err(err) => {
         tracing::warn!("overlay render_frame failed: {err}");
+        rt.frame_pending = false;
+        rt.render_retry_after = Some(now + TIMER_INTERVAL);
+        self.needs_redraw = true;
       }
     }
   }
@@ -1449,6 +1574,29 @@ fn drag_surface_origin_delta(
     (cur_left - start_left) as f64,
     f64::from(current.top_margin - start.top_margin),
   )
+}
+
+fn should_create_initial_overlay(overlay_visible: bool, has_shell: bool) -> bool {
+  overlay_visible && !has_shell
+}
+
+fn should_rebind_on_output_event(initialized: bool) -> bool {
+  initialized
+}
+
+fn should_flush_drag_now(allow_drag_flush: bool, resize_awaiting_configure: bool) -> bool {
+  allow_drag_flush && !resize_awaiting_configure
+}
+
+pub(crate) fn select_dnd_offer_actions(
+  source_actions: DndAction,
+  supports_uri_list: bool,
+) -> (DndAction, DndAction) {
+  if supports_uri_list && source_actions.contains(DndAction::Copy) {
+    (DndAction::Copy, DndAction::Copy)
+  } else {
+    (DndAction::None, DndAction::None)
+  }
 }
 
 fn wayland_display_handle(conn: &Connection) -> RawDisplayHandle {
@@ -1578,10 +1726,10 @@ impl CompositorHandler for WaylandApp {
     }
     if let Some(rt) = &mut self.wayland {
       rt.frame_pending = false;
-      rt.frame_callback_active = false;
+      rt.frame_callback_queued = false;
     }
     if self.needs_redraw || self.is_animating() {
-      self.render_and_schedule();
+      self.render_and_schedule(true);
     }
   }
 
@@ -1620,7 +1768,10 @@ impl OutputHandler for WaylandApp {
     _output: wl_output::WlOutput,
   ) {
     self.rebuild_outputs(None);
-    self.maybe_rebind_pinned_output();
+    let initialized = self.wayland.as_ref().is_some_and(|rt| rt.initialized);
+    if should_rebind_on_output_event(initialized) {
+      self.maybe_rebind_pinned_output();
+    }
   }
 
   fn update_output(
@@ -1630,7 +1781,10 @@ impl OutputHandler for WaylandApp {
     _output: wl_output::WlOutput,
   ) {
     self.rebuild_outputs(None);
-    self.maybe_rebind_pinned_output();
+    let initialized = self.wayland.as_ref().is_some_and(|rt| rt.initialized);
+    if should_rebind_on_output_event(initialized) {
+      self.maybe_rebind_pinned_output();
+    }
   }
 
   fn output_destroyed(
@@ -1643,12 +1797,8 @@ impl OutputHandler for WaylandApp {
 
     let lost_active = self
       .wayland
-      .as_ref()
-      .is_some_and(|rt| rt.active_wl_output.as_ref() == Some(&output));
-
-    if let Some(rt) = &mut self.wayland {
-      rt.layer_closed_pending_check = false;
-    }
+      .as_mut()
+      .is_some_and(|rt| rt.layer_lifecycle.on_output_destroyed(&output));
 
     if lost_active && self.overlay_visible {
       self.drag.end();
@@ -1675,10 +1825,12 @@ impl LayerShellHandler for WaylandApp {
       return;
     }
     self.drag.end();
-    self.destroy_overlay_surface();
     if let Some(rt) = &mut self.wayland {
-      rt.layer_closed_pending_check = true;
+      rt.layer_lifecycle
+        .on_layer_closed(Instant::now(), LAYER_CLOSED_GRACE_PERIOD);
     }
+    self.destroy_overlay_surface();
+    self.arm_layer_closed_timer();
   }
 
   fn configure(
@@ -1709,6 +1861,8 @@ impl LayerShellHandler for WaylandApp {
     if let Some(rt) = &mut self.wayland {
       rt.configured = true;
       rt.frame_pending = false;
+      rt.resize_awaiting_configure = false;
+      rt.render_retry_after = None;
     }
 
     if first_configure || size_changed {
@@ -1717,7 +1871,7 @@ impl LayerShellHandler for WaylandApp {
       self.needs_relayout = true;
     }
     self.needs_redraw = true;
-    self.render_and_schedule();
+    self.render_and_schedule(false);
   }
 }
 
@@ -1784,6 +1938,8 @@ impl WindowHandler for WaylandApp {
     if let Some(rt) = &mut self.wayland {
       rt.configured = true;
       rt.frame_pending = false;
+      rt.resize_awaiting_configure = false;
+      rt.render_retry_after = None;
       rt.xdg_was_resizing = is_resizing;
     }
 
@@ -1797,7 +1953,7 @@ impl WindowHandler for WaylandApp {
       self.needs_relayout = true;
     }
     self.needs_redraw = true;
-    self.render_and_schedule();
+    self.render_and_schedule(false);
   }
 }
 
@@ -2160,12 +2316,17 @@ impl DataDeviceHandler for WaylandApp {
     let Some(offer) = device.data().drag_offer() else {
       return;
     };
-    let accepts = offer.with_mime_types(|mimes| mimes.iter().any(|m| m == "text/uri-list"));
-    if accepts {
+    let supports_uri_list =
+      offer.with_mime_types(|mimes| mimes.iter().any(|m| m == "text/uri-list"));
+    if supports_uri_list {
       offer.accept_mime_type(offer.serial, Some("text/uri-list".to_string()));
-      offer.set_actions(DndAction::Copy, DndAction::Copy);
+      let (supported, preferred) = select_dnd_offer_actions(offer.source_actions, true);
+      if supported != DndAction::None {
+        offer.set_actions(supported, preferred);
+      }
     } else {
       offer.accept_mime_type(offer.serial, None);
+      offer.set_actions(DndAction::None, DndAction::None);
     }
   }
 
@@ -2298,11 +2459,10 @@ impl DataOfferHandler for WaylandApp {
     offer: &mut DragOffer,
     actions: DndAction,
   ) {
-    if actions.contains(DndAction::Copy) {
-      offer.set_actions(DndAction::Copy, DndAction::Copy);
-    } else if !actions.is_empty() {
-      offer.set_actions(actions, actions);
-    }
+    let supports_uri_list =
+      offer.with_mime_types(|mimes| mimes.iter().any(|m| m == "text/uri-list"));
+    let (supported, preferred) = select_dnd_offer_actions(actions, supports_uri_list);
+    offer.set_actions(supported, preferred);
   }
 
   fn selected_action(
@@ -2500,6 +2660,108 @@ mod tests {
     assert_eq!(
       drag_surface_origin_delta(start, shifted, 1920),
       (25.0, 12.0)
+    );
+  }
+
+  #[test]
+  fn startup_roundtrip_guards_prevent_premature_and_duplicate_surface_creation() {
+    assert!(!should_rebind_on_output_event(false));
+    assert!(should_rebind_on_output_event(true));
+
+    assert!(should_create_initial_overlay(true, false));
+    assert!(!should_create_initial_overlay(true, true));
+    assert!(!should_create_initial_overlay(false, false));
+  }
+
+  #[test]
+  fn layer_unplug_falls_back_regardless_of_closed_vs_output_destroyed_order() {
+    let mut cfg = AppConfig {
+      pinned_output: Some("DP-2".to_string()),
+      ..AppConfig::default()
+    };
+    let edp = OutputInfo {
+      name: "eDP-1".to_string(),
+      description: "Built-in".to_string(),
+      logical_size: (1920, 1080),
+    };
+    let dp2 = OutputInfo {
+      name: "DP-2".to_string(),
+      description: "External".to_string(),
+      logical_size: (2560, 1440),
+    };
+    let t0 = Instant::now();
+
+    // Order A: `output_destroyed` arrives before stale `closed`.
+    let mut lifecycle_a = LayerLifecycleState::default();
+    lifecycle_a.on_surface_created(Some("DP-2"));
+    assert!(lifecycle_a.on_output_destroyed(&"DP-2"));
+    let remaining = vec![edp.clone()];
+    let fallback_idx = select_output(&remaining, cfg.pinned_output.as_deref());
+    assert_eq!(fallback_idx, Some(0));
+    lifecycle_a.on_surface_created(Some("eDP-1"));
+    assert_eq!(cfg.pinned_output.as_deref(), Some("DP-2"));
+
+    // Order B: `closed` arrives before `output_destroyed` (even across dispatch batches).
+    let mut lifecycle_b = LayerLifecycleState::default();
+    lifecycle_b.on_surface_created(Some("DP-2"));
+    lifecycle_b.on_layer_closed(t0, LAYER_CLOSED_GRACE_PERIOD);
+    lifecycle_b.on_surface_destroyed();
+    assert_eq!(
+      lifecycle_b.poll_closed_timeout(t0 + Duration::from_millis(10)),
+      ClosedResolution::Pending
+    );
+    assert!(lifecycle_b.on_output_destroyed(&"DP-2"));
+    assert_eq!(
+      lifecycle_b.poll_closed_timeout(t0 + Duration::from_millis(200)),
+      ClosedResolution::Idle
+    );
+    let fallback_idx_b = select_output(&remaining, cfg.pinned_output.as_deref());
+    assert_eq!(fallback_idx_b, Some(0));
+    lifecycle_b.on_surface_created(Some("eDP-1"));
+    assert_eq!(cfg.pinned_output.as_deref(), Some("DP-2"));
+
+    // Real compositor kill without `output_destroyed` expires cleanly after the grace period.
+    let mut lifecycle_c = LayerLifecycleState::default();
+    lifecycle_c.on_surface_created(Some("DP-2"));
+    lifecycle_c.on_layer_closed(t0, LAYER_CLOSED_GRACE_PERIOD);
+    lifecycle_c.on_surface_destroyed();
+    assert_eq!(
+      lifecycle_c.poll_closed_timeout(t0 + Duration::from_millis(200)),
+      ClosedResolution::Expired
+    );
+    // Keep `dp2` referenced and verify mutability only via explicit clear if ever desired.
+    let _ = (&dp2, &mut cfg);
+  }
+
+  #[test]
+  fn drag_flush_gate_allows_configure_to_render_without_starvation() {
+    // Frame callback when idle -> may flush drag resize.
+    assert!(should_flush_drag_now(true, false));
+    // Frame callback while previous `set_size` awaits configure -> do not stack another resize.
+    assert!(!should_flush_drag_now(true, true));
+    // Configure callback (`allow_drag_flush = false`) -> always proceeds to render the configured size.
+    assert!(!should_flush_drag_now(false, false));
+    assert!(!should_flush_drag_now(false, true));
+  }
+
+  #[test]
+  fn dnd_source_actions_never_passes_multibit_preferred_action() {
+    let multi = DndAction::Copy | DndAction::Move | DndAction::Ask;
+    assert_eq!(
+      select_dnd_offer_actions(multi, true),
+      (DndAction::Copy, DndAction::Copy)
+    );
+    assert_eq!(
+      select_dnd_offer_actions(multi, false),
+      (DndAction::None, DndAction::None)
+    );
+    assert_eq!(
+      select_dnd_offer_actions(DndAction::Move, true),
+      (DndAction::None, DndAction::None)
+    );
+    assert_eq!(
+      select_dnd_offer_actions(DndAction::None, true),
+      (DndAction::None, DndAction::None)
     );
   }
 }
