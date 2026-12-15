@@ -32,6 +32,8 @@ pub struct ThemePalette {
   pub cue_rgba: [u8; 4],
   /// Muted UI text (progress/ETA, empty prompt, rules) in straight `[r, g, b, a]` bytes.
   pub muted_rgba: [u8; 4],
+  /// Countdown timer digit color in straight `[r, g, b, a]` bytes.
+  pub countdown_rgba: [u8; 4],
   /// Premultiplied reading-line horizontal marker RGBA.
   pub reading_line_rgba: [f32; 4],
   /// Premultiplied click-through corner pill RGBA.
@@ -55,6 +57,7 @@ pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
       heading_rgba: [0xFF, 0xD1, 0x66, 0xFF],
       cue_rgba: [0x7D, 0xD3, 0xFC, 0xEE],
       muted_rgba: [0xB8, 0xC0, 0xCC, 0xD8],
+      countdown_rgba: [0xEF, 0x44, 0x44, 0xFF],
       reading_line_rgba: premul([1.0, 0.8196, 0.40], 0.35),
       corner_pill_rgba: premul([0.96, 0.96, 0.96], 0.55),
       border_rgba: premul([1.0, 1.0, 1.0], 0.14),
@@ -65,6 +68,7 @@ pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
       heading_rgba: [0xB4, 0x53, 0x09, 0xFF],
       cue_rgba: [0x03, 0x69, 0xA1, 0xFF],
       muted_rgba: [0x4B, 0x55, 0x63, 0xE0],
+      countdown_rgba: [0xDC, 0x26, 0x26, 0xFF],
       reading_line_rgba: premul([0.7059, 0.3255, 0.0353], 0.30),
       corner_pill_rgba: premul([0.0667, 0.0941, 0.1529], 0.45),
       border_rgba: premul([0.0667, 0.0941, 0.1529], 0.16),
@@ -75,6 +79,7 @@ pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
       heading_rgba: [0xFF, 0xD1, 0x66, 0xFF],
       cue_rgba: [0xBA, 0xE6, 0xFD, 0xFF],
       muted_rgba: [0xF1, 0xF5, 0xF9, 0xE6],
+      countdown_rgba: [0xEF, 0x44, 0x44, 0xFF],
       reading_line_rgba: premul([1.0, 1.0, 1.0], 0.35),
       corner_pill_rgba: premul([1.0, 1.0, 1.0], 0.50),
       border_rgba: premul([1.0, 1.0, 1.0], 0.18),
@@ -85,6 +90,7 @@ pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
       heading_rgba: [0xFF, 0xD1, 0x66, 0xFF],
       cue_rgba: [0x99, 0xF6, 0xE4, 0xFF],
       muted_rgba: [0xE2, 0xE8, 0xF0, 0xE6],
+      countdown_rgba: [0xEF, 0x44, 0x44, 0xFF],
       reading_line_rgba: premul([1.0, 1.0, 1.0], 0.35),
       corner_pill_rgba: premul([1.0, 1.0, 1.0], 0.50),
       border_rgba: premul([1.0, 1.0, 1.0], 0.18),
@@ -945,7 +951,7 @@ impl OverlayRenderer {
     }
     let countdown_size = (logical_h * 0.36).clamp(44.0, 96.0);
     if let Some(digit) = countdown_digit {
-      self.prepare_countdown_text(logical_w, countdown_size, palette.heading_rgba, digit);
+      self.prepare_countdown_text(logical_w, countdown_size, palette.countdown_rgba, digit);
     }
 
     let mut overlay_areas = Vec::with_capacity(3);
@@ -978,7 +984,7 @@ impl OverlayRenderer {
         top: (logical_h * 0.5 - countdown_size * 0.65).max(0.0) * scale,
         scale,
         bounds: full_bounds,
-        default_color: to_glyphon_color(palette.heading_rgba),
+        default_color: to_glyphon_color(palette.countdown_rgba),
         custom_glyphs: &[],
       });
     }
@@ -1208,6 +1214,7 @@ mod tests {
     assert!((palette.bg_rgba[3] - 0.78).abs() < 1e-5);
     assert_eq!(palette.text_rgba, [0xF5, 0xF5, 0xF5, 0xFF]);
     assert_eq!(palette.heading_rgba, [0xFF, 0xD1, 0x66, 0xFF]);
+    assert_eq!(palette.countdown_rgba, [0xEF, 0x44, 0x44, 0xFF]);
   }
 
   #[test]
@@ -1215,6 +1222,7 @@ mod tests {
     let light = theme_palette(ThemePreset::Light, 0.5);
     assert!((light.bg_rgba[3] - 0.5).abs() < 1e-5);
     assert!(light.bg_rgba[0] > 0.45 && light.bg_rgba[0] < 0.5);
+    assert_eq!(light.countdown_rgba, [0xDC, 0x26, 0x26, 0xFF]);
 
     let green = theme_palette(ThemePreset::ChromaGreen, 2.0);
     assert!((green.bg_rgba[3] - 1.0).abs() < 1e-5);
