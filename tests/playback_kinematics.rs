@@ -1,5 +1,6 @@
 use kprompter::playback::{PlaybackController, PlaybackMode, PlaybackState};
 use kprompter::script::ScriptToken;
+use kprompter::speech::CursorState;
 
 fn sample_tokens(count: usize) -> Vec<ScriptToken> {
   (0..count)
@@ -210,4 +211,180 @@ fn voice_sync_mode_holds_until_target_token_changes() {
   ctrl.set_target_token(40, &tokens, 80.0);
   let y2 = ctrl.tick(0.1, &tokens, 80.0, 960.0);
   assert!(y2 > 0.0);
+}
+
+#[test]
+fn voice_sync_applies_predictive_feedforward_while_speaking_and_decays_to_zero_on_silence() {
+  let tokens = sample_tokens(120);
+  let mut ctrl = PlaybackController::new(140, false, 0);
+  ctrl.set_mode(PlaybackMode::VoiceSync);
+  ctrl.toggle_play_pause();
+
+  ctrl.apply_voice_cursor(
+    CursorState {
+      target_word_index: 20,
+      speaking_rate_wpm: 160.0,
+      is_speaking: true,
+      confidence: 0.9,
+      timestamp_ms: 1000,
+    },
+    &tokens,
+    80.0,
+    1152.0,
+  );
+  // Advances smoothly during speaking with predictive lead capped near current token
+  let mut y_prev = 0.0;
+  for _ in 0..30 {
+    let y = ctrl.tick(1.0 / 60.0, &tokens, 80.0, 1152.0);
+    assert!(y >= y_prev);
+    y_prev = y;
+  }
+  assert!(y_prev > 0.0);
+
+  // When VAD drops to silence, feedforward stops and scroll settles smoothly without drifting away
+  ctrl.apply_voice_cursor(
+    CursorState {
+      target_word_index: 20,
+      speaking_rate_wpm: 160.0,
+      is_speaking: false,
+      confidence: 0.9,
+      timestamp_ms: 1600,
+    },
+    &tokens,
+    80.0,
+    1152.0,
+  );
+  let mut settled = y_prev;
+  for _ in 0..90 {
+    settled = ctrl.tick(1.0 / 60.0, &tokens, 80.0, 1152.0);
+  }
+  let after_more_silence = ctrl.tick(0.5, &tokens, 80.0, 1152.0);
+  assert!((after_more_silence - settled).abs() < 0.5);
+}
+
+#[test]
+fn voice_sync_progress_eta_uses_rolling_voice_wpm() {
+  let tokens = sample_tokens(200);
+  let mut ctrl = PlaybackController::new(100, false, 0);
+  ctrl.set_mode(PlaybackMode::VoiceSync);
+  ctrl.apply_voice_cursor(
+    CursorState {
+      target_word_index: 0,
+      speaking_rate_wpm: 200.0,
+      is_speaking: true,
+      confidence: 0.9,
+      timestamp_ms: 100,
+    },
+    &tokens,
+    80.0,
+    1920.0,
+  );
+  let stats = ctrl.progress(&tokens, 1920.0);
+  assert!((stats.remaining_seconds as i32 - 60).abs() <= 2);
+}
+
+#[test]
+fn voice_sync_lead_is_capped_and_effective_wpm_clamps_and_tracks_mode() {
+  let tokens = sample_tokens(200);
+  let mut ctrl = PlaybackController::new(110, false, 0);
+  assert_eq!(ctrl.effective_wpm(), 110.0);
+  assert!(!ctrl.is_voice_speaking());
+
+  ctrl.set_mode(PlaybackMode::VoiceSync);
+  // Before any voice cursor, effective_wpm falls back to manual WPM.
+  assert_eq!(ctrl.effective_wpm(), 110.0);
+  ctrl.toggle_play_pause();
+
+  ctrl.apply_voice_cursor(
+    CursorState {
+      target_word_index: 20,    // anchor_y = 192 - 80 = 112
+      speaking_rate_wpm: 400.0, // clamped to 260.0
+      is_speaking: true,
+      confidence: 0.95,
+      timestamp_ms: 1000,
+    },
+    &tokens,
+    80.0,
+    1920.0,
+  );
+  assert_eq!(ctrl.effective_wpm(), 260.0);
+  assert!(ctrl.is_voice_speaking());
+
+  // Tick for several seconds: lead must stay capped at 1.5 * line_height_px (1.5 * 40 = 60).
+  for _ in 0..300 {
+    ctrl.tick(1.0 / 60.0, &tokens, 80.0, 1920.0);
+  }
+  assert!(
+    ctrl.scroll_y() <= 112.0 + 60.5,
+    "lead exceeded 1.5 * line_height cap: scroll_y={}",
+    ctrl.scroll_y()
+  );
+  assert!(ctrl.scroll_y() >= 112.0 + 55.0);
+
+  // Changing target_word_index resets lead and updates clamped voice_wpm floor (60.0).
+  ctrl.apply_voice_cursor(
+    CursorState {
+      target_word_index: 21,   // still y_top=192, anchor_y=112
+      speaking_rate_wpm: 20.0, // clamped to 60.0
+      is_speaking: false,
+      confidence: 0.9,
+      timestamp_ms: 6000,
+    },
+    &tokens,
+    80.0,
+    1920.0,
+  );
+  assert_eq!(ctrl.effective_wpm(), 60.0);
+  assert!(!ctrl.is_voice_speaking());
+  for _ in 0..120 {
+    ctrl.tick(1.0 / 60.0, &tokens, 80.0, 1920.0);
+  }
+  assert!((ctrl.scroll_y() - 112.0).abs() < 0.5);
+
+  ctrl.set_mode(PlaybackMode::ManualWpm);
+  assert_eq!(ctrl.effective_wpm(), 110.0);
+}
+
+#[test]
+fn voice_sync_manual_scroll_and_reset_do_not_drift_back_to_stale_anchor() {
+  let tokens = sample_tokens(200);
+  let mut ctrl = PlaybackController::new(140, false, 0);
+  ctrl.set_mode(PlaybackMode::VoiceSync);
+  ctrl.toggle_play_pause();
+
+  ctrl.apply_voice_cursor(
+    CursorState {
+      target_word_index: 20, // anchor_y = 112.0
+      speaking_rate_wpm: 160.0,
+      is_speaking: true,
+      confidence: 0.9,
+      timestamp_ms: 1000,
+    },
+    &tokens,
+    80.0,
+    1920.0,
+  );
+  for _ in 0..60 {
+    ctrl.tick(1.0 / 60.0, &tokens, 80.0, 1920.0);
+  }
+
+  // Manual scroll jump should sync voice_anchor_y and clear voice_lead_px so it settles at the new offset.
+  ctrl.manual_scroll_delta(300.0, &tokens, 80.0, 1920.0);
+  let mut y_after_jump = ctrl.scroll_y();
+  for _ in 0..120 {
+    y_after_jump = ctrl.tick(1.0 / 60.0, &tokens, 80.0, 1920.0);
+  }
+  assert!(
+    y_after_jump > 350.0,
+    "manual jump drifted back toward stale voice anchor: {y_after_jump}"
+  );
+
+  // Reset to top should keep scroll at 0.0 even in VoiceSync Playing/Paused state without drifting back.
+  ctrl.reset_to_top(false);
+  ctrl.toggle_play_pause();
+  for _ in 0..60 {
+    ctrl.tick(1.0 / 60.0, &tokens, 80.0, 1920.0);
+  }
+  assert_eq!(ctrl.scroll_y(), 0.0);
+  assert!(!ctrl.is_voice_speaking());
 }
