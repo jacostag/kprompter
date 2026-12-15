@@ -1,0 +1,1314 @@
+use std::borrow::Cow;
+
+use bytemuck::{Pod, Zeroable};
+use glyphon::{
+  Attrs, Buffer, Cache, Color, ColorMode, Family, FontSystem, Metrics, Resolution, Shaping, Style,
+  SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
+};
+
+use crate::config::{AppConfig, ThemePreset};
+use crate::playback::{PlaybackState, ProgressStats};
+use crate::render::{ConfiguredSurface, RenderError, WgpuContext};
+use crate::script::{BlockKind, ScriptDocument, StyleFlags, heading_scale};
+use crate::wayland::input_region::RectI32;
+
+/// Prompt displayed when no script content is currently loaded.
+pub const EMPTY_SCRIPT_PROMPT: &str = "Drop a .md file, paste from clipboard, or open Setup (S)";
+
+const OVERLAY_WGSL: &str = include_str!("shaders/overlay.wgsl");
+const CORNER_RADIUS_LOGICAL_PX: f32 = 14.0;
+const MIN_TEXT_WRAP_WIDTH: f32 = 64.0;
+
+/// Premultiplied surface colors and straight sRGB text palette derived from [`ThemePreset`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThemePalette {
+  /// Premultiplied background RGBA `[r * a, g * a, b * a, a]`.
+  pub bg_rgba: [f32; 4],
+  /// Body text color in straight `[r, g, b, a]` bytes.
+  pub text_rgba: [u8; 4],
+  /// Heading accent color in straight `[r, g, b, a]` bytes.
+  pub heading_rgba: [u8; 4],
+  /// Stage cue (`[...]`, cue blockquotes) color in straight `[r, g, b, a]` bytes.
+  pub cue_rgba: [u8; 4],
+  /// Muted UI text (progress/ETA, empty prompt, rules) in straight `[r, g, b, a]` bytes.
+  pub muted_rgba: [u8; 4],
+  /// Premultiplied reading-line horizontal marker RGBA.
+  pub reading_line_rgba: [f32; 4],
+  /// Premultiplied click-through corner pill RGBA.
+  pub corner_pill_rgba: [f32; 4],
+  /// Premultiplied subtle outer border RGBA.
+  pub border_rgba: [f32; 4],
+}
+
+/// Computes theme colors and premultiplied background RGBA for `preset` and `opacity` (`0.0..=1.0`).
+pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
+  let alpha = if opacity.is_finite() {
+    opacity.clamp(0.0, 1.0)
+  } else {
+    0.78
+  };
+
+  match preset {
+    ThemePreset::DarkTranslucent => ThemePalette {
+      bg_rgba: premul([0.0, 0.0, 0.0], alpha),
+      text_rgba: [0xF5, 0xF5, 0xF5, 0xFF],
+      heading_rgba: [0xFF, 0xD1, 0x66, 0xFF],
+      cue_rgba: [0x7D, 0xD3, 0xFC, 0xEE],
+      muted_rgba: [0xB8, 0xC0, 0xCC, 0xD8],
+      reading_line_rgba: premul([1.0, 0.8196, 0.40], 0.35),
+      corner_pill_rgba: premul([0.96, 0.96, 0.96], 0.55),
+      border_rgba: premul([1.0, 1.0, 1.0], 0.14),
+    },
+    ThemePreset::Light => ThemePalette {
+      bg_rgba: premul([0.9725, 0.9804, 0.9882], alpha),
+      text_rgba: [0x11, 0x18, 0x27, 0xFF],
+      heading_rgba: [0xB4, 0x53, 0x09, 0xFF],
+      cue_rgba: [0x03, 0x69, 0xA1, 0xFF],
+      muted_rgba: [0x4B, 0x55, 0x63, 0xE0],
+      reading_line_rgba: premul([0.7059, 0.3255, 0.0353], 0.30),
+      corner_pill_rgba: premul([0.0667, 0.0941, 0.1529], 0.45),
+      border_rgba: premul([0.0667, 0.0941, 0.1529], 0.16),
+    },
+    ThemePreset::ChromaGreen => ThemePalette {
+      bg_rgba: premul([0.0, 0.6941, 0.2510], alpha),
+      text_rgba: [0xFF, 0xFF, 0xFF, 0xFF],
+      heading_rgba: [0xFF, 0xD1, 0x66, 0xFF],
+      cue_rgba: [0xBA, 0xE6, 0xFD, 0xFF],
+      muted_rgba: [0xF1, 0xF5, 0xF9, 0xE6],
+      reading_line_rgba: premul([1.0, 1.0, 1.0], 0.35),
+      corner_pill_rgba: premul([1.0, 1.0, 1.0], 0.50),
+      border_rgba: premul([1.0, 1.0, 1.0], 0.18),
+    },
+    ThemePreset::ChromaBlue => ThemePalette {
+      bg_rgba: premul([0.0, 0.2784, 0.7333], alpha),
+      text_rgba: [0xFF, 0xFF, 0xFF, 0xFF],
+      heading_rgba: [0xFF, 0xD1, 0x66, 0xFF],
+      cue_rgba: [0x99, 0xF6, 0xE4, 0xFF],
+      muted_rgba: [0xE2, 0xE8, 0xF0, 0xE6],
+      reading_line_rgba: premul([1.0, 1.0, 1.0], 0.35),
+      corner_pill_rgba: premul([1.0, 1.0, 1.0], 0.50),
+      border_rgba: premul([1.0, 1.0, 1.0], 0.18),
+    },
+  }
+}
+
+fn premul(rgb: [f32; 3], alpha: f32) -> [f32; 4] {
+  [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha]
+}
+
+fn srgb_channel_to_linear(c: f32) -> f32 {
+  if c <= 0.04045 {
+    c / 12.92
+  } else {
+    ((c + 0.055) / 1.055).powf(2.4)
+  }
+}
+
+fn premul_srgb_to_linear(rgba: [f32; 4]) -> [f32; 4] {
+  let a = rgba[3];
+  if a <= 0.0 {
+    return [0.0, 0.0, 0.0, 0.0];
+  }
+  let r = srgb_channel_to_linear((rgba[0] / a).clamp(0.0, 1.0)) * a;
+  let g = srgb_channel_to_linear((rgba[1] / a).clamp(0.0, 1.0)) * a;
+  let b = srgb_channel_to_linear((rgba[2] / a).clamp(0.0, 1.0)) * a;
+  [r, g, b, a]
+}
+
+fn to_glyphon_color(rgba: [u8; 4]) -> Color {
+  Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3])
+}
+
+fn resolve_family(name: &str) -> Family<'_> {
+  let trimmed = name.trim();
+  if trimmed.is_empty()
+    || trimmed.eq_ignore_ascii_case("sans")
+    || trimmed.eq_ignore_ascii_case("sans-serif")
+  {
+    Family::SansSerif
+  } else if trimmed.eq_ignore_ascii_case("serif") {
+    Family::Serif
+  } else if trimmed.eq_ignore_ascii_case("monospace") || trimmed.eq_ignore_ascii_case("mono") {
+    Family::Monospace
+  } else {
+    Family::Name(trimmed)
+  }
+}
+
+/// Formats progress percentage and estimated remaining time (e.g. `"42% • ~2:15 left"`).
+pub fn format_progress_eta(stats: ProgressStats) -> String {
+  let pct = if stats.fraction.is_finite() {
+    (stats.fraction.clamp(0.0, 1.0) * 100.0).round() as u32
+  } else {
+    0
+  };
+  let mins = stats.remaining_seconds / 60;
+  let secs = stats.remaining_seconds % 60;
+  format!("{pct}% \u{2022} ~{mins}:{secs:02} left")
+}
+
+/// Shapes `doc` into a temporary [`Buffer`], populates `token.y_top`/`token.y_bottom`, and returns total `content_height`.
+pub fn shape_document_layout(
+  font_system: &mut FontSystem,
+  doc: &mut ScriptDocument,
+  cfg: &AppConfig,
+  logical_w: f32,
+) -> f32 {
+  let base_size = sanitized_font_size(cfg.font.base_size_px);
+  let line_height = base_size * sanitized_line_height(cfg.font.line_height);
+  let mut buffer = Buffer::new(font_system, Metrics::new(base_size, line_height));
+  shape_document_into_buffer(font_system, &mut buffer, doc, cfg, logical_w)
+}
+
+fn shape_document_into_buffer(
+  font_system: &mut FontSystem,
+  buffer: &mut Buffer,
+  doc: &mut ScriptDocument,
+  cfg: &AppConfig,
+  logical_w: f32,
+) -> f32 {
+  for tok in &mut doc.tokens {
+    tok.y_top = 0.0;
+    tok.y_bottom = 0.0;
+  }
+
+  let base_size = sanitized_font_size(cfg.font.base_size_px);
+  let line_height_mult = sanitized_line_height(cfg.font.line_height);
+  let base_line_height = base_size * line_height_mult;
+  let safe_w = if logical_w.is_finite() && logical_w > 0.0 {
+    logical_w
+  } else {
+    720.0
+  };
+  let padding_x = if cfg.font.padding_x.is_finite() && cfg.font.padding_x >= 0.0 {
+    cfg.font.padding_x
+  } else {
+    0.0
+  };
+  let wrap_width = (safe_w - 2.0 * padding_x).max(MIN_TEXT_WRAP_WIDTH);
+
+  let family = resolve_family(&cfg.font.family);
+  let default_attrs = Attrs::new().family(family).metadata(usize::MAX);
+
+  buffer.set_wrap(Wrap::WordOrGlyph);
+  buffer.set_metrics_and_size(
+    Metrics::new(base_size, base_line_height),
+    Some(wrap_width),
+    None,
+  );
+
+  if doc.blocks.is_empty() {
+    buffer.set_text("", &default_attrs, Shaping::Advanced, None);
+    buffer.shape_until_scroll(font_system, false);
+    return 0.0;
+  }
+
+  let palette = theme_palette(cfg.theme, cfg.background_opacity);
+  let mut rich_spans: Vec<(String, Attrs<'_>)> = Vec::new();
+
+  // Leading spacer keeps line 0 clear of the top 10% fade zone at scroll_y = 0.0
+  // while keeping token.y_top consistent with PlaybackController::set_target_token.
+  let top_spacer_h = (base_size * 0.85).max(16.0);
+  rich_spans.push((
+    " \n".to_string(),
+    default_attrs
+      .clone()
+      .metrics(Metrics::new(1.0, top_spacer_h)),
+  ));
+
+  let mut prev_kind: Option<BlockKind> = None;
+  for block in &doc.blocks {
+    if let Some(prev) = prev_kind {
+      let sep = if matches!(prev, BlockKind::ListItem { .. })
+        && matches!(block.kind, BlockKind::ListItem { .. })
+      {
+        "\n"
+      } else {
+        "\n\n"
+      };
+      rich_spans.push((sep.to_string(), default_attrs.clone()));
+    }
+    prev_kind = Some(block.kind);
+
+    match block.kind {
+      BlockKind::Heading(level) => {
+        let h_size = (base_size * heading_scale(level)).max(10.0);
+        let h_metrics = Metrics::new(h_size, h_size * line_height_mult);
+        for span in &block.spans {
+          let attrs = build_span_attrs(&default_attrs, span.style, &palette, Some(h_metrics));
+          push_token_split_spans(&mut rich_spans, &span.text, &span.token_range, doc, &attrs);
+        }
+      }
+      BlockKind::Paragraph => {
+        for span in &block.spans {
+          let attrs = build_span_attrs(&default_attrs, span.style, &palette, None);
+          push_token_split_spans(&mut rich_spans, &span.text, &span.token_range, doc, &attrs);
+        }
+      }
+      BlockKind::ListItem { ordered, depth } => {
+        let indent = "  ".repeat(usize::from(depth));
+        let marker = match ordered {
+          Some(n) => format!("{indent}{n}. "),
+          None => format!("{indent}\u{2022} "),
+        };
+        rich_spans.push((
+          marker,
+          default_attrs
+            .clone()
+            .color(to_glyphon_color(palette.heading_rgba))
+            .weight(Weight::BOLD),
+        ));
+        for span in &block.spans {
+          let attrs = build_span_attrs(&default_attrs, span.style, &palette, None);
+          push_token_split_spans(&mut rich_spans, &span.text, &span.token_range, doc, &attrs);
+        }
+      }
+      BlockKind::BlockQuote => {
+        let bar_color = if cfg.blockquotes_are_cues {
+          palette.cue_rgba
+        } else {
+          palette.muted_rgba
+        };
+        rich_spans.push((
+          "\u{2502} ".to_string(),
+          default_attrs
+            .clone()
+            .color(to_glyphon_color(bar_color))
+            .weight(Weight::BOLD),
+        ));
+        for span in &block.spans {
+          let attrs = build_span_attrs(&default_attrs, span.style, &palette, None);
+          push_token_split_spans(&mut rich_spans, &span.text, &span.token_range, doc, &attrs);
+        }
+      }
+      BlockKind::HorizontalRule => {
+        rich_spans.push((
+          "\u{2500}".repeat(24),
+          default_attrs
+            .clone()
+            .color(to_glyphon_color(palette.muted_rgba)),
+        ));
+      }
+    }
+  }
+
+  buffer.set_rich_text(
+    rich_spans
+      .iter()
+      .map(|(text, attrs)| (text.as_str(), attrs.clone())),
+    &default_attrs,
+    Shaping::Advanced,
+    None,
+  );
+  buffer.shape_until_scroll(font_system, false);
+
+  let mut seen = vec![false; doc.tokens.len()];
+  let mut content_height = 0.0_f32;
+  for run in buffer.layout_runs() {
+    let line_top = run.line_top;
+    let line_bottom = run.line_top + run.line_height;
+    content_height = content_height.max(line_bottom);
+
+    for glyph in run.glyphs {
+      let tid = glyph.metadata;
+      if tid < doc.tokens.len() {
+        let tok = &mut doc.tokens[tid];
+        if !seen[tid] {
+          seen[tid] = true;
+          tok.y_top = line_top;
+          tok.y_bottom = line_bottom;
+        } else {
+          tok.y_top = tok.y_top.min(line_top);
+          tok.y_bottom = tok.y_bottom.max(line_bottom);
+        }
+      }
+    }
+  }
+
+  // Propagate monotonic Y bounds to non-rendered tokens (such as HTML comments).
+  let mut last_y = (0.0_f32, 0.0_f32);
+  for (i, tok) in doc.tokens.iter_mut().enumerate() {
+    if seen[i] {
+      last_y = (tok.y_top, tok.y_bottom);
+    } else {
+      tok.y_top = last_y.0;
+      tok.y_bottom = last_y.1;
+    }
+  }
+
+  content_height
+}
+
+fn build_span_attrs<'a>(
+  base: &Attrs<'a>,
+  style: StyleFlags,
+  palette: &ThemePalette,
+  metrics_opt: Option<Metrics>,
+) -> Attrs<'a> {
+  let color = if style.is_cue {
+    palette.cue_rgba
+  } else if style.is_heading {
+    palette.heading_rgba
+  } else {
+    palette.text_rgba
+  };
+
+  let mut attrs = base.clone().color(to_glyphon_color(color));
+  if style.bold || style.is_heading {
+    attrs = attrs.weight(Weight::BOLD);
+  }
+  if style.italic || style.is_cue {
+    attrs = attrs.style(Style::Italic);
+  }
+  if let Some(metrics) = metrics_opt {
+    attrs = attrs.metrics(metrics);
+  }
+  attrs
+}
+
+fn push_token_split_spans<'a>(
+  out: &mut Vec<(String, Attrs<'a>)>,
+  text: &str,
+  token_range: &std::ops::Range<u32>,
+  doc: &ScriptDocument,
+  attrs: &Attrs<'a>,
+) {
+  if text.is_empty() {
+    return;
+  }
+  if token_range.is_empty() {
+    out.push((text.to_string(), attrs.clone().metadata(usize::MAX)));
+    return;
+  }
+
+  let mut cursor_tok = token_range.start as usize;
+  let end_tok = (token_range.end as usize).min(doc.tokens.len());
+  let mut idx = 0;
+
+  while idx < text.len() {
+    if cursor_tok < end_tok {
+      let raw = doc.tokens[cursor_tok].raw_text.as_str();
+      if !raw.is_empty() && text[idx..].starts_with(raw) {
+        let after = idx + raw.len();
+        let boundary_ok = after == text.len()
+          || text[after..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace);
+        if boundary_ok {
+          out.push((raw.to_string(), attrs.clone().metadata(cursor_tok)));
+          cursor_tok += 1;
+          idx = after;
+          continue;
+        }
+      }
+    }
+
+    let is_ws = text[idx..].chars().next().is_some_and(char::is_whitespace);
+    let mut next = idx;
+    for ch in text[idx..].chars() {
+      if ch.is_whitespace() != is_ws {
+        break;
+      }
+      next += ch.len_utf8();
+    }
+    let slice = &text[idx..next];
+    if !is_ws && cursor_tok < end_tok && doc.tokens[cursor_tok].raw_text == slice {
+      out.push((slice.to_string(), attrs.clone().metadata(cursor_tok)));
+      cursor_tok += 1;
+    } else {
+      out.push((slice.to_string(), attrs.clone().metadata(usize::MAX)));
+    }
+    idx = next;
+  }
+}
+
+fn sanitized_font_size(px: f32) -> f32 {
+  if px.is_finite() && px > 0.0 {
+    px.clamp(8.0, 200.0)
+  } else {
+    34.0
+  }
+}
+
+fn sanitized_line_height(mult: f32) -> f32 {
+  if mult.is_finite() && mult > 0.0 {
+    mult.clamp(0.8, 4.0)
+  } else {
+    1.45
+  }
+}
+
+/// Per-frame parameters supplied by the Wayland event loop to [`OverlayRenderer::render_frame`].
+#[derive(Debug, Clone, Copy)]
+pub struct OverlayFrameParams {
+  pub theme: ThemePreset,
+  pub background_opacity: f32,
+  pub reading_line_ratio: f32,
+  pub padding_x: f32,
+  pub mirror_horizontal: bool,
+  pub mirror_vertical: bool,
+  pub show_progress_eta: bool,
+  pub scale: f32,
+  pub scroll_y: f32,
+  pub playback_state: PlaybackState,
+  pub progress: ProgressStats,
+  pub has_script: bool,
+  pub click_through: bool,
+  pub corner_pill: RectI32,
+}
+
+impl OverlayFrameParams {
+  /// Builds frame parameters from `cfg` plus runtime playback and pointer state.
+  #[allow(clippy::too_many_arguments)]
+  pub fn from_config(
+    cfg: &AppConfig,
+    scale: f32,
+    scroll_y: f32,
+    playback_state: PlaybackState,
+    progress: ProgressStats,
+    has_script: bool,
+    click_through: bool,
+    corner_pill: RectI32,
+  ) -> Self {
+    Self {
+      theme: cfg.theme,
+      background_opacity: cfg.background_opacity,
+      reading_line_ratio: cfg.reading_line_ratio,
+      padding_x: cfg.font.padding_x,
+      mirror_horizontal: cfg.mirror_horizontal,
+      mirror_vertical: cfg.mirror_vertical,
+      show_progress_eta: cfg.playback.show_progress_eta,
+      scale,
+      scroll_y,
+      playback_state,
+      progress,
+      has_script,
+      click_through,
+      corner_pill,
+    }
+  }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct OverlayUniforms {
+  bg_rgba: [f32; 4],
+  reading_line_rgba: [f32; 4],
+  corner_pill_rgba: [f32; 4],
+  border_rgba: [f32; 4],
+  corner_pill_rect_px: [f32; 4],
+  surface_size_px: [f32; 2],
+  reading_line_y_px: f32,
+  corner_radius_px: f32,
+  flags: [u32; 4],
+}
+
+struct OffscreenTextTarget {
+  width: u32,
+  height: u32,
+  _texture: wgpu::Texture,
+  view: wgpu::TextureView,
+  bind_group: wgpu::BindGroup,
+}
+
+/// GPU renderer for the teleprompter overlay (scrim, Markdown text, edge fade mask, HUD text).
+pub struct OverlayRenderer {
+  font_system: FontSystem,
+  swash_cache: SwashCache,
+  _cache: Cache,
+  atlas: TextAtlas,
+  viewport: Viewport,
+  text_renderer: TextRenderer,
+  overlay_text_renderer: TextRenderer,
+  script_buffer: Buffer,
+  empty_prompt_buffer: Buffer,
+  progress_buffer: Buffer,
+  countdown_buffer: Buffer,
+  cached_empty_key: Option<(u32, [u8; 4])>,
+  cached_progress_key: Option<(u32, [u8; 4], String)>,
+  cached_countdown_key: Option<(u32, u32, [u8; 4], u32)>,
+  uniform_buffer: wgpu::Buffer,
+  uniform_bind_group: wgpu::BindGroup,
+  text_bgl: wgpu::BindGroupLayout,
+  text_sampler: wgpu::Sampler,
+  scrim_pipeline: wgpu::RenderPipeline,
+  fade_composite_pipeline: wgpu::RenderPipeline,
+  text_target: Option<OffscreenTextTarget>,
+  format: wgpu::TextureFormat,
+  is_srgb: bool,
+}
+
+impl OverlayRenderer {
+  /// Creates a new `OverlayRenderer` targeting `format` using the shared [`WgpuContext`].
+  pub fn new(ctx: &WgpuContext, format: wgpu::TextureFormat) -> Self {
+    let mut font_system = FontSystem::new();
+    let swash_cache = SwashCache::new();
+    let cache = Cache::new(&ctx.device);
+    let color_mode = if format.is_srgb() {
+      ColorMode::Accurate
+    } else {
+      ColorMode::Web
+    };
+    let mut atlas = TextAtlas::with_color_mode(&ctx.device, &ctx.queue, &cache, format, color_mode);
+    let viewport = Viewport::new(&ctx.device, &cache);
+    let text_renderer = TextRenderer::new(&mut atlas, &ctx.device, Default::default(), None);
+    let overlay_text_renderer =
+      TextRenderer::new(&mut atlas, &ctx.device, Default::default(), None);
+
+    let script_buffer = Buffer::new(&mut font_system, Metrics::new(34.0, 34.0 * 1.45));
+    let empty_prompt_buffer = Buffer::new(&mut font_system, Metrics::new(20.0, 28.0));
+    let progress_buffer = Buffer::new(&mut font_system, Metrics::new(14.0, 20.0));
+    let countdown_buffer = Buffer::new(&mut font_system, Metrics::new(72.0, 84.0));
+
+    let shader = ctx
+      .device
+      .create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("kprompter_overlay_shader"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(OVERLAY_WGSL)),
+      });
+
+    let uniform_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+      label: Some("kprompter_overlay_uniforms"),
+      size: std::mem::size_of::<OverlayUniforms>() as u64,
+      usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+      mapped_at_creation: false,
+    });
+
+    let uniform_bgl = ctx
+      .device
+      .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("kprompter_overlay_uniform_bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+          binding: 0,
+          visibility: wgpu::ShaderStages::FRAGMENT,
+          ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: std::num::NonZeroU64::new(
+              std::mem::size_of::<OverlayUniforms>() as u64
+            ),
+          },
+          count: None,
+        }],
+      });
+
+    let uniform_bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+      label: Some("kprompter_overlay_uniform_bg"),
+      layout: &uniform_bgl,
+      entries: &[wgpu::BindGroupEntry {
+        binding: 0,
+        resource: uniform_buffer.as_entire_binding(),
+      }],
+    });
+
+    let text_bgl = ctx
+      .device
+      .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("kprompter_overlay_text_bgl"),
+        entries: &[
+          wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+              sample_type: wgpu::TextureSampleType::Float { filterable: true },
+              view_dimension: wgpu::TextureViewDimension::D2,
+              multisampled: false,
+            },
+            count: None,
+          },
+          wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+          },
+        ],
+      });
+
+    let text_sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor {
+      label: Some("kprompter_overlay_text_sampler"),
+      mag_filter: wgpu::FilterMode::Linear,
+      min_filter: wgpu::FilterMode::Linear,
+      ..Default::default()
+    });
+
+    let scrim_layout = ctx
+      .device
+      .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("kprompter_scrim_layout"),
+        bind_group_layouts: &[Some(&uniform_bgl)],
+        immediate_size: 0,
+      });
+
+    let scrim_pipeline = ctx
+      .device
+      .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("kprompter_scrim_pipeline"),
+        layout: Some(&scrim_layout),
+        vertex: wgpu::VertexState {
+          module: &shader,
+          entry_point: Some("vs_fullscreen"),
+          buffers: &[],
+          compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+          module: &shader,
+          entry_point: Some("fs_scrim"),
+          targets: &[Some(wgpu::ColorTargetState {
+            format,
+            blend: Some(wgpu::BlendState::REPLACE),
+            write_mask: wgpu::ColorWrites::ALL,
+          })],
+          compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+      });
+
+    let fade_layout = ctx
+      .device
+      .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("kprompter_fade_layout"),
+        bind_group_layouts: &[Some(&uniform_bgl), Some(&text_bgl)],
+        immediate_size: 0,
+      });
+
+    let fade_composite_pipeline =
+      ctx
+        .device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+          label: Some("kprompter_fade_composite_pipeline"),
+          layout: Some(&fade_layout),
+          vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_fullscreen"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+          },
+          primitive: wgpu::PrimitiveState::default(),
+          depth_stencil: None,
+          multisample: wgpu::MultisampleState::default(),
+          fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_fade_composite"),
+            targets: &[Some(wgpu::ColorTargetState {
+              format,
+              blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+              write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+          }),
+          multiview_mask: None,
+          cache: None,
+        });
+
+    Self {
+      font_system,
+      swash_cache,
+      _cache: cache,
+      atlas,
+      viewport,
+      text_renderer,
+      overlay_text_renderer,
+      script_buffer,
+      empty_prompt_buffer,
+      progress_buffer,
+      countdown_buffer,
+      cached_empty_key: None,
+      cached_progress_key: None,
+      cached_countdown_key: None,
+      uniform_buffer,
+      uniform_bind_group,
+      text_bgl,
+      text_sampler,
+      scrim_pipeline,
+      fade_composite_pipeline,
+      text_target: None,
+      format,
+      is_srgb: format.is_srgb(),
+    }
+  }
+
+  /// Returns the target surface pixel format used to build this renderer.
+  pub fn format(&self) -> wgpu::TextureFormat {
+    self.format
+  }
+
+  /// Shapes Markdown blocks of `doc`, populates `token.y_top`/`token.y_bottom`, and returns total `content_height`.
+  pub fn rebuild_layout(
+    &mut self,
+    doc: &mut ScriptDocument,
+    cfg: &AppConfig,
+    logical_w: f32,
+    _scale: f32,
+  ) -> f32 {
+    shape_document_into_buffer(
+      &mut self.font_system,
+      &mut self.script_buffer,
+      doc,
+      cfg,
+      logical_w,
+    )
+  }
+
+  /// Renders a single overlay frame (scrim, edge-faded text, unfaded progress/countdown, and `hud_pass`).
+  pub fn render_frame(
+    &mut self,
+    ctx: &WgpuContext,
+    surface: &ConfiguredSurface,
+    params: OverlayFrameParams,
+    hud_pass: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView, &mut wgpu::RenderPass<'static>),
+  ) -> Result<(), RenderError> {
+    let (phys_w, phys_h) = surface.size();
+    if phys_w == 0 || phys_h == 0 {
+      return Ok(());
+    }
+
+    let frame = match surface.surface.get_current_texture() {
+      wgpu::CurrentSurfaceTexture::Success(frame)
+      | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+      wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+        return Ok(());
+      }
+      wgpu::CurrentSurfaceTexture::Outdated => {
+        surface.reconfigure(ctx);
+        return Ok(());
+      }
+      wgpu::CurrentSurfaceTexture::Lost => return Err(RenderError::SurfaceLost),
+      wgpu::CurrentSurfaceTexture::Validation => return Err(RenderError::SurfaceValidation),
+    };
+
+    self.ensure_text_target(&ctx.device, phys_w, phys_h);
+    self.viewport.update(
+      &ctx.queue,
+      Resolution {
+        width: phys_w,
+        height: phys_h,
+      },
+    );
+
+    let scale = if params.scale.is_finite() && params.scale > 0.0 {
+      params.scale
+    } else {
+      1.0
+    };
+    let logical_w = phys_w as f32 / scale;
+    let logical_h = phys_h as f32 / scale;
+    let padding_x = if params.padding_x.is_finite() && params.padding_x >= 0.0 {
+      params.padding_x
+    } else {
+      0.0
+    };
+    let scroll_y = if params.scroll_y.is_finite() {
+      params.scroll_y.max(0.0)
+    } else {
+      0.0
+    };
+    let reading_ratio = if params.reading_line_ratio.is_finite() {
+      params.reading_line_ratio.clamp(0.0, 1.0)
+    } else {
+      0.28
+    };
+
+    let palette = theme_palette(params.theme, params.background_opacity);
+    let convert = |c: [f32; 4]| -> [f32; 4] {
+      if self.is_srgb {
+        premul_srgb_to_linear(c)
+      } else {
+        c
+      }
+    };
+
+    let uniforms = OverlayUniforms {
+      bg_rgba: convert(palette.bg_rgba),
+      reading_line_rgba: convert(palette.reading_line_rgba),
+      corner_pill_rgba: convert(palette.corner_pill_rgba),
+      border_rgba: convert(palette.border_rgba),
+      corner_pill_rect_px: [
+        params.corner_pill.x as f32 * scale,
+        params.corner_pill.y as f32 * scale,
+        params.corner_pill.width.max(0) as f32 * scale,
+        params.corner_pill.height.max(0) as f32 * scale,
+      ],
+      surface_size_px: [phys_w as f32, phys_h as f32],
+      reading_line_y_px: logical_h * reading_ratio * scale,
+      corner_radius_px: CORNER_RADIUS_LOGICAL_PX * scale,
+      flags: [
+        u32::from(params.click_through),
+        u32::from(params.mirror_horizontal),
+        u32::from(params.mirror_vertical),
+        0,
+      ],
+    };
+    ctx
+      .queue
+      .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+    let full_bounds = TextBounds {
+      left: 0,
+      top: 0,
+      right: phys_w as i32,
+      bottom: phys_h as i32,
+    };
+
+    if params.has_script {
+      let main_area = TextArea {
+        buffer: &self.script_buffer,
+        left: padding_x * scale,
+        top: -scroll_y * scale,
+        scale,
+        bounds: full_bounds,
+        default_color: to_glyphon_color(palette.text_rgba),
+        custom_glyphs: &[],
+      };
+      self.text_renderer.prepare(
+        &ctx.device,
+        &ctx.queue,
+        &mut self.font_system,
+        &mut self.atlas,
+        &self.viewport,
+        [main_area],
+        &mut self.swash_cache,
+      )?;
+    } else {
+      self.text_renderer.prepare(
+        &ctx.device,
+        &ctx.queue,
+        &mut self.font_system,
+        &mut self.atlas,
+        &self.viewport,
+        std::iter::empty(),
+        &mut self.swash_cache,
+      )?;
+    }
+
+    let wrap_w = (logical_w - 2.0 * padding_x).max(MIN_TEXT_WRAP_WIDTH);
+    let show_empty = !params.has_script;
+    let show_eta = params.show_progress_eta && params.has_script;
+    let countdown_digit = match params.playback_state {
+      PlaybackState::Countdown { remaining_secs } => {
+        let d = if remaining_secs.is_finite() {
+          (remaining_secs.ceil() as i32).max(1) as u32
+        } else {
+          1
+        };
+        Some(d)
+      }
+      PlaybackState::Paused | PlaybackState::Playing => None,
+    };
+
+    if show_empty {
+      self.prepare_empty_prompt(wrap_w, palette.muted_rgba);
+    }
+    if show_eta {
+      let eta_text = format_progress_eta(params.progress);
+      self.prepare_progress_text(wrap_w, palette.muted_rgba, &eta_text);
+    }
+    let countdown_size = (logical_h * 0.36).clamp(44.0, 96.0);
+    if let Some(digit) = countdown_digit {
+      self.prepare_countdown_text(logical_w, countdown_size, palette.heading_rgba, digit);
+    }
+
+    let mut overlay_areas = Vec::with_capacity(3);
+    if show_empty {
+      overlay_areas.push(TextArea {
+        buffer: &self.empty_prompt_buffer,
+        left: padding_x * scale,
+        top: (logical_h * 0.42).max(12.0) * scale,
+        scale,
+        bounds: full_bounds,
+        default_color: to_glyphon_color(palette.muted_rgba),
+        custom_glyphs: &[],
+      });
+    }
+    if show_eta {
+      overlay_areas.push(TextArea {
+        buffer: &self.progress_buffer,
+        left: padding_x * scale,
+        top: (logical_h - 26.0).max(4.0) * scale,
+        scale,
+        bounds: full_bounds,
+        default_color: to_glyphon_color(palette.muted_rgba),
+        custom_glyphs: &[],
+      });
+    }
+    if countdown_digit.is_some() {
+      overlay_areas.push(TextArea {
+        buffer: &self.countdown_buffer,
+        left: 0.0,
+        top: (logical_h * 0.5 - countdown_size * 0.65).max(0.0) * scale,
+        scale,
+        bounds: full_bounds,
+        default_color: to_glyphon_color(palette.heading_rgba),
+        custom_glyphs: &[],
+      });
+    }
+
+    self.overlay_text_renderer.prepare(
+      &ctx.device,
+      &ctx.queue,
+      &mut self.font_system,
+      &mut self.atlas,
+      &self.viewport,
+      overlay_areas,
+      &mut self.swash_cache,
+    )?;
+
+    let view = frame
+      .texture
+      .create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = ctx
+      .device
+      .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("kprompter_overlay_frame_encoder"),
+      });
+
+    if params.has_script {
+      let target = self
+        .text_target
+        .as_ref()
+        .expect("offscreen text target must be initialized");
+      let mut text_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("kprompter_text_offscreen_pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+          view: &target.view,
+          depth_slice: None,
+          resolve_target: None,
+          ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            store: wgpu::StoreOp::Store,
+          },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+      });
+      self
+        .text_renderer
+        .render(&self.atlas, &self.viewport, &mut text_pass)?;
+    }
+
+    {
+      let mut rpass = encoder
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+          label: Some("kprompter_overlay_main_pass"),
+          color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+              load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+              store: wgpu::StoreOp::Store,
+            },
+          })],
+          depth_stencil_attachment: None,
+          timestamp_writes: None,
+          occlusion_query_set: None,
+          multiview_mask: None,
+        })
+        .forget_lifetime();
+
+      rpass.set_pipeline(&self.scrim_pipeline);
+      rpass.set_bind_group(0, &self.uniform_bind_group, &[]);
+      rpass.draw(0..3, 0..1);
+
+      if params.has_script {
+        let target = self
+          .text_target
+          .as_ref()
+          .expect("offscreen text target must be initialized");
+        rpass.set_pipeline(&self.fade_composite_pipeline);
+        rpass.set_bind_group(0, &self.uniform_bind_group, &[]);
+        rpass.set_bind_group(1, &target.bind_group, &[]);
+        rpass.draw(0..3, 0..1);
+      }
+
+      self
+        .overlay_text_renderer
+        .render(&self.atlas, &self.viewport, &mut rpass)?;
+
+      hud_pass(&mut encoder, &view, &mut rpass);
+    }
+
+    ctx.queue.submit(Some(encoder.finish()));
+    ctx.queue.present(frame);
+    self.atlas.trim();
+    Ok(())
+  }
+
+  fn ensure_text_target(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+    let matches = self
+      .text_target
+      .as_ref()
+      .is_some_and(|t| t.width == width && t.height == height);
+    if matches {
+      return;
+    }
+
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+      label: Some("kprompter_offscreen_text_target"),
+      size: wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+      },
+      mip_level_count: 1,
+      sample_count: 1,
+      dimension: wgpu::TextureDimension::D2,
+      format: self.format,
+      usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+      view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+      label: Some("kprompter_offscreen_text_bg"),
+      layout: &self.text_bgl,
+      entries: &[
+        wgpu::BindGroupEntry {
+          binding: 0,
+          resource: wgpu::BindingResource::TextureView(&view),
+        },
+        wgpu::BindGroupEntry {
+          binding: 1,
+          resource: wgpu::BindingResource::Sampler(&self.text_sampler),
+        },
+      ],
+    });
+
+    self.text_target = Some(OffscreenTextTarget {
+      width,
+      height,
+      _texture: texture,
+      view,
+      bind_group,
+    });
+  }
+
+  fn prepare_empty_prompt(&mut self, wrap_w: f32, color: [u8; 4]) {
+    let key = (wrap_w.to_bits(), color);
+    if self.cached_empty_key == Some(key) {
+      return;
+    }
+    self.cached_empty_key = Some(key);
+    let attrs = Attrs::new()
+      .family(Family::SansSerif)
+      .color(to_glyphon_color(color));
+    self.empty_prompt_buffer.set_size(Some(wrap_w), None);
+    self.empty_prompt_buffer.set_text(
+      EMPTY_SCRIPT_PROMPT,
+      &attrs,
+      Shaping::Advanced,
+      Some(glyphon::cosmic_text::Align::Center),
+    );
+    self
+      .empty_prompt_buffer
+      .shape_until_scroll(&mut self.font_system, false);
+  }
+
+  fn prepare_progress_text(&mut self, wrap_w: f32, color: [u8; 4], text: &str) {
+    if self
+      .cached_progress_key
+      .as_ref()
+      .is_some_and(|(w, c, s)| *w == wrap_w.to_bits() && *c == color && s == text)
+    {
+      return;
+    }
+    self.cached_progress_key = Some((wrap_w.to_bits(), color, text.to_string()));
+    let attrs = Attrs::new()
+      .family(Family::SansSerif)
+      .color(to_glyphon_color(color));
+    self.progress_buffer.set_size(Some(wrap_w), None);
+    self.progress_buffer.set_text(
+      text,
+      &attrs,
+      Shaping::Advanced,
+      Some(glyphon::cosmic_text::Align::Right),
+    );
+    self
+      .progress_buffer
+      .shape_until_scroll(&mut self.font_system, false);
+  }
+
+  fn prepare_countdown_text(&mut self, logical_w: f32, font_size: f32, color: [u8; 4], digit: u32) {
+    let key = (logical_w.to_bits(), font_size.to_bits(), color, digit);
+    if self.cached_countdown_key == Some(key) {
+      return;
+    }
+    self.cached_countdown_key = Some(key);
+    let attrs = Attrs::new()
+      .family(Family::SansSerif)
+      .weight(Weight::BOLD)
+      .color(to_glyphon_color(color));
+    self.countdown_buffer.set_metrics_and_size(
+      Metrics::new(font_size, font_size * 1.15),
+      Some(logical_w.max(64.0)),
+      None,
+    );
+    let label = digit.to_string();
+    self.countdown_buffer.set_text(
+      &label,
+      &attrs,
+      Shaping::Advanced,
+      Some(glyphon::cosmic_text::Align::Center),
+    );
+    self
+      .countdown_buffer
+      .shape_until_scroll(&mut self.font_system, false);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::script::parse_markdown;
+
+  #[test]
+  fn dark_translucent_palette_matches_openspec_colors_and_premultiplied_alpha() {
+    let palette = theme_palette(ThemePreset::DarkTranslucent, 0.78);
+    assert!((palette.bg_rgba[0] - 0.0).abs() < 1e-5);
+    assert!((palette.bg_rgba[1] - 0.0).abs() < 1e-5);
+    assert!((palette.bg_rgba[2] - 0.0).abs() < 1e-5);
+    assert!((palette.bg_rgba[3] - 0.78).abs() < 1e-5);
+    assert_eq!(palette.text_rgba, [0xF5, 0xF5, 0xF5, 0xFF]);
+    assert_eq!(palette.heading_rgba, [0xFF, 0xD1, 0x66, 0xFF]);
+  }
+
+  #[test]
+  fn theme_presets_premultiply_background_and_clamp_opacity() {
+    let light = theme_palette(ThemePreset::Light, 0.5);
+    assert!((light.bg_rgba[3] - 0.5).abs() < 1e-5);
+    assert!(light.bg_rgba[0] > 0.45 && light.bg_rgba[0] < 0.5);
+
+    let green = theme_palette(ThemePreset::ChromaGreen, 2.0);
+    assert!((green.bg_rgba[3] - 1.0).abs() < 1e-5);
+    assert!(green.bg_rgba[1] > green.bg_rgba[0] && green.bg_rgba[1] > green.bg_rgba[2]);
+
+    let blue = theme_palette(ThemePreset::ChromaBlue, -0.5);
+    assert!((blue.bg_rgba[3] - 0.0).abs() < 1e-5);
+    assert_eq!(blue.bg_rgba, [0.0, 0.0, 0.0, 0.0]);
+  }
+
+  #[test]
+  fn shape_document_layout_populates_monotonic_token_y_coords() {
+    let mut font_system = FontSystem::new();
+    let md = "# Section One\n\nWelcome to **Kprompter** for *live* podcast recording across a wide enough block to wrap onto multiple lines cleanly.\n\n## Next Beat\n\nKeep reading smoothly past [PAUSE] cues and <!-- hidden note --> into the second paragraph.\n\n- Bullet one\n- Bullet two\n\n> Quoted line\n\n---\n\nFinal words here.\n";
+    let mut doc = parse_markdown(md, true);
+    let cfg = AppConfig::default();
+
+    let content_height = shape_document_layout(&mut font_system, &mut doc, &cfg, 720.0);
+    assert!(
+      content_height > 0.0,
+      "shaped content_height must be positive, got {content_height}"
+    );
+
+    let spoken: Vec<_> = doc.tokens.iter().filter(|t| t.is_spoken).collect();
+    assert!(!spoken.is_empty());
+    for tok in &spoken {
+      assert!(
+        tok.y_top <= tok.y_bottom,
+        "token {} must satisfy y_top <= y_bottom ({} <= {})",
+        tok.raw_text,
+        tok.y_top,
+        tok.y_bottom
+      );
+      assert!(tok.y_bottom > 0.0);
+    }
+    for pair in spoken.windows(2) {
+      assert!(
+        pair[0].y_top <= pair[1].y_top,
+        "spoken tokens must be non-decreasing in y_top: {} ({}) > {} ({})",
+        pair[0].raw_text,
+        pair[0].y_top,
+        pair[1].raw_text,
+        pair[1].y_top
+      );
+    }
+  }
+
+  #[test]
+  fn shape_document_layout_handles_empty_script_cleanly() {
+    let mut font_system = FontSystem::new();
+    let mut doc = parse_markdown("   \n\n", false);
+    let cfg = AppConfig::default();
+    let h = shape_document_layout(&mut font_system, &mut doc, &cfg, 720.0);
+    assert_eq!(h, 0.0);
+    assert!(doc.tokens.is_empty());
+  }
+
+  #[test]
+  fn shape_document_layout_scales_headings_and_handles_cues_only() {
+    let mut font_system = FontSystem::new();
+    let cfg = AppConfig::default();
+
+    let mut heading_doc = parse_markdown("# Title\n\nBody paragraph text.", false);
+    let _ = shape_document_layout(&mut font_system, &mut heading_doc, &cfg, 720.0);
+    let h1_tok = heading_doc
+      .tokens
+      .iter()
+      .find(|t| t.normalized == "title")
+      .unwrap();
+    let body_tok = heading_doc
+      .tokens
+      .iter()
+      .find(|t| t.normalized == "body")
+      .unwrap();
+    let h1_height = h1_tok.y_bottom - h1_tok.y_top;
+    let body_height = body_tok.y_bottom - body_tok.y_top;
+    assert!(
+      h1_height > body_height * 1.4,
+      "H1 line height ({h1_height}) should reflect 1.6x heading scale over body ({body_height})"
+    );
+
+    let mut cue_doc = parse_markdown("[LOOK AT LENS] [PAUSE]", false);
+    let cue_h = shape_document_layout(&mut font_system, &mut cue_doc, &cfg, 720.0);
+    assert!(cue_h > 0.0);
+    assert_eq!(cue_doc.tokens.len(), 2);
+    for tok in &cue_doc.tokens {
+      assert!(!tok.is_spoken);
+      assert!(tok.y_top < tok.y_bottom);
+    }
+  }
+
+  #[test]
+  fn progress_eta_formats_expected_readout() {
+    let stats = ProgressStats {
+      fraction: 0.42,
+      remaining_seconds: 135,
+      current_word_idx: 42,
+      total_spoken_words: 100,
+    };
+    assert_eq!(format_progress_eta(stats), "42% \u{2022} ~2:15 left");
+  }
+
+  #[test]
+  fn overlay_wgsl_parses_and_validates_with_naga() {
+    let module = wgpu::naga::front::wgsl::parse_str(OVERLAY_WGSL)
+      .expect("overlay.wgsl must parse cleanly as WGSL");
+    let info = wgpu::naga::valid::Validator::new(
+      wgpu::naga::valid::ValidationFlags::all(),
+      wgpu::naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .expect("overlay.wgsl must pass Naga shader validation");
+
+    assert!(
+      module
+        .entry_points
+        .iter()
+        .any(|ep| ep.name == "vs_fullscreen")
+    );
+    assert!(module.entry_points.iter().any(|ep| ep.name == "fs_scrim"));
+    assert!(
+      module
+        .entry_points
+        .iter()
+        .any(|ep| ep.name == "fs_fade_composite")
+    );
+    let _ = info;
+  }
+}
