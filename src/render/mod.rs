@@ -1,3 +1,4 @@
+pub mod egui_bridge;
 pub mod overlay;
 
 use std::future::Future;
@@ -229,7 +230,7 @@ impl wgpu::rwh::HasDisplayHandle for RawDisplayWrapper {
   }
 }
 
-fn block_on<F: Future>(fut: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
   struct ThreadWaker(Thread);
   impl Wake for ThreadWaker {
     fn wake(self: Arc<Self>) {

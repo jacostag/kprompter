@@ -5,7 +5,7 @@ edition = "2024"
 description = "Native Wayland voice-synced teleprompter overlay"
 
 [dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["async-io"] }
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "file_chooser"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 calloop = "0.14"
 clap = { version = "4.6", features = ["derive"] }

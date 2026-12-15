@@ -2,6 +2,7 @@ pub mod drag;
 pub mod fractional_scale;
 pub mod input_region;
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -57,11 +58,19 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel;
 
 use crate::config::{AppConfig, OverlayGeometry, ShellMode};
 use crate::playback::{PlaybackController, PlaybackState};
+use crate::render::egui_bridge::{
+  EguiSurfaceBridge, PreparedEguiFrame, egui_cursor_to_sctk, sctk_button_to_egui,
+  sctk_modifiers_to_egui, sctk_scroll_to_egui,
+};
 use crate::render::overlay::{OverlayFrameParams, OverlayRenderer};
 use crate::render::{
   ConfiguredSurface, RawDisplayHandle, RawWindowHandle, RenderError, WgpuContext,
 };
 use crate::script::{ScriptDocument, ScriptWatcher, parse_markdown, reanchor_cursor};
+use crate::ui::{
+  HudSnapshot, SetupUiState, UiAction, copy_clipboard_text, draw_overlay_hud, draw_setup_ui,
+  file_uri_to_path, open_markdown_file_dialog, read_clipboard_text,
+};
 
 use drag::{DragMode, DragResizeController};
 use fractional_scale::FractionalScale;
@@ -69,6 +78,11 @@ use input_region::{InputRegionState, RectI32};
 
 const APP_ID: &str = "org.kprompter.Kprompter";
 const APP_TITLE: &str = "Kprompter";
+const SETUP_TITLE: &str = "Kprompter Setup";
+const SETUP_DEFAULT_WIDTH: u32 = 640;
+const SETUP_DEFAULT_HEIGHT: u32 = 720;
+const SETUP_MIN_WIDTH: u32 = 460;
+const SETUP_MIN_HEIGHT: u32 = 420;
 const SCROLL_NOTCH_PX: f32 = 48.0;
 const TIMER_INTERVAL: Duration = Duration::from_millis(33);
 const SPRING_SETTLE_DURATION: Duration = Duration::from_millis(750);
@@ -279,17 +293,65 @@ impl<O: PartialEq + Clone> LayerLifecycleState<O> {
   }
 }
 
+enum UiAsyncEvent {
+  FileDialogResult(Result<Option<PathBuf>, String>),
+  ClipboardScriptPaste(Result<String, String>),
+  ClipboardEguiPaste(Result<String, String>),
+}
+
+/// On-demand `xdg_toplevel` Setup/Settings window owning its Wayland surface, GPU swapchain, and `egui` bridge.
+///
+/// Drops `ConfiguredSurface` and `EguiSurfaceBridge` strictly before its underlying `Window` (`wl_surface`).
+pub struct SetupWindow {
+  // GPU swapchain and egui renderer MUST drop before protocol add-ons and `window` (`wl_surface`).
+  gpu_surface: ConfiguredSurface,
+  bridge: EguiSurfaceBridge,
+  viewport: Option<OwnedViewport>,
+  fractional_scale: Option<OwnedFractionalScale>,
+  window: Window,
+
+  scale: FractionalScale,
+  scale_tag: u64,
+  logical_size: (u32, u32),
+  configured: bool,
+  frame_pending: bool,
+  frame_callback_queued: bool,
+  needs_redraw: bool,
+  keyboard_focus: bool,
+  pointer_inside: bool,
+  last_render_at: Instant,
+  render_retry_after: Option<Instant>,
+  state: SetupUiState,
+}
+
+impl SetupWindow {
+  /// Returns the underlying `wl_surface` backing this Setup window.
+  pub fn wl_surface(&self) -> &wl_surface::WlSurface {
+    self.window.wl_surface()
+  }
+
+  /// Returns a shared reference to the Setup UI state.
+  pub fn state(&self) -> &SetupUiState {
+    &self.state
+  }
+}
+
 /// Wayland runtime resources ordered strictly for safe protocol/GPU teardown.
 struct WaylandRuntime {
-  // GPU swapchain surface MUST drop before its underlying `wl_surface` (`shell`).
+  // GPU swapchain surface & renderers MUST drop before their underlying `wl_surface` (`shell`).
   overlay_gpu: Option<ConfiguredSurface>,
   overlay_renderer: Option<OverlayRenderer>,
+  overlay_hud: Option<RefCell<EguiSurfaceBridge>>,
+  overlay_hud_format: Option<wgpu::TextureFormat>,
   // Protocol add-on objects MUST drop before their associated `wl_surface`.
   viewport: Option<OwnedViewport>,
   fractional_scale: Option<OwnedFractionalScale>,
   shell: Option<OverlayShell>,
 
-  // GPU context MUST drop after surfaces and before `conn`.
+  // On-demand Setup window (`ConfiguredSurface` + `EguiSurfaceBridge` drop before `Window`).
+  setup_window: Option<SetupWindow>,
+
+  // GPU context MUST drop after all surfaces/renderers and before `conn`.
   wgpu: WgpuContext,
 
   // Seat objects and pending DnD pipes drop before globals and connection.
@@ -297,6 +359,8 @@ struct WaylandRuntime {
   dnd_offers: Vec<PendingDndOffer>,
   script_watcher: Option<ScriptWatcher>,
   reload_tx: Sender<PathBuf>,
+  action_tx: Sender<UiAction>,
+  async_tx: Sender<UiAsyncEvent>,
   playback_timer_armed: bool,
 
   // Bound Wayland globals & SCTK state trackers.
@@ -316,6 +380,8 @@ struct WaylandRuntime {
   active_output_name: Option<String>,
   current_interactivity: Option<KeyboardInteractivity>,
   current_cursor: Option<CursorIcon>,
+  hud_cursor: egui::CursorIcon,
+  egui_modifiers: egui::Modifiers,
   surface_serial: u64,
   active_scale_tag: u64,
 
@@ -343,6 +409,7 @@ pub struct WaylandApp {
   scale: FractionalScale,
   logical_size: (u32, u32),
   script_doc: ScriptDocument,
+  raw_script_text: String,
   script_path: Option<PathBuf>,
   content_height: f32,
   outputs: Vec<OutputInfo>,
@@ -350,6 +417,7 @@ pub struct WaylandApp {
   setup_open: bool,
   has_tray: bool,
   keyboard_focus: bool,
+  hud_pointer_captured: bool,
   exit: bool,
   needs_relayout: bool,
   needs_redraw: bool,
@@ -401,12 +469,34 @@ impl WaylandApp {
       })
       .map_err(|err| AppError::EventLoop(err.to_string()))?;
 
+    let (action_tx, action_rx) = channel::channel::<UiAction>();
+    loop_handle
+      .insert_source(action_rx, |event, _, app| {
+        if let channel::Event::Msg(action) = event {
+          app.handle_ui_action(action);
+        }
+      })
+      .map_err(|err| AppError::EventLoop(err.to_string()))?;
+
+    let (async_tx, async_rx) = channel::channel::<UiAsyncEvent>();
+    loop_handle
+      .insert_source(async_rx, |event, _, app| {
+        if let channel::Event::Msg(msg) = event {
+          app.handle_ui_async_event(msg);
+        }
+      })
+      .map_err(|err| AppError::EventLoop(err.to_string()))?;
+
     let initial_w = config.geometry.width.max(DragResizeController::MIN_WIDTH);
     let initial_h = config.geometry.height.max(DragResizeController::MIN_HEIGHT);
 
-    let (script_doc, script_path) = match initial_script {
-      Some((text, path)) => (parse_markdown(&text, config.blockquotes_are_cues), path),
-      None => (ScriptDocument::default(), None),
+    let (script_doc, script_path, raw_script_text) = match initial_script {
+      Some((text, path)) => (
+        parse_markdown(&text, config.blockquotes_are_cues),
+        path,
+        text,
+      ),
+      None => (ScriptDocument::default(), None, String::new()),
     };
 
     let playback = PlaybackController::new(
@@ -419,14 +509,19 @@ impl WaylandApp {
     let runtime = WaylandRuntime {
       overlay_gpu: None,
       overlay_renderer: None,
+      overlay_hud: None,
+      overlay_hud_format: None,
       viewport: None,
       fractional_scale: None,
       shell: None,
+      setup_window: None,
       wgpu,
       seats: Vec::new(),
       dnd_offers: Vec::new(),
       script_watcher: None,
       reload_tx,
+      action_tx,
+      async_tx,
       playback_timer_armed: false,
       registry_state,
       compositor,
@@ -443,6 +538,8 @@ impl WaylandApp {
       active_output_name: None,
       current_interactivity: None,
       current_cursor: None,
+      hud_cursor: egui::CursorIcon::Default,
+      egui_modifiers: egui::Modifiers::NONE,
       surface_serial: 0,
       active_scale_tag: 0,
       initialized: false,
@@ -467,6 +564,7 @@ impl WaylandApp {
       scale: FractionalScale::default(),
       logical_size: (initial_w, initial_h),
       script_doc,
+      raw_script_text,
       script_path: script_path.clone(),
       content_height: 0.0,
       outputs: Vec::new(),
@@ -474,6 +572,7 @@ impl WaylandApp {
       setup_open: open_setup,
       has_tray: false,
       keyboard_focus: false,
+      hud_pointer_captured: false,
       exit: false,
       needs_relayout: true,
       needs_redraw: true,
@@ -500,6 +599,9 @@ impl WaylandApp {
     let has_shell = app.wayland.as_ref().is_some_and(|rt| rt.shell.is_some());
     if should_create_initial_overlay(app.overlay_visible, has_shell) {
       app.create_overlay_surface()?;
+    }
+    if app.setup_open {
+      app.open_setup_window();
     }
 
     WaylandSource::new(conn, event_queue)
@@ -565,6 +667,16 @@ impl WaylandApp {
     self.exit
   }
 
+  /// Returns the raw Markdown source of the currently loaded script buffer.
+  pub fn raw_script_text(&self) -> &str {
+    &self.raw_script_text
+  }
+
+  /// Returns a [`calloop::channel::Sender`] for dispatching [`UiAction`] commands into the main loop.
+  pub fn ui_action_sender(&self) -> Option<Sender<UiAction>> {
+    self.wayland.as_ref().map(|rt| rt.action_tx.clone())
+  }
+
   /// Recreates the overlay surface on `mode` (`LayerShell` vs `XdgToplevel`) without losing script or scroll state.
   pub fn switch_shell_mode(&mut self, mode: ShellMode) {
     self.config.shell_mode = mode;
@@ -613,37 +725,21 @@ impl WaylandApp {
   /// Dispatches an overlay keyboard shortcut (`Space`, `Up`/`Down`, `R`/`Home`, `C`, `S`, `Escape`).
   pub fn handle_key_shortcut(&mut self, keysym: Keysym) {
     match keysym {
-      Keysym::space => {
-        self.playback.toggle_play_pause();
-        self.last_tick = Instant::now();
-        self.needs_redraw = true;
-        self.ensure_playback_timer();
-      }
-      Keysym::Up => {
-        self.playback.adjust_wpm(10);
-        self.config.playback.manual_wpm = self.playback.manual_wpm();
-        self.config_dirty = true;
-        self.needs_redraw = true;
-      }
-      Keysym::Down => {
-        self.playback.adjust_wpm(-10);
-        self.config.playback.manual_wpm = self.playback.manual_wpm();
-        self.config_dirty = true;
-        self.needs_redraw = true;
-      }
+      Keysym::space => self.handle_ui_action(UiAction::TogglePlayPause),
+      Keysym::Up => self.handle_ui_action(UiAction::AdjustWpm(10)),
+      Keysym::Down => self.handle_ui_action(UiAction::AdjustWpm(-10)),
       Keysym::r | Keysym::R | Keysym::Home => {
-        self.playback.reset_to_top(true);
-        self.last_tick = Instant::now();
-        self.spring_settling_until = None;
-        self.needs_redraw = true;
-        self.ensure_playback_timer();
+        self.handle_ui_action(UiAction::Reset {
+          with_countdown: true,
+        });
       }
-      Keysym::c | Keysym::C => {
-        self.toggle_click_through();
-      }
+      Keysym::c | Keysym::C => self.handle_ui_action(UiAction::ToggleClickThrough),
       Keysym::s | Keysym::S => {
-        self.setup_open = !self.setup_open;
-        self.needs_redraw = true;
+        if self.setup_open {
+          self.handle_ui_action(UiAction::CloseSetup);
+        } else {
+          self.handle_ui_action(UiAction::OpenSetup);
+        }
       }
       Keysym::Escape => {
         if self.has_tray {
@@ -654,6 +750,74 @@ impl WaylandApp {
         }
       }
       _ => {}
+    }
+  }
+
+  /// Executes a [`UiAction`] emitted by the hover HUD, Setup window, shortcuts, or system tray.
+  pub fn handle_ui_action(&mut self, action: UiAction) {
+    match action {
+      UiAction::TogglePlayPause => {
+        self.playback.toggle_play_pause();
+        self.last_tick = Instant::now();
+        self.needs_redraw = true;
+        self.ensure_playback_timer();
+      }
+      UiAction::Reset { with_countdown } => {
+        self.playback.reset_to_top(with_countdown);
+        self.last_tick = Instant::now();
+        self.spring_settling_until = None;
+        self.needs_redraw = true;
+        self.ensure_playback_timer();
+      }
+      UiAction::AdjustWpm(delta) => {
+        self.playback.adjust_wpm(delta);
+        self.config.playback.manual_wpm = self.playback.manual_wpm();
+        self.config_dirty = true;
+        self.needs_redraw = true;
+        self.sync_setup_draft_config();
+      }
+      UiAction::ToggleClickThrough => {
+        self.toggle_click_through();
+      }
+      UiAction::ToggleOverlayVisible => {
+        self.toggle_overlay_visible();
+      }
+      UiAction::OpenSetup => {
+        self.open_setup_window();
+      }
+      UiAction::CloseSetup => {
+        self.close_setup_window();
+      }
+      UiAction::Quit => {
+        self.close_setup_window();
+        self.destroy_overlay_surface();
+        self.overlay_visible = false;
+        self.exit = true;
+      }
+      UiAction::OpenFileDialog => {
+        if let Some(rt) = &self.wayland {
+          let tx = rt.async_tx.clone();
+          std::thread::spawn(move || {
+            let res = open_markdown_file_dialog();
+            let _ = tx.send(UiAsyncEvent::FileDialogResult(res));
+          });
+        }
+      }
+      UiAction::PasteFromClipboard => {
+        if let Some(rt) = &self.wayland {
+          let tx = rt.async_tx.clone();
+          std::thread::spawn(move || {
+            let res = read_clipboard_text();
+            let _ = tx.send(UiAsyncEvent::ClipboardScriptPaste(res));
+          });
+        }
+      }
+      UiAction::ApplyScriptEdit { text, save_to_disk } => {
+        self.apply_script_edit(text, save_to_disk);
+      }
+      UiAction::UpdateConfig(new_cfg) => {
+        self.apply_updated_config(new_cfg);
+      }
     }
   }
 
@@ -702,16 +866,173 @@ impl WaylandApp {
 
   /// Replaces the active script from raw Markdown text and optional backing file path.
   pub fn load_script_text(&mut self, text: String, path: Option<PathBuf>) {
+    self.raw_script_text = text.clone();
     self.script_doc = parse_markdown(&text, self.config.blockquotes_are_cues);
     self.script_path = path.clone();
     self.playback.reset_to_top(false);
     self.spring_settling_until = None;
     self.needs_relayout = true;
     self.needs_redraw = true;
-    if let Some(file_path) = path {
+    if let Some(file_path) = path.clone() {
       self.start_script_watcher(file_path);
     } else if let Some(rt) = &mut self.wayland {
       rt.script_watcher = None;
+    }
+    if let Some(rt) = &mut self.wayland
+      && let Some(setup) = &mut rt.setup_window
+    {
+      setup.state.script_text = text;
+      setup.state.script_path = path;
+      setup.state.script_dirty = false;
+      setup.needs_redraw = true;
+    }
+  }
+
+  fn apply_script_edit(&mut self, text: String, save_to_disk: bool) {
+    let mut status_msg = None;
+    if save_to_disk {
+      if let Some(path) = &self.script_path {
+        if let Err(err) = std::fs::write(path, &text) {
+          tracing::warn!("failed to save script {}: {err}", path.display());
+          status_msg = Some(format!("Failed to save {}: {err}", path.display()));
+        } else {
+          status_msg = Some(format!("Saved {}", path.display()));
+        }
+      } else {
+        status_msg = Some("No backing file; applied to active buffer".to_string());
+      }
+    }
+
+    let new_doc = parse_markdown(&text, self.config.blockquotes_are_cues);
+    let old_cursor = self.playback.current_token_idx();
+    let new_cursor = reanchor_cursor(&self.script_doc, old_cursor, &new_doc);
+    let reading_line_y = self.reading_line_y();
+
+    self.raw_script_text = text.clone();
+    self.script_doc = new_doc;
+    self.needs_relayout = true;
+    self.needs_redraw = true;
+    self
+      .playback
+      .set_target_token(new_cursor, &self.script_doc.tokens, reading_line_y);
+    self.mark_spring_settling();
+
+    if let Some(rt) = &mut self.wayland
+      && let Some(setup) = &mut rt.setup_window
+    {
+      setup.state.script_text = text;
+      setup.state.script_dirty = false;
+      if let Some(msg) = status_msg {
+        setup.state.status_message = Some(msg);
+      }
+      setup.needs_redraw = true;
+    }
+  }
+
+  fn apply_updated_config(&mut self, mut new_cfg: AppConfig) {
+    // Preserve live overlay geometry managed by drag/resize rather than overwriting from Setup draft.
+    new_cfg.geometry = self.config.geometry;
+
+    let shell_changed = new_cfg.shell_mode != self.config.shell_mode;
+    let output_changed = new_cfg.pinned_output != self.config.pinned_output;
+    let cues_changed = new_cfg.blockquotes_are_cues != self.config.blockquotes_are_cues;
+    let font_changed = new_cfg.font != self.config.font;
+
+    self.playback.set_manual_wpm(new_cfg.playback.manual_wpm);
+    self.playback.set_countdown(
+      new_cfg.playback.countdown_enabled,
+      new_cfg.playback.countdown_seconds,
+    );
+
+    self.config = new_cfg;
+    self.config_dirty = true;
+    self.needs_redraw = true;
+
+    if cues_changed {
+      let new_doc = parse_markdown(&self.raw_script_text, self.config.blockquotes_are_cues);
+      let old_cursor = self.playback.current_token_idx();
+      let new_cursor = reanchor_cursor(&self.script_doc, old_cursor, &new_doc);
+      let reading_line_y = self.reading_line_y();
+      self.script_doc = new_doc;
+      self
+        .playback
+        .set_target_token(new_cursor, &self.script_doc.tokens, reading_line_y);
+      self.needs_relayout = true;
+    } else if font_changed {
+      self.needs_relayout = true;
+    }
+
+    if shell_changed {
+      self.switch_shell_mode(self.config.shell_mode);
+    } else if output_changed {
+      self.maybe_rebind_pinned_output();
+    }
+
+    self.sync_setup_draft_config();
+    if self.wayland.is_some() {
+      self.persist_config();
+    }
+  }
+
+  fn sync_setup_draft_config(&mut self) {
+    if let Some(rt) = &mut self.wayland
+      && let Some(setup) = &mut rt.setup_window
+    {
+      setup.state.draft_config = self.config.clone();
+      setup.needs_redraw = true;
+    }
+  }
+
+  fn handle_ui_async_event(&mut self, event: UiAsyncEvent) {
+    match event {
+      UiAsyncEvent::FileDialogResult(Ok(Some(path))) => match std::fs::read_to_string(&path) {
+        Ok(text) => {
+          tracing::info!("opened script {}", path.display());
+          self.load_script_text(text, Some(path.clone()));
+          self.set_setup_status(format!("Loaded {}", path.display()));
+        }
+        Err(err) => {
+          tracing::warn!("failed to read chosen script {}: {err}", path.display());
+          self.set_setup_status(format!("Failed to read {}: {err}", path.display()));
+        }
+      },
+      UiAsyncEvent::FileDialogResult(Ok(None)) => {}
+      UiAsyncEvent::FileDialogResult(Err(err)) => {
+        tracing::warn!("file chooser portal failed: {err}");
+        self.set_setup_status(format!("File dialog failed: {err}"));
+      }
+      UiAsyncEvent::ClipboardScriptPaste(Ok(text)) => {
+        if text.trim().is_empty() {
+          self.set_setup_status("Clipboard text is empty".to_string());
+        } else {
+          self.load_script_text(text, None);
+          self.set_setup_status("Pasted script from clipboard".to_string());
+        }
+      }
+      UiAsyncEvent::ClipboardScriptPaste(Err(err)) => {
+        tracing::warn!("clipboard paste failed: {err}");
+        self.set_setup_status(err);
+      }
+      UiAsyncEvent::ClipboardEguiPaste(Ok(text)) => {
+        if let Some(rt) = &mut self.wayland
+          && let Some(setup) = &mut rt.setup_window
+        {
+          setup.bridge.push_paste(text);
+          setup.needs_redraw = true;
+        }
+      }
+      UiAsyncEvent::ClipboardEguiPaste(Err(err)) => {
+        tracing::debug!("clipboard paste into Setup editor skipped: {err}");
+      }
+    }
+  }
+
+  fn set_setup_status(&mut self, msg: String) {
+    if let Some(rt) = &mut self.wayland
+      && let Some(setup) = &mut rt.setup_window
+    {
+      setup.state.status_message = Some(msg);
+      setup.needs_redraw = true;
     }
   }
 
@@ -744,6 +1065,7 @@ impl WaylandApp {
       scale: FractionalScale::default(),
       logical_size: (logical_w, logical_h),
       script_doc: ScriptDocument::default(),
+      raw_script_text: String::new(),
       script_path: None,
       content_height: 0.0,
       outputs: Vec::new(),
@@ -751,6 +1073,7 @@ impl WaylandApp {
       setup_open: false,
       has_tray: false,
       keyboard_focus: false,
+      hud_pointer_captured: false,
       exit: false,
       needs_relayout: true,
       needs_redraw: false,
@@ -1022,8 +1345,10 @@ impl WaylandApp {
     let Some(rt) = &mut self.wayland else {
       return;
     };
-    // Drop GPU swapchain surface before destroying Wayland surface / viewport / fractional scale.
+    // Drop GPU swapchain surface & egui HUD bridge before destroying Wayland surface / viewport / scale.
     rt.overlay_gpu = None;
+    rt.overlay_hud = None;
+    rt.overlay_hud_format = None;
     rt.viewport = None;
     rt.fractional_scale = None;
     rt.shell = None;
@@ -1037,6 +1362,101 @@ impl WaylandApp {
     rt.xdg_was_resizing = false;
     rt.render_retry_after = None;
     self.keyboard_focus = false;
+    self.hud_pointer_captured = false;
+  }
+
+  fn open_setup_window(&mut self) {
+    self.setup_open = true;
+    self.needs_redraw = true;
+
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    if let Some(setup) = &mut rt.setup_window {
+      setup.needs_redraw = true;
+      return;
+    }
+    let Some(xdg_shell) = &rt.xdg_shell else {
+      tracing::warn!("xdg-shell unavailable; cannot open Setup window");
+      return;
+    };
+
+    rt.surface_serial = rt.surface_serial.wrapping_add(1);
+    let scale_tag = rt.surface_serial;
+    let surface = rt.compositor.create_surface(&rt.qh);
+
+    let viewport = rt
+      .viewporter
+      .as_ref()
+      .and_then(|vp| vp.get().ok())
+      .map(|vp| OwnedViewport(vp.get_viewport(&surface, &rt.qh, ())));
+
+    let fractional_scale = rt
+      .fractional_scale_manager
+      .as_ref()
+      .and_then(|fsm| fsm.get().ok())
+      .map(|fsm| {
+        OwnedFractionalScale(fsm.get_fractional_scale(&surface, &rt.qh, SurfaceScaleTag(scale_tag)))
+      });
+
+    let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &rt.qh);
+    window.set_app_id(APP_ID);
+    window.set_title(SETUP_TITLE);
+    window.set_min_size(Some((SETUP_MIN_WIDTH, SETUP_MIN_HEIGHT)));
+    window.set_window_geometry(0, 0, SETUP_DEFAULT_WIDTH, SETUP_DEFAULT_HEIGHT);
+
+    let scale = FractionalScale::default();
+    let (phys_w, phys_h) = scale.logical_to_physical(SETUP_DEFAULT_WIDTH, SETUP_DEFAULT_HEIGHT);
+    let raw_display = wayland_display_handle(&rt.conn);
+    let raw_window = wayland_window_handle(window.wl_surface());
+    let gpu_surface = match rt
+      .wgpu
+      .create_surface(raw_display, raw_window, phys_w, phys_h)
+    {
+      Ok(surface) => surface,
+      Err(err) => {
+        tracing::error!("failed to create wgpu surface for Setup window: {err}");
+        self.setup_open = false;
+        return;
+      }
+    };
+
+    let mut bridge = EguiSurfaceBridge::new(&rt.wgpu, gpu_surface.format());
+    bridge.set_modifiers(rt.egui_modifiers);
+    window.commit();
+
+    rt.setup_window = Some(SetupWindow {
+      gpu_surface,
+      bridge,
+      viewport,
+      fractional_scale,
+      window,
+      scale,
+      scale_tag,
+      logical_size: (SETUP_DEFAULT_WIDTH, SETUP_DEFAULT_HEIGHT),
+      configured: false,
+      frame_pending: false,
+      frame_callback_queued: false,
+      needs_redraw: true,
+      keyboard_focus: false,
+      pointer_inside: false,
+      last_render_at: Instant::now(),
+      render_retry_after: None,
+      state: SetupUiState::from_app(
+        &self.config,
+        self.raw_script_text.clone(),
+        self.script_path.clone(),
+      ),
+    });
+  }
+
+  fn close_setup_window(&mut self) {
+    self.setup_open = false;
+    self.needs_redraw = true;
+    if let Some(rt) = &mut self.wayland {
+      // Setting `setup_window = None` drops `ConfiguredSurface` + `EguiSurfaceBridge` before `Window`.
+      rt.setup_window = None;
+    }
   }
 
   fn maybe_rebind_pinned_output(&mut self) {
@@ -1131,6 +1551,9 @@ impl WaylandApp {
         return;
       }
     };
+    if text == self.raw_script_text {
+      return;
+    }
 
     let mut new_doc = parse_markdown(&text, self.config.blockquotes_are_cues);
     let logical_w = self.logical_size.0 as f32;
@@ -1149,6 +1572,7 @@ impl WaylandApp {
     let new_cursor = reanchor_cursor(&self.script_doc, old_cursor, &new_doc);
     let reading_line_y = self.reading_line_y();
 
+    self.raw_script_text = text.clone();
     self.script_doc = new_doc;
     self.content_height = new_height;
     self.needs_relayout = false;
@@ -1157,6 +1581,13 @@ impl WaylandApp {
       .set_target_token(new_cursor, &self.script_doc.tokens, reading_line_y);
     self.mark_spring_settling();
     self.needs_redraw = true;
+    if let Some(rt) = &mut self.wayland
+      && let Some(setup) = &mut rt.setup_window
+    {
+      setup.state.script_text = text;
+      setup.state.script_dirty = false;
+      setup.needs_redraw = true;
+    }
   }
 
   fn handle_dnd_drop_bytes(&mut self, raw: &[u8]) {
@@ -1181,10 +1612,14 @@ impl WaylandApp {
 
   fn ensure_playback_timer(&mut self) {
     let needs_timer = self.is_animating()
-      || self
-        .wayland
-        .as_ref()
-        .is_some_and(|rt| rt.render_retry_after.is_some() || rt.resize_awaiting_configure);
+      || self.wayland.as_ref().is_some_and(|rt| {
+        rt.render_retry_after.is_some()
+          || rt.resize_awaiting_configure
+          || rt
+            .setup_window
+            .as_ref()
+            .is_some_and(|s| s.render_retry_after.is_some())
+      });
     if !needs_timer {
       return;
     }
@@ -1217,10 +1652,14 @@ impl WaylandApp {
 
   fn on_playback_timer(&mut self) -> TimeoutAction {
     let needs_timer = self.is_animating()
-      || self
-        .wayland
-        .as_ref()
-        .is_some_and(|rt| rt.render_retry_after.is_some() || rt.resize_awaiting_configure);
+      || self.wayland.as_ref().is_some_and(|rt| {
+        rt.render_retry_after.is_some()
+          || rt.resize_awaiting_configure
+          || rt
+            .setup_window
+            .as_ref()
+            .is_some_and(|s| s.render_retry_after.is_some())
+      });
     if !needs_timer {
       if let Some(rt) = &mut self.wayland {
         rt.playback_timer_armed = false;
@@ -1263,6 +1702,18 @@ impl WaylandApp {
       );
     }
 
+    let setup_retry_ready = self.wayland.as_ref().is_some_and(|rt| {
+      rt.setup_window.as_ref().is_some_and(|s| {
+        s.configured
+          && s.render_retry_after.is_some_and(|t| now >= t)
+          && (!s.frame_pending
+            || now.saturating_duration_since(s.last_render_at) >= OCCLUDED_FRAME_TIMEOUT)
+      })
+    });
+    if setup_retry_ready {
+      self.render_setup_window();
+    }
+
     TimeoutAction::ToDuration(TIMER_INTERVAL)
   }
 
@@ -1273,7 +1724,7 @@ impl WaylandApp {
     });
 
     if closed_resolution == ClosedResolution::Expired {
-      if self.has_tray {
+      if self.has_tray || self.setup_open {
         self.overlay_visible = false;
       } else {
         self.overlay_visible = false;
@@ -1293,6 +1744,19 @@ impl WaylandApp {
     if can_draw_now && (self.needs_redraw || self.is_animating()) {
       self.render_and_schedule(true);
     }
+
+    let can_draw_setup = self.wayland.as_ref().is_some_and(|rt| {
+      rt.setup_window.as_ref().is_some_and(|s| {
+        s.configured
+          && !s.frame_pending
+          && s.needs_redraw
+          && s.render_retry_after.is_none_or(|t| now >= t)
+      })
+    });
+    if can_draw_setup {
+      self.render_setup_window();
+    }
+
     self.ensure_playback_timer();
   }
 
@@ -1397,9 +1861,35 @@ impl WaylandApp {
       corner_pill,
     );
 
+    let show_hud = self.input_region.hud_visible();
+    let hud_snapshot = HudSnapshot {
+      is_playing: self.playback.state() == PlaybackState::Playing,
+      is_countdown: matches!(self.playback.state(), PlaybackState::Countdown { .. }),
+      wpm: self.playback.manual_wpm(),
+      click_through: self.input_region.is_click_through(),
+      overlay_visible: self.overlay_visible,
+      setup_open: self.setup_open,
+      theme: self.config.theme,
+    };
+    let scale = self.scale.scale_factor();
+
     let Some(rt) = &mut self.wayland else {
       return;
     };
+    let Some(surface_format) = rt.overlay_gpu.as_ref().map(ConfiguredSurface::format) else {
+      return;
+    };
+    if show_hud {
+      let hud_needs_init =
+        rt.overlay_hud.is_none() || rt.overlay_hud_format != Some(surface_format);
+      if hud_needs_init {
+        let mut bridge = EguiSurfaceBridge::new(&rt.wgpu, surface_format);
+        bridge.set_modifiers(rt.egui_modifiers);
+        rt.overlay_hud = Some(RefCell::new(bridge));
+        rt.overlay_hud_format = Some(surface_format);
+      }
+    }
+
     let (Some(shell), Some(gpu_surface), Some(renderer)) = (
       rt.shell.as_ref(),
       rt.overlay_gpu.as_ref(),
@@ -1420,12 +1910,57 @@ impl WaylandApp {
       rt.frame_callback_queued = true;
     }
 
-    match renderer.render_frame(&rt.wgpu, gpu_surface, params, |_| Vec::new(), |_| {}) {
+    let hud_opt = if show_hud {
+      rt.overlay_hud.as_ref()
+    } else {
+      None
+    };
+    let prepared_hud: RefCell<Option<PreparedEguiFrame>> = RefCell::new(None);
+    let hud_actions: RefCell<Vec<UiAction>> = RefCell::new(Vec::new());
+    let (phys_w, phys_h) = gpu_surface.size();
+
+    let render_res = renderer.render_frame(
+      &rt.wgpu,
+      gpu_surface,
+      params,
+      |encoder| {
+        let Some(hud_cell) = hud_opt else {
+          return Vec::new();
+        };
+        let mut hud = hud_cell.borrow_mut();
+        let mut prepared =
+          hud.prepare_frame(&rt.wgpu, encoder, (phys_w, phys_h), scale, |egui_ctx| {
+            let emitted = draw_overlay_hud(egui_ctx, &hud_snapshot);
+            hud_actions.borrow_mut().extend(emitted);
+          });
+        let extra = prepared.take_extra_cmds();
+        *prepared_hud.borrow_mut() = Some(prepared);
+        extra
+      },
+      |rpass| {
+        if let (Some(hud_cell), Some(prepared)) = (hud_opt, prepared_hud.borrow().as_ref()) {
+          hud_cell.borrow().render_prepared(rpass, prepared);
+        }
+      },
+    );
+
+    let mut hud_wants_repaint = false;
+    if let (Some(hud_cell), Some(prepared)) = (hud_opt, prepared_hud.into_inner()) {
+      let mut hud = hud_cell.borrow_mut();
+      hud.finish_prepared(prepared);
+      let platform_out = hud.take_platform_output();
+      rt.hud_cursor = platform_out.cursor_icon;
+      hud_wants_repaint = hud.needs_immediate_repaint();
+    } else if !show_hud {
+      rt.hud_cursor = egui::CursorIcon::Default;
+    }
+
+    match render_res {
       Ok(true) => {
         rt.frame_pending = true;
         rt.last_render_at = now;
         rt.render_retry_after = None;
-        self.needs_redraw = false;
+        self.needs_redraw = hud_wants_repaint;
       }
       Ok(false) => {
         // Swapchain skipped present (zero-size, Timeout, Occluded, or Outdated): do not wait on an
@@ -1459,13 +1994,212 @@ impl WaylandApp {
         self.needs_redraw = true;
       }
     }
+
+    for action in hud_actions.into_inner() {
+      self.handle_ui_action(action);
+    }
+  }
+
+  fn render_setup_window(&mut self) {
+    let now = Instant::now();
+    let outputs_snapshot = self.outputs.clone();
+    let mut actions = Vec::new();
+    let mut desired_cursor: Option<CursorIcon> = None;
+
+    {
+      let Some(rt) = &mut self.wayland else {
+        return;
+      };
+      let Some(setup) = &mut rt.setup_window else {
+        return;
+      };
+      if !setup.configured {
+        return;
+      }
+      let (phys_w, phys_h) = setup.gpu_surface.size();
+      if phys_w == 0 || phys_h == 0 {
+        return;
+      }
+
+      if let Some(viewport) = &setup.viewport {
+        viewport
+          .0
+          .set_destination(setup.logical_size.0 as i32, setup.logical_size.1 as i32);
+      }
+
+      let frame = match setup.gpu_surface.surface.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(frame)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+        wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+          setup.frame_pending = false;
+          setup.render_retry_after = Some(now + TIMER_INTERVAL);
+          setup.needs_redraw = true;
+          return;
+        }
+        wgpu::CurrentSurfaceTexture::Outdated => {
+          setup.gpu_surface.reconfigure(&rt.wgpu);
+          setup.frame_pending = false;
+          setup.render_retry_after = Some(now + TIMER_INTERVAL);
+          setup.needs_redraw = true;
+          return;
+        }
+        wgpu::CurrentSurfaceTexture::Lost => {
+          tracing::warn!("wgpu Setup window surface lost; recreating");
+          let raw_display = wayland_display_handle(&rt.conn);
+          let raw_window = wayland_window_handle(setup.window.wl_surface());
+          if let Ok(recreated) = rt
+            .wgpu
+            .create_surface(raw_display, raw_window, phys_w, phys_h)
+          {
+            setup.gpu_surface = recreated;
+          }
+          setup.frame_pending = false;
+          setup.render_retry_after = Some(now + TIMER_INTERVAL);
+          setup.needs_redraw = true;
+          return;
+        }
+        wgpu::CurrentSurfaceTexture::Validation => {
+          tracing::warn!("wgpu Setup window validation error");
+          setup.frame_pending = false;
+          setup.render_retry_after = Some(now + TIMER_INTERVAL);
+          setup.needs_redraw = true;
+          return;
+        }
+      };
+
+      if !setup.frame_callback_queued {
+        let surface = setup.window.wl_surface();
+        surface.frame(&rt.qh, FrameCallbackData(surface.clone()));
+        setup.frame_callback_queued = true;
+      }
+
+      let view = frame
+        .texture
+        .create_view(&wgpu::TextureViewDescriptor::default());
+      let mut encoder = rt
+        .wgpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+          label: Some("kprompter_setup_frame_encoder"),
+        });
+
+      {
+        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+          label: Some("kprompter_setup_clear_pass"),
+          color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+              load: wgpu::LoadOp::Clear(wgpu::Color {
+                r: 0.08,
+                g: 0.09,
+                b: 0.11,
+                a: 1.0,
+              }),
+              store: wgpu::StoreOp::Store,
+            },
+          })],
+          depth_stencil_attachment: None,
+          timestamp_writes: None,
+          occlusion_query_set: None,
+          multiview_mask: None,
+        });
+      }
+
+      let ppp = setup.scale.scale_factor();
+      let state = &mut setup.state;
+      setup.bridge.paint(
+        &rt.wgpu,
+        &mut encoder,
+        &view,
+        (phys_w, phys_h),
+        ppp,
+        |egui_ctx| {
+          actions.extend(draw_setup_ui(egui_ctx, state, &outputs_snapshot));
+        },
+      );
+
+      rt.wgpu.queue.submit(std::iter::once(encoder.finish()));
+      rt.wgpu.queue.present(frame);
+      setup.bridge.flush_freed_textures();
+
+      setup.frame_pending = true;
+      setup.last_render_at = now;
+      setup.render_retry_after = None;
+      setup.needs_redraw = setup.bridge.needs_immediate_repaint();
+
+      let platform_out = setup.bridge.take_platform_output();
+      for cmd in platform_out.commands {
+        if let egui::OutputCommand::CopyText(text) = cmd {
+          std::thread::spawn(move || copy_clipboard_text(text));
+        }
+      }
+      if setup.pointer_inside {
+        desired_cursor = Some(egui_cursor_to_sctk(platform_out.cursor_icon));
+      }
+    }
+
+    if let Some(icon) = desired_cursor {
+      self.apply_cursor_to_seats(icon);
+    }
+
+    for action in actions {
+      self.handle_ui_action(action);
+    }
+  }
+
+  fn apply_setup_scale_and_size(&mut self, logical_w: u32, logical_h: u32) {
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    let Some(setup) = &mut rt.setup_window else {
+      return;
+    };
+    setup.logical_size = (logical_w.max(1), logical_h.max(1));
+    let (phys_w, phys_h) = setup
+      .scale
+      .logical_to_physical(setup.logical_size.0, setup.logical_size.1);
+    setup.gpu_surface.resize(&rt.wgpu, phys_w, phys_h);
+    if let Some(viewport) = &setup.viewport {
+      viewport
+        .0
+        .set_destination(setup.logical_size.0 as i32, setup.logical_size.1 as i32);
+    } else {
+      let int_scale = setup.scale.scale_factor().round().max(1.0) as u32;
+      let _ = setup.window.set_buffer_scale(int_scale);
+    }
+  }
+
+  fn apply_cursor_to_seats(&mut self, icon: CursorIcon) {
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    if rt.current_cursor == Some(icon) {
+      return;
+    }
+    rt.current_cursor = Some(icon);
+    for seat_obj in &rt.seats {
+      if let Some(PointerWrapper::Themed(themed)) = &seat_obj.pointer {
+        let _ = themed.set_cursor(&rt.conn, icon);
+      }
+    }
   }
 
   fn update_pointer_cursor(&mut self, pointer: &wl_pointer::WlPointer, pos: (f64, f64)) {
-    let icon = if self.input_region.is_click_through() {
-      CursorIcon::Default
-    } else if self.drag.is_active() {
+    let (sw, sh) = (self.logical_size.0 as i32, self.logical_size.1 as i32);
+    let in_hud = self.input_region.hud_visible()
+      && InputRegionState::hud_strip_rect(sw, sh).contains(pos.0, pos.1);
+
+    let icon = if self.drag.is_active() {
       CursorIcon::Grabbing
+    } else if in_hud {
+      self
+        .wayland
+        .as_ref()
+        .map_or(CursorIcon::Default, |rt| egui_cursor_to_sctk(rt.hud_cursor))
+    } else if self.input_region.is_click_through() {
+      CursorIcon::Default
     } else {
       match self.drag.hit_test_edge(pos.0, pos.1, self.config.geometry) {
         DragMode::ResizeLeft => CursorIcon::WResize,
@@ -1491,6 +2225,268 @@ impl WaylandApp {
     }) && let Some(PointerWrapper::Themed(themed)) = &seat_obj.pointer
     {
       let _ = themed.set_cursor(&rt.conn, icon);
+    }
+  }
+
+  fn ensure_overlay_hud_ready(&mut self) {
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    let Some(format) = rt.overlay_gpu.as_ref().map(ConfiguredSurface::format) else {
+      return;
+    };
+    if rt.overlay_hud.is_none() || rt.overlay_hud_format != Some(format) {
+      let mut bridge = EguiSurfaceBridge::new(&rt.wgpu, format);
+      bridge.set_modifiers(rt.egui_modifiers);
+      rt.overlay_hud = Some(RefCell::new(bridge));
+      rt.overlay_hud_format = Some(format);
+    }
+  }
+
+  fn handle_setup_pointer_event(&mut self, event: &PointerEvent) {
+    let pos = (event.position.0 as f32, event.position.1 as f32);
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    let Some(setup) = &mut rt.setup_window else {
+      return;
+    };
+
+    match event.kind {
+      PointerEventKind::Enter { .. } => {
+        rt.current_cursor = None;
+        setup.pointer_inside = true;
+        setup.bridge.push_pointer_motion(pos);
+        setup.needs_redraw = true;
+      }
+      PointerEventKind::Leave { .. } => {
+        rt.current_cursor = None;
+        setup.pointer_inside = false;
+        setup.bridge.push_pointer_gone();
+        setup.needs_redraw = true;
+      }
+      PointerEventKind::Motion { .. } => {
+        setup.bridge.push_pointer_motion(pos);
+        setup.needs_redraw = true;
+      }
+      PointerEventKind::Press { button, .. } => {
+        if let Some(btn) = sctk_button_to_egui(button) {
+          setup.bridge.push_pointer_button(pos, btn, true);
+          setup.needs_redraw = true;
+        }
+      }
+      PointerEventKind::Release { button, .. } => {
+        if let Some(btn) = sctk_button_to_egui(button) {
+          setup.bridge.push_pointer_button(pos, btn, false);
+          setup.needs_redraw = true;
+        }
+      }
+      PointerEventKind::Axis {
+        horizontal,
+        vertical,
+        ..
+      } => {
+        if let Some((delta, unit)) = sctk_scroll_to_egui(&horizontal, &vertical) {
+          setup.bridge.push_scroll(delta, unit);
+          setup.needs_redraw = true;
+        }
+      }
+    }
+  }
+
+  fn handle_overlay_pointer_event(
+    &mut self,
+    pointer: &wl_pointer::WlPointer,
+    event: &PointerEvent,
+  ) {
+    let (sw, sh) = (self.logical_size.0 as i32, self.logical_size.1 as i32);
+    let pos = (event.position.0 as f32, event.position.1 as f32);
+
+    match event.kind {
+      PointerEventKind::Enter { .. } => {
+        let prev_hud = self.input_region.hud_visible();
+        if let Some(rects) =
+          self
+            .input_region
+            .on_pointer_enter(event.position.0, event.position.1, sw, sh)
+        {
+          self.apply_input_region(&rects);
+          self.sync_layer_interactivity();
+          self.needs_redraw = true;
+        } else if self.input_region.hud_visible() != prev_hud {
+          self.needs_redraw = true;
+        }
+        if self.input_region.hud_visible() {
+          self.ensure_overlay_hud_ready();
+          if let Some(rt) = &self.wayland
+            && let Some(hud) = &rt.overlay_hud
+          {
+            hud.borrow_mut().push_pointer_motion(pos);
+          }
+          self.needs_redraw = true;
+        }
+        if let Some(rt) = &mut self.wayland {
+          rt.current_cursor = None;
+        }
+        self.update_pointer_cursor(pointer, event.position);
+      }
+      PointerEventKind::Leave { .. } => {
+        let prev_hud = self.input_region.hud_visible();
+        if let Some(rects) = self.input_region.on_pointer_leave(sw, sh) {
+          self.apply_input_region(&rects);
+          self.sync_layer_interactivity();
+          self.needs_redraw = true;
+        } else if self.input_region.hud_visible() != prev_hud {
+          self.needs_redraw = true;
+        }
+        if let Some(rt) = &mut self.wayland {
+          rt.current_cursor = None;
+          if let Some(hud) = &rt.overlay_hud {
+            hud.borrow_mut().push_pointer_gone();
+          }
+        }
+        self.hud_pointer_captured = false;
+      }
+      PointerEventKind::Motion { .. } => {
+        if self.drag.is_active() {
+          let out_w = self.active_output_logical_size().0;
+          let shift = drag_surface_origin_delta(self.drag_start_geom, self.config.geometry, out_w);
+          self
+            .drag
+            .on_motion((event.position.0 + shift.0, event.position.1 + shift.1));
+          self.needs_redraw = true;
+        } else {
+          let prev_hud = self.input_region.hud_visible();
+          if let Some(rects) =
+            self
+              .input_region
+              .on_pointer_motion(event.position.0, event.position.1, sw, sh)
+          {
+            self.apply_input_region(&rects);
+            self.sync_layer_interactivity();
+            self.needs_redraw = true;
+          } else if self.input_region.hud_visible() != prev_hud {
+            self.needs_redraw = true;
+          }
+          if self.input_region.hud_visible() {
+            self.ensure_overlay_hud_ready();
+            if let Some(rt) = &self.wayland
+              && let Some(hud) = &rt.overlay_hud
+            {
+              hud.borrow_mut().push_pointer_motion(pos);
+            }
+            self.needs_redraw = true;
+          }
+          self.update_pointer_cursor(pointer, event.position);
+        }
+      }
+      PointerEventKind::Press { button, serial, .. } => {
+        let in_hud = self.input_region.hud_visible()
+          && InputRegionState::hud_strip_rect(sw, sh).contains(event.position.0, event.position.1);
+        let egui_wants = self
+          .wayland
+          .as_ref()
+          .and_then(|rt| rt.overlay_hud.as_ref())
+          .is_some_and(|hud| {
+            let ctx = hud.borrow().egui_context().clone();
+            ctx.is_pointer_over_egui() || ctx.egui_wants_pointer_input()
+          });
+        if self.input_region.hud_visible() && (in_hud || egui_wants) {
+          if let Some(btn) = sctk_button_to_egui(button) {
+            self.ensure_overlay_hud_ready();
+            if let Some(rt) = &self.wayland
+              && let Some(hud) = &rt.overlay_hud
+            {
+              hud.borrow_mut().push_pointer_button(pos, btn, true);
+            }
+            if button == BTN_LEFT {
+              self.hud_pointer_captured = true;
+            }
+            self.needs_redraw = true;
+          }
+          return;
+        }
+
+        if button == BTN_LEFT && !self.input_region.is_click_through() {
+          let mode =
+            self
+              .drag
+              .hit_test_edge(event.position.0, event.position.1, self.config.geometry);
+          let is_layer = self
+            .wayland
+            .as_ref()
+            .and_then(|rt| rt.shell.as_ref())
+            .is_some_and(|s| matches!(s, OverlayShell::Layer(_)));
+          if is_layer {
+            if mode != DragMode::None {
+              self.drag.begin(mode, event.position, self.config.geometry);
+              self.drag_start_geom = self.config.geometry;
+              self.update_pointer_cursor(pointer, event.position);
+              self.ensure_playback_timer();
+            }
+          } else if let Some(rt) = &self.wayland
+            && let Some(OverlayShell::Xdg(window)) = &rt.shell
+            && let Some(seat_obj) = rt.seats.iter().find(|s| {
+              s.pointer
+                .as_ref()
+                .is_some_and(|p| p.wl_pointer() == pointer)
+            })
+          {
+            if mode == DragMode::Move {
+              window.move_(&seat_obj.seat, serial);
+            } else if let Some(edge) = resize_edge_for_drag_mode(mode) {
+              window.resize(&seat_obj.seat, serial, edge);
+            }
+          }
+        }
+      }
+      PointerEventKind::Release { button, .. } => {
+        if button == BTN_LEFT && self.drag.is_active() {
+          self.flush_drag_step(true);
+          self.drag.end();
+          self.update_pointer_cursor(pointer, event.position);
+          if self.config_dirty {
+            self.persist_config();
+          }
+          return;
+        }
+
+        if (self.hud_pointer_captured || self.input_region.hud_visible())
+          && let Some(btn) = sctk_button_to_egui(button)
+        {
+          if let Some(rt) = &self.wayland
+            && let Some(hud) = &rt.overlay_hud
+          {
+            hud.borrow_mut().push_pointer_button(pos, btn, false);
+          }
+          self.needs_redraw = true;
+        }
+        if button == BTN_LEFT {
+          self.hud_pointer_captured = false;
+        }
+      }
+      PointerEventKind::Axis { vertical, .. } => {
+        let dy_px = if vertical.absolute.abs() > f64::EPSILON {
+          vertical.absolute as f32
+        } else if vertical.value120 != 0 {
+          (vertical.value120 as f32 / 120.0) * SCROLL_NOTCH_PX
+        } else if vertical.discrete != 0 {
+          vertical.discrete as f32 * SCROLL_NOTCH_PX
+        } else {
+          0.0
+        };
+        if dy_px.abs() > f32::EPSILON {
+          let reading_line_y = self.reading_line_y();
+          self.playback.manual_scroll_delta(
+            dy_px,
+            &self.script_doc.tokens,
+            reading_line_y,
+            self.content_height,
+          );
+          self.mark_spring_settling();
+          self.needs_redraw = true;
+        }
+      }
     }
   }
 
@@ -1618,15 +2614,9 @@ pub(crate) fn parse_dnd_uri_list(raw: &str) -> Option<PathBuf> {
     if trimmed.is_empty() || trimmed.starts_with('#') {
       continue;
     }
-    let path_str = if let Some(rest) = trimmed.strip_prefix("file://localhost/") {
-      format!("/{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("file:///") {
-      format!("/{rest}")
-    } else {
+    let Some(path) = file_uri_to_path(trimmed) else {
       continue;
     };
-    let decoded = percent_decode(&path_str)?;
-    let path = PathBuf::from(decoded);
     let is_md = path
       .extension()
       .and_then(|ext| ext.to_str())
@@ -1636,35 +2626,6 @@ pub(crate) fn parse_dnd_uri_list(raw: &str) -> Option<PathBuf> {
     }
   }
   None
-}
-
-fn percent_decode(input: &str) -> Option<String> {
-  let bytes = input.as_bytes();
-  let mut out = Vec::with_capacity(bytes.len());
-  let mut i = 0;
-  while i < bytes.len() {
-    if bytes[i] == b'%' && i + 2 < bytes.len() {
-      let hi = hex_val(bytes[i + 1]);
-      let lo = hex_val(bytes[i + 2]);
-      if let (Some(h), Some(l)) = (hi, lo) {
-        out.push((h << 4) | l);
-        i += 3;
-        continue;
-      }
-    }
-    out.push(bytes[i]);
-    i += 1;
-  }
-  String::from_utf8(out).ok()
-}
-
-fn hex_val(byte: u8) -> Option<u8> {
-  match byte {
-    b'0'..=b'9' => Some(byte - b'0'),
-    b'a'..=b'f' => Some(byte - b'a' + 10),
-    b'A'..=b'F' => Some(byte - b'A' + 10),
-    _ => None,
-  }
 }
 
 fn resize_edge_for_drag_mode(mode: DragMode) -> Option<xdg_toplevel::ResizeEdge> {
@@ -1686,6 +2647,33 @@ impl CompositorHandler for WaylandApp {
     surface: &wl_surface::WlSurface,
     new_factor: i32,
   ) {
+    let matches_setup = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.setup_window.as_ref())
+      .is_some_and(|s| s.wl_surface() == surface);
+    if matches_setup {
+      let has_fractional = self
+        .wayland
+        .as_ref()
+        .and_then(|rt| rt.setup_window.as_ref())
+        .is_some_and(|s| s.fractional_scale.is_some() && s.viewport.is_some());
+      if has_fractional {
+        return;
+      }
+      let next = FractionalScale::from_scale_120((new_factor.max(1) as u32) * 120);
+      if let Some(rt) = &mut self.wayland
+        && let Some(setup) = &mut rt.setup_window
+        && next != setup.scale
+      {
+        setup.scale = next;
+        let logical = setup.logical_size;
+        setup.needs_redraw = true;
+        self.apply_setup_scale_and_size(logical.0, logical.1);
+      }
+      return;
+    }
+
     if self.overlay_wl_surface().as_ref() != Some(surface) {
       return;
     }
@@ -1721,6 +2709,27 @@ impl CompositorHandler for WaylandApp {
     surface: &wl_surface::WlSurface,
     _time: u32,
   ) {
+    let matches_setup = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.setup_window.as_ref())
+      .is_some_and(|s| s.wl_surface() == surface);
+    if matches_setup {
+      let should_draw = if let Some(rt) = &mut self.wayland
+        && let Some(setup) = &mut rt.setup_window
+      {
+        setup.frame_pending = false;
+        setup.frame_callback_queued = false;
+        setup.needs_redraw
+      } else {
+        false
+      };
+      if should_draw {
+        self.render_setup_window();
+      }
+      return;
+    }
+
     if self.overlay_wl_surface().as_ref() != Some(surface) {
       return;
     }
@@ -1772,6 +2781,11 @@ impl OutputHandler for WaylandApp {
     if should_rebind_on_output_event(initialized) {
       self.maybe_rebind_pinned_output();
     }
+    if let Some(rt) = &mut self.wayland
+      && let Some(setup) = &mut rt.setup_window
+    {
+      setup.needs_redraw = true;
+    }
   }
 
   fn update_output(
@@ -1785,6 +2799,11 @@ impl OutputHandler for WaylandApp {
     if should_rebind_on_output_event(initialized) {
       self.maybe_rebind_pinned_output();
     }
+    if let Some(rt) = &mut self.wayland
+      && let Some(setup) = &mut rt.setup_window
+    {
+      setup.needs_redraw = true;
+    }
   }
 
   fn output_destroyed(
@@ -1794,6 +2813,11 @@ impl OutputHandler for WaylandApp {
     output: wl_output::WlOutput,
   ) {
     self.rebuild_outputs(Some(&output));
+    if let Some(rt) = &mut self.wayland
+      && let Some(setup) = &mut rt.setup_window
+    {
+      setup.needs_redraw = true;
+    }
 
     let lost_active = self
       .wayland
@@ -1877,6 +2901,19 @@ impl LayerShellHandler for WaylandApp {
 
 impl WindowHandler for WaylandApp {
   fn request_close(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, window: &Window) {
+    let matches_setup = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.setup_window.as_ref())
+      .is_some_and(|s| &s.window == window);
+    if matches_setup {
+      self.close_setup_window();
+      if !self.overlay_visible && !self.has_tray {
+        self.exit = true;
+      }
+      return;
+    }
+
     let matches_overlay = self
       .wayland
       .as_ref()
@@ -1885,7 +2922,7 @@ impl WindowHandler for WaylandApp {
     if !matches_overlay {
       return;
     }
-    if self.has_tray {
+    if self.has_tray || self.setup_open {
       self.set_overlay_visible(false);
     } else {
       self.overlay_visible = false;
@@ -1901,6 +2938,44 @@ impl WindowHandler for WaylandApp {
     configure: WindowConfigure,
     _serial: u32,
   ) {
+    let matches_setup = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.setup_window.as_ref())
+      .is_some_and(|s| &s.window == window);
+    if matches_setup {
+      let (w, h) = {
+        let setup = self
+          .wayland
+          .as_ref()
+          .and_then(|rt| rt.setup_window.as_ref())
+          .expect("setup window matched");
+        let w = configure
+          .new_size
+          .0
+          .map_or(setup.logical_size.0, |v| v.get().max(1));
+        let h = configure
+          .new_size
+          .1
+          .map_or(setup.logical_size.1, |v| v.get().max(1));
+        (w, h)
+      };
+
+      window.set_window_geometry(0, 0, w, h);
+      self.apply_setup_scale_and_size(w, h);
+
+      if let Some(rt) = &mut self.wayland
+        && let Some(setup) = &mut rt.setup_window
+      {
+        setup.configured = true;
+        setup.frame_pending = false;
+        setup.render_retry_after = None;
+        setup.needs_redraw = true;
+      }
+      self.render_setup_window();
+      return;
+    }
+
     let matches_overlay = self
       .wayland
       .as_ref()
@@ -2069,8 +3144,29 @@ impl KeyboardHandler for WaylandApp {
     _raw: &[u32],
     _keysyms: &[Keysym],
   ) {
+    let matches_setup = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.setup_window.as_ref())
+      .is_some_and(|s| s.wl_surface() == surface);
+    if matches_setup {
+      if let Some(rt) = &mut self.wayland
+        && let Some(setup) = &mut rt.setup_window
+      {
+        setup.keyboard_focus = true;
+        setup.bridge.set_focused(true);
+        setup.needs_redraw = true;
+      }
+      return;
+    }
+
     if self.overlay_wl_surface().as_ref() == Some(surface) {
       self.keyboard_focus = true;
+      if let Some(rt) = &self.wayland
+        && let Some(hud) = &rt.overlay_hud
+      {
+        hud.borrow_mut().set_focused(true);
+      }
     }
   }
 
@@ -2082,8 +3178,29 @@ impl KeyboardHandler for WaylandApp {
     surface: &wl_surface::WlSurface,
     _serial: u32,
   ) {
+    let matches_setup = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.setup_window.as_ref())
+      .is_some_and(|s| s.wl_surface() == surface);
+    if matches_setup {
+      if let Some(rt) = &mut self.wayland
+        && let Some(setup) = &mut rt.setup_window
+      {
+        setup.keyboard_focus = false;
+        setup.bridge.set_focused(false);
+        setup.needs_redraw = true;
+      }
+      return;
+    }
+
     if self.overlay_wl_surface().as_ref() == Some(surface) {
       self.keyboard_focus = false;
+      if let Some(rt) = &self.wayland
+        && let Some(hud) = &rt.overlay_hud
+      {
+        hud.borrow_mut().set_focused(false);
+      }
     }
   }
 
@@ -2095,6 +3212,28 @@ impl KeyboardHandler for WaylandApp {
     _serial: u32,
     event: KeyEvent,
   ) {
+    let setup_focused = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.setup_window.as_ref())
+      .is_some_and(|s| s.keyboard_focus);
+    if setup_focused {
+      if let Some(rt) = &mut self.wayland
+        && let Some(setup) = &mut rt.setup_window
+      {
+        let wants_paste = setup.bridge.push_sctk_key(&event, true, false);
+        setup.needs_redraw = true;
+        if wants_paste {
+          let tx = rt.async_tx.clone();
+          std::thread::spawn(move || {
+            let res = read_clipboard_text();
+            let _ = tx.send(UiAsyncEvent::ClipboardEguiPaste(res));
+          });
+        }
+      }
+      return;
+    }
+
     if self.keyboard_focus {
       self.handle_key_shortcut(event.keysym);
     }
@@ -2108,6 +3247,28 @@ impl KeyboardHandler for WaylandApp {
     _serial: u32,
     event: KeyEvent,
   ) {
+    let setup_focused = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.setup_window.as_ref())
+      .is_some_and(|s| s.keyboard_focus);
+    if setup_focused {
+      if let Some(rt) = &mut self.wayland
+        && let Some(setup) = &mut rt.setup_window
+      {
+        let wants_paste = setup.bridge.push_sctk_key(&event, true, true);
+        setup.needs_redraw = true;
+        if wants_paste {
+          let tx = rt.async_tx.clone();
+          std::thread::spawn(move || {
+            let res = read_clipboard_text();
+            let _ = tx.send(UiAsyncEvent::ClipboardEguiPaste(res));
+          });
+        }
+      }
+      return;
+    }
+
     if self.keyboard_focus && matches!(event.keysym, Keysym::Up | Keysym::Down) {
       self.handle_key_shortcut(event.keysym);
     }
@@ -2119,8 +3280,15 @@ impl KeyboardHandler for WaylandApp {
     _qh: &QueueHandle<Self>,
     _keyboard: &wl_keyboard::WlKeyboard,
     _serial: u32,
-    _event: KeyEvent,
+    event: KeyEvent,
   ) {
+    if let Some(rt) = &mut self.wayland
+      && let Some(setup) = &mut rt.setup_window
+      && setup.keyboard_focus
+    {
+      let _ = setup.bridge.push_sctk_key(&event, false, false);
+      setup.needs_redraw = true;
+    }
   }
 
   fn update_modifiers(
@@ -2129,10 +3297,20 @@ impl KeyboardHandler for WaylandApp {
     _qh: &QueueHandle<Self>,
     _keyboard: &wl_keyboard::WlKeyboard,
     _serial: u32,
-    _modifiers: Modifiers,
+    modifiers: Modifiers,
     _raw_modifiers: RawModifiers,
     _layout: u32,
   ) {
+    let egui_mods = sctk_modifiers_to_egui(modifiers);
+    if let Some(rt) = &mut self.wayland {
+      rt.egui_modifiers = egui_mods;
+      if let Some(setup) = &mut rt.setup_window {
+        setup.bridge.set_modifiers(egui_mods);
+      }
+      if let Some(hud) = &rt.overlay_hud {
+        hud.borrow_mut().set_modifiers(egui_mods);
+      }
+    }
   }
 }
 
@@ -2144,134 +3322,20 @@ impl PointerHandler for WaylandApp {
     pointer: &wl_pointer::WlPointer,
     events: &[PointerEvent],
   ) {
-    let Some(overlay_surface) = self.overlay_wl_surface() else {
-      return;
-    };
+    let overlay_surface = self.overlay_wl_surface();
+    let setup_surface = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.setup_window.as_ref())
+      .map(|s| s.wl_surface().clone());
 
     for event in events {
-      if event.surface != overlay_surface {
+      if setup_surface.as_ref() == Some(&event.surface) {
+        self.handle_setup_pointer_event(event);
         continue;
       }
-
-      let (sw, sh) = (self.logical_size.0 as i32, self.logical_size.1 as i32);
-      match event.kind {
-        PointerEventKind::Enter { .. } => {
-          let prev_hud = self.input_region.hud_visible();
-          if let Some(rects) =
-            self
-              .input_region
-              .on_pointer_enter(event.position.0, event.position.1, sw, sh)
-          {
-            self.apply_input_region(&rects);
-            self.sync_layer_interactivity();
-            self.needs_redraw = true;
-          } else if self.input_region.hud_visible() != prev_hud {
-            self.needs_redraw = true;
-          }
-          self.update_pointer_cursor(pointer, event.position);
-        }
-        PointerEventKind::Leave { .. } => {
-          let prev_hud = self.input_region.hud_visible();
-          if let Some(rects) = self.input_region.on_pointer_leave(sw, sh) {
-            self.apply_input_region(&rects);
-            self.sync_layer_interactivity();
-            self.needs_redraw = true;
-          } else if self.input_region.hud_visible() != prev_hud {
-            self.needs_redraw = true;
-          }
-        }
-        PointerEventKind::Motion { .. } => {
-          if self.drag.is_active() {
-            let out_w = self.active_output_logical_size().0;
-            let shift =
-              drag_surface_origin_delta(self.drag_start_geom, self.config.geometry, out_w);
-            self
-              .drag
-              .on_motion((event.position.0 + shift.0, event.position.1 + shift.1));
-            self.needs_redraw = true;
-          } else {
-            let prev_hud = self.input_region.hud_visible();
-            if let Some(rects) =
-              self
-                .input_region
-                .on_pointer_motion(event.position.0, event.position.1, sw, sh)
-            {
-              self.apply_input_region(&rects);
-              self.sync_layer_interactivity();
-              self.needs_redraw = true;
-            } else if self.input_region.hud_visible() != prev_hud {
-              self.needs_redraw = true;
-            }
-            self.update_pointer_cursor(pointer, event.position);
-          }
-        }
-        PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
-          if !self.input_region.is_click_through() {
-            let mode =
-              self
-                .drag
-                .hit_test_edge(event.position.0, event.position.1, self.config.geometry);
-            let is_layer = self
-              .wayland
-              .as_ref()
-              .and_then(|rt| rt.shell.as_ref())
-              .is_some_and(|s| matches!(s, OverlayShell::Layer(_)));
-            if is_layer {
-              if mode != DragMode::None {
-                self.drag.begin(mode, event.position, self.config.geometry);
-                self.drag_start_geom = self.config.geometry;
-                self.update_pointer_cursor(pointer, event.position);
-                self.ensure_playback_timer();
-              }
-            } else if let Some(rt) = &self.wayland
-              && let Some(OverlayShell::Xdg(window)) = &rt.shell
-              && let Some(seat_obj) = rt.seats.iter().find(|s| {
-                s.pointer
-                  .as_ref()
-                  .is_some_and(|p| p.wl_pointer() == pointer)
-              })
-            {
-              if mode == DragMode::Move {
-                window.move_(&seat_obj.seat, serial);
-              } else if let Some(edge) = resize_edge_for_drag_mode(mode) {
-                window.resize(&seat_obj.seat, serial, edge);
-              }
-            }
-          }
-        }
-        PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
-          if self.drag.is_active() {
-            self.flush_drag_step(true);
-            self.drag.end();
-            self.update_pointer_cursor(pointer, event.position);
-            if self.config_dirty {
-              self.persist_config();
-            }
-          }
-        }
-        PointerEventKind::Axis { vertical, .. } => {
-          let dy_px = if vertical.absolute.abs() > f64::EPSILON {
-            vertical.absolute as f32
-          } else if vertical.value120 != 0 {
-            (vertical.value120 as f32 / 120.0) * SCROLL_NOTCH_PX
-          } else if vertical.discrete != 0 {
-            vertical.discrete as f32 * SCROLL_NOTCH_PX
-          } else {
-            0.0
-          };
-          if dy_px.abs() > f32::EPSILON {
-            let reading_line_y = self.reading_line_y();
-            self.playback.manual_scroll_delta(
-              dy_px,
-              &self.script_doc.tokens,
-              reading_line_y,
-              self.content_height,
-            );
-            self.mark_spring_settling();
-            self.needs_redraw = true;
-          }
-        }
-        _ => {}
+      if overlay_surface.as_ref() == Some(&event.surface) {
+        self.handle_overlay_pointer_event(pointer, event);
       }
     }
   }
@@ -2496,6 +3560,29 @@ impl Dispatch<WpFractionalScaleV1, SurfaceScaleTag> for WaylandApp {
     _conn: &Connection,
     _qh: &QueueHandle<Self>,
   ) {
+    let wp_fractional_scale_v1::Event::PreferredScale { scale } = event else {
+      return;
+    };
+    let next = FractionalScale::from_scale_120(scale);
+
+    let matches_setup = state
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.setup_window.as_ref())
+      .is_some_and(|s| s.scale_tag == data.0);
+    if matches_setup {
+      if let Some(rt) = &mut state.wayland
+        && let Some(setup) = &mut rt.setup_window
+        && next != setup.scale
+      {
+        setup.scale = next;
+        let logical = setup.logical_size;
+        setup.needs_redraw = true;
+        state.apply_setup_scale_and_size(logical.0, logical.1);
+      }
+      return;
+    }
+
     let is_active = state
       .wayland
       .as_ref()
@@ -2503,14 +3590,11 @@ impl Dispatch<WpFractionalScaleV1, SurfaceScaleTag> for WaylandApp {
     if !is_active {
       return;
     }
-    if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-      let next = FractionalScale::from_scale_120(scale);
-      if next != state.scale {
-        state.scale = next;
-        state.apply_surface_scale_and_size(state.logical_size.0, state.logical_size.1);
-        state.needs_relayout = true;
-        state.needs_redraw = true;
-      }
+    if next != state.scale {
+      state.scale = next;
+      state.apply_surface_scale_and_size(state.logical_size.0, state.logical_size.1);
+      state.needs_relayout = true;
+      state.needs_redraw = true;
     }
   }
 }

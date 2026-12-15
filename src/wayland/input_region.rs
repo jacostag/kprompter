@@ -78,7 +78,8 @@ impl InputRegionState {
     }
   }
 
-  fn hud_strip_rect(surface_w: i32, surface_h: i32) -> RectI32 {
+  /// Returns the top hover HUD rectangle clamped inside `(surface_w, surface_h)`.
+  pub fn hud_strip_rect(surface_w: i32, surface_h: i32) -> RectI32 {
     let sw = surface_w.max(0);
     let sh = surface_h.max(0);
     RectI32 {
