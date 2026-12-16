@@ -477,3 +477,89 @@ fn clear_voice_speaking_and_manual_controls_clear_speaking_without_snapping() {
   assert_eq!(ctrl.state(), PlaybackState::Paused);
   assert!(!ctrl.is_voice_speaking());
 }
+
+#[test]
+fn large_jump_glides_smoothly_with_bounded_velocity_and_zero_overshoot() {
+  let tokens = sample_tokens(200);
+  let mut ctrl = PlaybackController::new(140, false, 0);
+  // Target token 120 -> line 24 -> y_top = 1152.0 -> target_y = 1072.0
+  ctrl.set_target_token(120, &tokens, 80.0);
+  assert!(ctrl.is_settling());
+
+  let dt = 1.0 / 60.0;
+  let mut prev_y = 0.0_f32;
+  let mut peak_speed = 0.0_f32;
+  let mut max_y = 0.0_f32;
+  for _ in 0..240 {
+    let y = ctrl.tick(dt, &tokens, 80.0, 1920.0);
+    let step_speed = (y - prev_y).abs() / dt;
+    peak_speed = peak_speed.max(step_speed);
+    max_y = max_y.max(y);
+    prev_y = y;
+  }
+
+  assert!(
+    peak_speed <= 900.0,
+    "large jump peak speed should be smoothly bounded (<= 900 px/s), got {peak_speed}"
+  );
+  assert!(
+    max_y <= 1072.5,
+    "large jump must not overshoot target_y=1072.0 (got {max_y})"
+  );
+  assert!(
+    (ctrl.scroll_y() - 1072.0).abs() < 1.0,
+    "large jump should converge smoothly within 4s (got {})",
+    ctrl.scroll_y()
+  );
+  assert!(!ctrl.is_settling());
+}
+
+#[test]
+fn same_line_voice_token_advance_does_not_snap_scroll_backward() {
+  // Tokens 20..25 all share line 4 (y_top = 192.0)
+  let tokens = sample_tokens(120);
+  let mut ctrl = PlaybackController::new(140, false, 0);
+  ctrl.set_mode(PlaybackMode::VoiceSync);
+  ctrl.toggle_play_pause();
+
+  ctrl.apply_voice_cursor(
+    CursorState {
+      target_word_index: 20,
+      speaking_rate_wpm: 160.0,
+      is_speaking: true,
+      confidence: 0.9,
+      timestamp_ms: 1000,
+    },
+    &tokens,
+    80.0,
+    1152.0,
+  );
+  // Advance 1.5s so scroll_y glides past line 4's anchor (112.0) with predictive lead
+  let mut y_before = 0.0;
+  for _ in 0..90 {
+    y_before = ctrl.tick(1.0 / 60.0, &tokens, 80.0, 1152.0);
+  }
+  assert!(
+    y_before > 112.0,
+    "expected predictive lead ahead of 112.0, got {y_before}"
+  );
+
+  // Now ASR matches token 21 on the SAME line (y_top = 192.0): scroll must NOT jerk backward!
+  ctrl.apply_voice_cursor(
+    CursorState {
+      target_word_index: 21,
+      speaking_rate_wpm: 160.0,
+      is_speaking: true,
+      confidence: 0.92,
+      timestamp_ms: 1600,
+    },
+    &tokens,
+    80.0,
+    1152.0,
+  );
+  let y_after = ctrl.tick(1.0 / 60.0, &tokens, 80.0, 1152.0);
+  assert!(
+    y_after >= y_before - 0.01,
+    "same-line token advance must not jerk backward (before={y_before}, after={y_after})"
+  );
+}

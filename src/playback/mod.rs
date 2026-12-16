@@ -7,7 +7,13 @@ pub const MIN_WPM: u16 = 40;
 pub const MAX_WPM: u16 = 320;
 
 const MAX_DT_SECS: f32 = 0.1;
-const SPRING_OMEGA: f32 = 10.0;
+const SPRING_OMEGA_NEAR: f32 = 6.0;
+const SPRING_OMEGA_JUMP: f32 = 4.2;
+const JUMP_BLEND_START_PX: f32 = 60.0;
+const JUMP_BLEND_END_PX: f32 = 260.0;
+const MAX_JUMP_SPEED_PX_PER_SEC: f32 = 850.0;
+const SETTLE_EPSILON_PX: f32 = 0.25;
+const SETTLE_EPSILON_VEL: f32 = 0.5;
 const FALLBACK_PX_PER_WORD: f32 = 8.0;
 const VOICE_MIN_WPM: f32 = 60.0;
 const VOICE_MAX_WPM: f32 = 260.0;
@@ -125,6 +131,12 @@ impl PlaybackController {
   /// Returns the current smoothed vertical scroll offset in logical pixels.
   pub fn scroll_y(&self) -> f32 {
     self.scroll_y
+  }
+
+  /// Returns true while the scroll spring is still gliding toward `target_y`.
+  pub fn is_settling(&self) -> bool {
+    (self.scroll_y - self.target_y).abs() > SETTLE_EPSILON_PX
+      || self.velocity.abs() > SETTLE_EPSILON_VEL
   }
 
   /// Returns the configured manual WPM speed, clamped to `40..=320`.
@@ -267,14 +279,23 @@ impl PlaybackController {
     }
 
     let idx = cursor.target_word_index.min(tokens.len() - 1);
-    if self.last_voice_token_idx != Some(idx) {
-      self.voice_lead_px = 0.0;
-    }
-    self.last_voice_token_idx = Some(idx);
-
     let safe_reading_y = sanitize_non_negative(reading_line_y);
     let token_y = sanitize_non_negative(tokens[idx].y_top);
     let anchor_y = (token_y - safe_reading_y).clamp(0.0, safe_content_height);
+
+    let anchor_delta = anchor_y - self.voice_anchor_y;
+    if self.last_voice_token_idx != Some(idx) {
+      if anchor_delta.abs() < 1.0 {
+        // Same visual line: keep existing predictive lead so scroll never jerks backward mid-line.
+      } else if anchor_delta > 0.0 {
+        // Advancing to a lower line: absorb the line advance smoothly into existing lead.
+        self.voice_lead_px = (self.voice_lead_px - anchor_delta).max(0.0);
+      } else {
+        // Backward retake jump: clear forward lead so the spring glides smoothly back.
+        self.voice_lead_px = 0.0;
+      }
+    }
+    self.last_voice_token_idx = Some(idx);
 
     self.voice_anchor_y = anchor_y;
     self.current_token_idx = idx;
@@ -341,12 +362,25 @@ impl PlaybackController {
       self.target_y = self.target_y.clamp(0.0, safe_content_height);
     }
 
-    // Analytic critically damped spring (omega = 10.0 rad/s) prevents overshoot at 60-144Hz.
+    // Adaptive critically damped spring with smooth speed ceiling: responsive for line-by-line
+    // voice tracking while gliding smoothly without whiplash or overshoot on large jumps.
     let dx = self.scroll_y - self.target_y;
-    let exp = (-SPRING_OMEGA * dt).exp();
-    let c = self.velocity + SPRING_OMEGA * dx;
-    let next_x = self.target_y + (dx + c * dt) * exp;
-    let next_v = (self.velocity - SPRING_OMEGA * c * dt) * exp;
+    let omega = effective_spring_omega(dx.abs());
+    let exp = (-omega * dt).exp();
+    let c = self.velocity + omega * dx;
+    let mut next_x = self.target_y + (dx + c * dt) * exp;
+    let mut next_v = (self.velocity - omega * c * dt) * exp;
+
+    if next_v.abs() > MAX_JUMP_SPEED_PX_PER_SEC {
+      let clamped_v = next_v.clamp(-MAX_JUMP_SPEED_PX_PER_SEC, MAX_JUMP_SPEED_PX_PER_SEC);
+      let step_x = self.scroll_y + 0.5 * (self.velocity + clamped_v) * dt;
+      next_x = if dx < 0.0 {
+        step_x.min(self.target_y)
+      } else {
+        step_x.max(self.target_y)
+      };
+      next_v = clamped_v;
+    }
 
     if next_x <= 0.0 {
       self.scroll_y = 0.0;
@@ -398,6 +432,13 @@ impl PlaybackController {
       total_spoken_words,
     }
   }
+}
+
+fn effective_spring_omega(distance_px: f32) -> f32 {
+  let t = ((distance_px - JUMP_BLEND_START_PX) / (JUMP_BLEND_END_PX - JUMP_BLEND_START_PX))
+    .clamp(0.0, 1.0);
+  let smooth = t * t * (3.0 - 2.0 * t);
+  SPRING_OMEGA_NEAR + (SPRING_OMEGA_JUMP - SPRING_OMEGA_NEAR) * smooth
 }
 
 fn wpm_to_px_per_sec(wpm: f32, tokens: &[ScriptToken], content_height: f32) -> f32 {

@@ -596,10 +596,11 @@ fn speech_worker_drains_audio_clears_preroll_tags_epochs_and_pauses() {
 
   // Unpause and push 1 speaking chunk: pre-jump pre-roll was cleared so ASR only receives 480 samples,
   // and snapshot is tagged with epoch 7 and is_command_ack == false.
+  let (_, seq_before_unpause, _, _) = bus.load_snapshot();
   worker.send(SpeechCommand::SetPaused(false));
   assert!(wait_until(Duration::from_secs(1), || {
-    let (_, _, epoch, ack) = bus.load_snapshot();
-    epoch == 7 && ack
+    let (_, seq, epoch, ack) = bus.load_snapshot();
+    seq > seq_before_unpause && epoch == 7 && ack
   }));
 
   assert_eq!(push_samples_nonblocking(&mut prod, &[0.2_f32; 480]), 480);

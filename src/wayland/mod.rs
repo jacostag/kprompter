@@ -2088,7 +2088,7 @@ impl WaylandApp {
     ) {
       return true;
     }
-    if self.drag.is_active() {
+    if self.drag.is_active() || self.playback.is_settling() {
       return true;
     }
     self
@@ -2948,16 +2948,12 @@ impl WaylandApp {
 
     self.relayout_if_needed();
 
-    let prev_scroll = self.playback.scroll_y();
     let scroll_y = self.poll_and_tick_playback(dt);
-    if (scroll_y - prev_scroll).abs() <= 0.05
+    if !self.playback.is_settling()
       && !matches!(
         self.playback.state(),
         PlaybackState::Playing | PlaybackState::Countdown { .. }
       )
-      && self
-        .spring_settling_until
-        .is_some_and(|deadline| now >= deadline)
     {
       self.spring_settling_until = None;
     }
