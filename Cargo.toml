@@ -22,6 +22,7 @@ pulldown-cmark = "0.13"
 ringbuf = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 sha2 = "0.11"
+sherpa-onnx = "2"
 smithay-client-toolkit = { version = "0.21", features = ["system"] }
 tar = { version = "0.4", default-features = false }
 thiserror = "2.0"

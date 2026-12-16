@@ -1,0 +1,689 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use sherpa_onnx::{
+  OnlineModelConfig, OnlineRecognizer, OnlineRecognizerConfig, OnlineStream,
+  OnlineTransducerModelConfig, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
+};
+
+use crate::audio::TARGET_SAMPLE_RATE;
+use crate::config::SpeechConfig;
+use crate::speech::models::InstalledModelPaths;
+
+const SILERO_WINDOW_SAMPLES: usize = 512;
+const SILERO_THRESHOLD: f32 = 0.5;
+const SILERO_MIN_SPEECH_SECS: f32 = 0.25;
+const SILERO_MAX_SPEECH_SECS: f32 = 20.0;
+const VAD_BUFFER_SECS: f32 = 30.0;
+
+const FEATURE_DIM: i32 = 80;
+const DEFAULT_MAX_ACTIVE_PATHS: i32 = 4;
+const DEFAULT_HOTWORDS_SCORE: f32 = 1.5;
+const ENDPOINT_RULE1_SILENCE_SECS: f32 = 2.4;
+const ENDPOINT_RULE2_SILENCE_SECS: f32 = 1.2;
+const ENDPOINT_RULE3_MAX_UTTERANCE_SECS: f32 = 20.0;
+const MAX_HOTWORDS: usize = 32;
+
+/// Errors raised while configuring or initializing local speech inference engines.
+#[derive(Debug, thiserror::Error)]
+pub enum SpeechEngineError {
+  #[error("invalid speech engine configuration: {0}")]
+  InvalidConfig(String),
+  #[error("failed to initialize Silero VAD from '{0}'")]
+  VadInitFailed(String),
+  #[error("failed to initialize sherpa-onnx streaming ASR recognizer from '{0}'")]
+  AsrInitFailed(String),
+  #[error("I/O error while loading speech engine resources: {0}")]
+  Io(#[from] std::io::Error),
+}
+
+/// Abstract voice activity detection backend accepting 16 kHz mono PCM chunks.
+pub trait VadBackend {
+  /// Feeds a slice of 16 kHz mono `f32` PCM samples and returns `true` while speech is active.
+  fn accept_chunk(&mut self, pcm_16k: &[f32]) -> bool;
+
+  /// Clears internal detector state and buffered frames.
+  fn reset(&mut self);
+}
+
+/// Abstract streaming speech recognition backend emitting incremental hypotheses.
+pub trait StreamingAsrBackend {
+  /// Appends mono PCM samples at `sample_rate` Hz into the active recognition stream.
+  fn accept_waveform(&mut self, sample_rate: i32, samples: &[f32]);
+
+  /// Decodes any ready frames and returns updated partial transcript text when available.
+  fn poll_partial_text(&mut self) -> Option<String>;
+
+  /// Resets the streaming decoder state for a fresh segment or cursor jump.
+  fn reset(&mut self);
+}
+
+/// `sherpa-onnx` Silero VAD wrapper that buffers arbitrary chunk sizes (e.g. 480 samples / 30 ms)
+/// into Silero's 512-sample windows and tracks speech state across `min_silence_duration`.
+pub struct SherpaOnnxVad {
+  detector: VoiceActivityDetector,
+  pending: Vec<f32>,
+  speech_detected: bool,
+}
+
+impl SherpaOnnxVad {
+  /// Initializes a Silero VAD detector from `model_path` using `cfg.vad_silence_ms`.
+  pub fn new(model_path: &Path, cfg: &SpeechConfig) -> Result<Self, SpeechEngineError> {
+    let model = validate_model_file(model_path, "Silero VAD model")?;
+    let min_silence_duration = f32::from(cfg.vad_silence_ms) / 1000.0;
+
+    let vad_config = VadModelConfig {
+      silero_vad: SileroVadModelConfig {
+        model: Some(model),
+        threshold: SILERO_THRESHOLD,
+        min_silence_duration,
+        min_speech_duration: SILERO_MIN_SPEECH_SECS,
+        window_size: SILERO_WINDOW_SAMPLES as i32,
+        max_speech_duration: SILERO_MAX_SPEECH_SECS,
+      },
+      sample_rate: TARGET_SAMPLE_RATE as i32,
+      num_threads: 1,
+      provider: Some("cpu".to_string()),
+      debug: false,
+      ..Default::default()
+    };
+
+    let detector = VoiceActivityDetector::create(&vad_config, VAD_BUFFER_SECS)
+      .ok_or_else(|| SpeechEngineError::VadInitFailed(model_path.display().to_string()))?;
+
+    Ok(Self {
+      detector,
+      pending: Vec::with_capacity(SILERO_WINDOW_SAMPLES * 2),
+      speech_detected: false,
+    })
+  }
+
+  /// Returns whether Silero VAD currently detects ongoing speech (including trailing silence hold).
+  pub fn is_speech_detected(&self) -> bool {
+    self.speech_detected
+  }
+}
+
+impl VadBackend for SherpaOnnxVad {
+  fn accept_chunk(&mut self, pcm_16k: &[f32]) -> bool {
+    if pcm_16k.is_empty() {
+      return self.speech_detected;
+    }
+
+    self
+      .pending
+      .extend(pcm_16k.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
+
+    while self.pending.len() >= SILERO_WINDOW_SAMPLES {
+      self
+        .detector
+        .accept_waveform(&self.pending[..SILERO_WINDOW_SAMPLES]);
+      self.pending.drain(..SILERO_WINDOW_SAMPLES);
+      while !self.detector.is_empty() {
+        self.detector.pop();
+      }
+      self.speech_detected = self.detector.detected();
+    }
+
+    self.speech_detected
+  }
+
+  fn reset(&mut self) {
+    self.detector.reset();
+    self.detector.clear();
+    self.pending.clear();
+    self.speech_detected = false;
+  }
+}
+
+/// `sherpa-onnx` streaming transducer ASR wrapper using CPU ONNX Runtime with optional
+/// `modified_beam_search` hotword context biasing and automatic `greedy_search` fallback.
+pub struct SherpaOnnxRecognizer {
+  // Drop stream before recognizer so C++ stream destruction observes a live recognizer.
+  stream: OnlineStream,
+  recognizer: OnlineRecognizer,
+  last_text: String,
+}
+
+impl SherpaOnnxRecognizer {
+  /// Creates a streaming transducer recognizer from `paths`, `cfg`, and optional script `hotwords`.
+  pub fn new(
+    paths: &InstalledModelPaths,
+    cfg: &SpeechConfig,
+    hotwords: &[String],
+  ) -> Result<Self, SpeechEngineError> {
+    let encoder = validate_model_file(&paths.encoder_onnx, "ASR encoder model")?;
+    let decoder = validate_model_file(&paths.decoder_onnx, "ASR decoder model")?;
+    let joiner = validate_model_file(&paths.joiner_onnx, "ASR joiner model")?;
+    let tokens = validate_model_file(&paths.tokens_txt, "ASR tokens file")?;
+
+    let num_threads = i32::from(cfg.asr_threads.clamp(1, 4));
+    let base_model_config = OnlineModelConfig {
+      transducer: OnlineTransducerModelConfig {
+        encoder: Some(encoder),
+        decoder: Some(decoder),
+        joiner: Some(joiner),
+      },
+      tokens: Some(tokens),
+      num_threads,
+      provider: Some("cpu".to_string()),
+      debug: false,
+      ..Default::default()
+    };
+
+    let recognizer = if cfg.hotwords_enabled && !hotwords.is_empty() {
+      match prepare_hotwords(&paths.tokens_txt, hotwords) {
+        Ok(Some(prepared)) => {
+          let mut beam_model = base_model_config.clone();
+          beam_model.modeling_unit = prepared.modeling_unit;
+          beam_model.bpe_vocab = prepared.bpe_vocab;
+
+          let mut beam_config = base_recognizer_config(beam_model, "modified_beam_search");
+          beam_config.max_active_paths = DEFAULT_MAX_ACTIVE_PATHS;
+          beam_config.hotwords_buf = Some(prepared.buf);
+          beam_config.hotwords_score = DEFAULT_HOTWORDS_SCORE;
+
+          if let Some(rec) = OnlineRecognizer::create(&beam_config) {
+            rec
+          } else {
+            tracing::warn!(
+              "OnlineRecognizer creation with modified_beam_search + hotwords failed; falling back to greedy_search"
+            );
+            create_greedy_recognizer(base_model_config, &paths.encoder_onnx)?
+          }
+        }
+        Ok(None) => create_greedy_recognizer(base_model_config, &paths.encoder_onnx)?,
+        Err(err) => {
+          tracing::warn!(
+            "Failed to prepare hotwords from '{}': {err}; falling back to greedy_search",
+            paths.tokens_txt.display()
+          );
+          create_greedy_recognizer(base_model_config, &paths.encoder_onnx)?
+        }
+      }
+    } else {
+      create_greedy_recognizer(base_model_config, &paths.encoder_onnx)?
+    };
+
+    let stream = recognizer.create_stream();
+    Ok(Self {
+      stream,
+      recognizer,
+      last_text: String::new(),
+    })
+  }
+}
+
+impl StreamingAsrBackend for SherpaOnnxRecognizer {
+  fn accept_waveform(&mut self, sample_rate: i32, samples: &[f32]) {
+    if !samples.is_empty() {
+      self.stream.accept_waveform(sample_rate, samples);
+    }
+  }
+
+  fn poll_partial_text(&mut self) -> Option<String> {
+    while self.recognizer.is_ready(&self.stream) {
+      self.recognizer.decode(&self.stream);
+    }
+
+    let text = self
+      .recognizer
+      .get_result(&self.stream)
+      .map(|res| res.text.trim().to_string())
+      .filter(|t| !t.is_empty());
+
+    if self.recognizer.is_endpoint(&self.stream) {
+      self.recognizer.reset(&self.stream);
+      self.last_text.clear();
+      return text;
+    }
+
+    match text {
+      Some(t) if t != self.last_text => {
+        self.last_text = t.clone();
+        Some(t)
+      }
+      _ => None,
+    }
+  }
+
+  fn reset(&mut self) {
+    self.recognizer.reset(&self.stream);
+    self.last_text.clear();
+  }
+}
+
+fn base_recognizer_config(
+  model_config: OnlineModelConfig,
+  decoding_method: &str,
+) -> OnlineRecognizerConfig {
+  let mut feat_config = OnlineRecognizerConfig::default().feat_config;
+  feat_config.sample_rate = TARGET_SAMPLE_RATE as i32;
+  feat_config.feature_dim = FEATURE_DIM;
+
+  OnlineRecognizerConfig {
+    feat_config,
+    model_config,
+    decoding_method: Some(decoding_method.to_string()),
+    enable_endpoint: true,
+    rule1_min_trailing_silence: ENDPOINT_RULE1_SILENCE_SECS,
+    rule2_min_trailing_silence: ENDPOINT_RULE2_SILENCE_SECS,
+    rule3_min_utterance_length: ENDPOINT_RULE3_MAX_UTTERANCE_SECS,
+    ..Default::default()
+  }
+}
+
+fn create_greedy_recognizer(
+  model_config: OnlineModelConfig,
+  encoder_path: &Path,
+) -> Result<OnlineRecognizer, SpeechEngineError> {
+  let greedy_config = base_recognizer_config(model_config, "greedy_search");
+
+  OnlineRecognizer::create(&greedy_config)
+    .ok_or_else(|| SpeechEngineError::AsrInitFailed(encoder_path.display().to_string()))
+}
+
+fn validate_model_file(path: &Path, label: &str) -> Result<String, SpeechEngineError> {
+  if !path.is_file() {
+    return Err(SpeechEngineError::InvalidConfig(format!(
+      "{label} does not exist: {}",
+      path.display()
+    )));
+  }
+  let text = path.to_str().ok_or_else(|| {
+    SpeechEngineError::InvalidConfig(format!(
+      "{label} path is not valid UTF-8: {}",
+      path.display()
+    ))
+  })?;
+  if text.contains('\0') {
+    return Err(SpeechEngineError::InvalidConfig(format!(
+      "{label} path contains interior NUL byte"
+    )));
+  }
+  Ok(text.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenCaseMode {
+  UpperOnly,
+  LowerOnly,
+  Mixed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreparedHotwords {
+  buf: Vec<u8>,
+  modeling_unit: Option<String>,
+  bpe_vocab: Option<String>,
+}
+
+struct SymbolTableInfo {
+  symbols: HashSet<String>,
+  max_token_bytes: usize,
+  has_sp_prefix: bool,
+  has_cjk: bool,
+  case_mode: TokenCaseMode,
+}
+
+fn load_symbol_table(tokens_path: &Path) -> Result<SymbolTableInfo, SpeechEngineError> {
+  let raw = fs::read_to_string(tokens_path)?;
+  let mut symbols = HashSet::new();
+  let mut max_token_bytes = 0usize;
+  let mut has_sp_prefix = false;
+  let mut has_upper = false;
+  let mut has_lower = false;
+  let mut has_cjk = false;
+
+  for line in raw.lines() {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+      continue;
+    }
+    let Some(token) = trimmed.split_whitespace().next() else {
+      continue;
+    };
+    if token.is_empty() {
+      continue;
+    }
+
+    let is_special = token.starts_with('<') && token.ends_with('>') && token.len() >= 3;
+    if !is_special {
+      if token.starts_with('\u{2581}') {
+        has_sp_prefix = true;
+      }
+      for ch in token.chars() {
+        if ch.is_ascii_uppercase() {
+          has_upper = true;
+        } else if ch.is_ascii_lowercase() {
+          has_lower = true;
+        } else if is_cjk_char(ch) {
+          has_cjk = true;
+        }
+      }
+    }
+
+    max_token_bytes = max_token_bytes.max(token.len());
+    symbols.insert(token.to_string());
+  }
+
+  let case_mode = match (has_upper, has_lower) {
+    (true, false) => TokenCaseMode::UpperOnly,
+    (false, true) => TokenCaseMode::LowerOnly,
+    _ => TokenCaseMode::Mixed,
+  };
+
+  Ok(SymbolTableInfo {
+    symbols,
+    max_token_bytes,
+    has_sp_prefix,
+    has_cjk,
+    case_mode,
+  })
+}
+
+fn prepare_hotwords(
+  tokens_path: &Path,
+  hotwords: &[String],
+) -> Result<Option<PreparedHotwords>, SpeechEngineError> {
+  let info = load_symbol_table(tokens_path)?;
+  if info.symbols.is_empty() {
+    return Ok(None);
+  }
+
+  // Prefer SentencePiece pretokenized lines (`▁...` pieces verified in `tokens.txt`) so
+  // sherpa-onnx never requires `bpe.vocab` on disk or hits `SHERPA_ONNX_EXIT(-1)`.
+  if info.has_sp_prefix {
+    let mut lines = Vec::new();
+    for hw in hotwords.iter().take(MAX_HOTWORDS) {
+      if let Some(line) = format_pretokenized_hotword(hw, &info) {
+        lines.push(line);
+      }
+    }
+    if !lines.is_empty() {
+      return Ok(Some(PreparedHotwords {
+        buf: lines.join("\n").into_bytes(),
+        modeling_unit: None,
+        bpe_vocab: None,
+      }));
+    }
+  }
+
+  // Fallback when `bpe.vocab` sits beside `tokens.txt`.
+  if let Some(bpe_vocab_path) = tokens_path
+    .parent()
+    .map(|dir| dir.join("bpe.vocab"))
+    .filter(|p| p.is_file())
+    && let Ok(bpe_vocab_str) = validate_model_file(&bpe_vocab_path, "BPE vocab")
+  {
+    let lines = collect_plain_hotword_lines(hotwords, info.case_mode);
+    if !lines.is_empty() {
+      let modeling_unit = if info.has_cjk { "cjkchar+bpe" } else { "bpe" };
+      return Ok(Some(PreparedHotwords {
+        buf: lines.join("\n").into_bytes(),
+        modeling_unit: Some(modeling_unit.to_string()),
+        bpe_vocab: Some(bpe_vocab_str),
+      }));
+    }
+  }
+
+  // Pure character-level CJK models without `▁` prefix or `bpe.vocab`.
+  if info.has_cjk {
+    let mut lines = Vec::new();
+    for hw in hotwords.iter().take(MAX_HOTWORDS) {
+      let cleaned = sanitize_hotword_phrase(hw);
+      if cleaned.is_empty() {
+        continue;
+      }
+      let all_in_table = cleaned.chars().filter(|c| !c.is_whitespace()).all(|c| {
+        let mut buf = [0_u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        info.symbols.contains(s)
+      });
+      if all_in_table {
+        lines.push(cleaned);
+      }
+    }
+    if !lines.is_empty() {
+      return Ok(Some(PreparedHotwords {
+        buf: lines.join("\n").into_bytes(),
+        modeling_unit: Some("cjkchar".to_string()),
+        bpe_vocab: None,
+      }));
+    }
+  }
+
+  Ok(None)
+}
+
+fn format_pretokenized_hotword(raw: &str, info: &SymbolTableInfo) -> Option<String> {
+  let cleaned = sanitize_hotword_phrase(raw);
+  if cleaned.is_empty() {
+    return None;
+  }
+
+  let mut out_pieces = Vec::new();
+  for word in cleaned.split_whitespace() {
+    if let Some(pieces) = segment_word_with_sp_candidates(word, info) {
+      out_pieces.extend(pieces);
+    } else if word.contains('-') {
+      out_pieces.extend(segment_hyphenated_sp_word(word, info)?);
+    } else {
+      return None;
+    }
+  }
+
+  if out_pieces.is_empty() || !out_pieces[0].starts_with('\u{2581}') {
+    return None;
+  }
+  Some(out_pieces.join(" "))
+}
+
+fn segment_hyphenated_sp_word(word: &str, info: &SymbolTableInfo) -> Option<Vec<String>> {
+  let mut split_pieces = Vec::new();
+  let mut has_parts = false;
+  let mut all_split = true;
+
+  for sub in word.split('-').filter(|s| !s.is_empty()) {
+    has_parts = true;
+    if let Some(sub_pieces) = segment_word_with_sp_candidates(sub, info) {
+      split_pieces.extend(sub_pieces);
+    } else {
+      all_split = false;
+      break;
+    }
+  }
+
+  if has_parts && all_split {
+    return Some(split_pieces);
+  }
+
+  let collapsed = word.replace('-', "");
+  segment_word_with_sp_candidates(&collapsed, info)
+}
+
+fn segment_word_with_sp_candidates(word: &str, info: &SymbolTableInfo) -> Option<Vec<String>> {
+  let candidates: [Option<String>; 3] = match info.case_mode {
+    TokenCaseMode::UpperOnly => [Some(word.to_ascii_uppercase()), None, None],
+    TokenCaseMode::LowerOnly => [Some(word.to_ascii_lowercase()), None, None],
+    TokenCaseMode::Mixed => [
+      Some(word.to_string()),
+      Some(word.to_ascii_uppercase()),
+      Some(word.to_ascii_lowercase()),
+    ],
+  };
+
+  for cand in candidates.into_iter().flatten() {
+    if let Some(pieces) = segment_sp_dp(&cand, &info.symbols, info.max_token_bytes) {
+      return Some(pieces);
+    }
+  }
+  None
+}
+
+fn segment_sp_dp(
+  word: &str,
+  symbols: &HashSet<String>,
+  max_token_bytes: usize,
+) -> Option<Vec<String>> {
+  if word.is_empty() || max_token_bytes == 0 {
+    return None;
+  }
+
+  let prefixed = format!("\u{2581}{word}");
+  let n = prefixed.len();
+  let mut dp: Vec<Option<(usize, usize)>> = vec![None; n + 1];
+  dp[0] = Some((0, 0));
+
+  for i in 0..n {
+    if !prefixed.is_char_boundary(i) {
+      continue;
+    }
+    let Some((cur_count, _)) = dp[i] else {
+      continue;
+    };
+
+    let limit = (i + max_token_bytes).min(n);
+    for j in ((i + 1)..=limit).rev() {
+      if !prefixed.is_char_boundary(j) {
+        continue;
+      }
+      if symbols.contains(&prefixed[i..j]) {
+        let next_count = cur_count + 1;
+        let replace = match dp[j] {
+          None => true,
+          Some((prev_count, _)) => next_count < prev_count,
+        };
+        if replace {
+          dp[j] = Some((next_count, i));
+        }
+      }
+    }
+  }
+
+  dp[n]?;
+  let mut pieces = Vec::new();
+  let mut pos = n;
+  while pos > 0 {
+    let (_, prev) = dp[pos]?;
+    pieces.push(prefixed[prev..pos].to_string());
+    pos = prev;
+  }
+  pieces.reverse();
+
+  if pieces.first().is_some_and(|p| p.starts_with('\u{2581}')) {
+    Some(pieces)
+  } else {
+    None
+  }
+}
+
+fn collect_plain_hotword_lines(hotwords: &[String], case_mode: TokenCaseMode) -> Vec<String> {
+  hotwords
+    .iter()
+    .take(MAX_HOTWORDS)
+    .filter_map(|hw| {
+      let cleaned = sanitize_hotword_phrase(hw);
+      if cleaned.is_empty() {
+        return None;
+      }
+      Some(match case_mode {
+        TokenCaseMode::UpperOnly => cleaned.to_ascii_uppercase(),
+        TokenCaseMode::LowerOnly => cleaned.to_ascii_lowercase(),
+        TokenCaseMode::Mixed => cleaned,
+      })
+    })
+    .collect()
+}
+
+fn sanitize_hotword_phrase(raw: &str) -> String {
+  if raw.contains(':') || raw.contains('\0') {
+    return String::new();
+  }
+  raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_cjk_char(ch: char) -> bool {
+  matches!(
+    ch as u32,
+    0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2A6DF | 0xF900..=0xFAFF
+  )
+}
+
+#[cfg(test)]
+mod tests {
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  use super::*;
+
+  fn temp_dir(name: &str) -> std::path::PathBuf {
+    let nanos = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .unwrap()
+      .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+      "kprompter_engine_test_{name}_{}_{nanos}",
+      std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  #[test]
+  fn pretokenized_hotwords_segment_uppercase_and_lowercase_bpe_vocabularies() {
+    let dir = temp_dir("bpe_tokens");
+    let upper_tokens = dir.join("tokens_upper.txt");
+    fs::write(
+      &upper_tokens,
+      "<blk> 0\n<unk> 1\n▁K 2\nPRO 3\nMP 4\nTER 5\n▁WAY 6\nLAND 7\n",
+    )
+    .unwrap();
+
+    let prepared = prepare_hotwords(
+      &upper_tokens,
+      &[
+        "Kprompter".to_string(),
+        "Wayland".to_string(),
+        "10:30".to_string(),
+        "MissingWord".to_string(),
+      ],
+    )
+    .unwrap()
+    .expect("expected pretokenized hotwords");
+
+    assert_eq!(prepared.modeling_unit, None);
+    assert_eq!(prepared.bpe_vocab, None);
+    assert_eq!(
+      String::from_utf8(prepared.buf).unwrap(),
+      "▁K PRO MP TER\n▁WAY LAND"
+    );
+
+    let lower_tokens = dir.join("tokens_lower.txt");
+    fs::write(&lower_tokens, "<blk> 0\n▁rust 1\n▁pipe 2\nwire 3\n").unwrap();
+    let prepared_lower = prepare_hotwords(
+      &lower_tokens,
+      &["Rust".to_string(), "Pipe-Wire".to_string()],
+    )
+    .unwrap()
+    .expect("expected lowercase pretokenized hotwords");
+    assert_eq!(
+      String::from_utf8(prepared_lower.buf).unwrap(),
+      "▁rust\n▁pipe wire"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn prepare_hotwords_falls_back_cleanly_when_bpe_vocab_and_sp_prefix_are_absent() {
+    let dir = temp_dir("no_bpe");
+    let plain_tokens = dir.join("tokens.txt");
+    fs::write(&plain_tokens, "<blk> 0\na 1\nb 2\n").unwrap();
+
+    let prepared = prepare_hotwords(&plain_tokens, &["Kprompter".to_string()]).unwrap();
+    assert_eq!(prepared, None);
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+}

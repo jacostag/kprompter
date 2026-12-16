@@ -1,11 +1,17 @@
 pub mod aligner;
+pub mod engine;
 pub mod models;
+pub mod worker;
 
 pub use aligner::{AlignerConfig, AlignmentUpdate, RecoveryKind, ScriptConstrainedAligner};
+pub use engine::{
+  SherpaOnnxRecognizer, SherpaOnnxVad, SpeechEngineError, StreamingAsrBackend, VadBackend,
+};
 pub use models::{
   DownloadProgress, DownloadStage, InstalledModelPaths, ModelError, ModelKind, ModelManager,
   ModelSpec, sha256_hex,
 };
+pub use worker::{SharedCursorState, SpeechCommand, SpeechWorkerHandle};
 
 /// Snapshot of the speech-aligned reading position and pacing published for playback kinematics.
 #[derive(Debug, Clone, Copy, PartialEq)]
