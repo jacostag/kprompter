@@ -1,3 +1,4 @@
+pub mod blur;
 pub mod drag;
 pub mod fractional_scale;
 pub mod input_region;
@@ -58,6 +59,8 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1:
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_toplevel;
+use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
+use wayland_protocols_plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
 
 use crate::audio::{AudioCaptureHandle, AudioConsumer, AudioDeviceInfo, VuLevels, VuMeterAtomic};
 use crate::config::{AppConfig, OverlayGeometry, ShellMode};
@@ -81,6 +84,7 @@ use crate::ui::{
   draw_setup_ui, file_uri_to_path, open_markdown_file_dialog, read_clipboard_text,
 };
 
+use blur::{KwinBlurState, should_enable_kwin_blur};
 use drag::{DragMode, DragResizeController};
 use fractional_scale::FractionalScale;
 use input_region::{InputRegionState, RectI32};
@@ -369,6 +373,7 @@ struct WaylandRuntime {
   // Protocol add-on objects MUST drop before their associated `wl_surface`.
   viewport: Option<OwnedViewport>,
   fractional_scale: Option<OwnedFractionalScale>,
+  blur_state: KwinBlurState,
   shell: Option<OverlayShell>,
 
   // On-demand Setup window (`ConfiguredSurface` + `EguiSurfaceBridge` drop before `Window`).
@@ -401,6 +406,7 @@ struct WaylandRuntime {
   data_device_manager: Option<DataDeviceManagerState>,
   viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
   fractional_scale_manager: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
+  blur_manager: Option<SimpleGlobal<OrgKdeKwinBlurManager, 1>>,
 
   tracked_outputs: Vec<TrackedOutput>,
   layer_lifecycle: LayerLifecycleState<wl_output::WlOutput>,
@@ -520,6 +526,7 @@ impl WaylandApp {
     let viewporter = SimpleGlobal::<WpViewporter, 1>::bind(&globals, &qh).ok();
     let fractional_scale_manager =
       SimpleGlobal::<WpFractionalScaleManagerV1, 1>::bind(&globals, &qh).ok();
+    let blur_manager = SimpleGlobal::<OrgKdeKwinBlurManager, 1>::bind(&globals, &qh).ok();
 
     let raw_display = wayland_display_handle(&conn);
     let wgpu = WgpuContext::new_with_display(raw_display)?;
@@ -583,6 +590,7 @@ impl WaylandApp {
       overlay_hud_format: None,
       viewport: None,
       fractional_scale: None,
+      blur_state: KwinBlurState::default(),
       shell: None,
       setup_window: None,
       wgpu,
@@ -607,6 +615,7 @@ impl WaylandApp {
       data_device_manager,
       viewporter,
       fractional_scale_manager,
+      blur_manager,
       tracked_outputs: Vec::new(),
       layer_lifecycle: LayerLifecycleState::default(),
       active_output_name: None,
@@ -1314,6 +1323,7 @@ impl WaylandApp {
     } else if output_changed {
       self.maybe_rebind_pinned_output();
     }
+    self.sync_overlay_blur();
 
     self.sync_setup_draft_config();
     self.sync_setup_voice_state();
@@ -2352,9 +2362,11 @@ impl WaylandApp {
 
     let rects = self.input_region.active_rects(init_w as i32, init_h as i32);
     self.set_input_region_pending(&rects);
+    self.sync_overlay_blur();
 
     if let Some(rt) = &self.wayland
       && let Some(shell) = &rt.shell
+      && !rt.blur_state.is_active()
     {
       shell.commit();
     }
@@ -2374,6 +2386,10 @@ impl WaylandApp {
     rt.overlay_gpu = None;
     rt.overlay_hud = None;
     rt.overlay_hud_format = None;
+    if let Some(shell) = &rt.shell {
+      let manager = rt.blur_manager.as_ref().and_then(|m| m.get().ok());
+      rt.blur_state.unset(manager, shell.wl_surface());
+    }
     rt.viewport = None;
     rt.fractional_scale = None;
     rt.shell = None;
@@ -2593,6 +2609,31 @@ impl WaylandApp {
       rt.current_interactivity = Some(target);
       layer.wl_surface().commit();
     }
+  }
+
+  fn sync_overlay_blur(&mut self) {
+    let enabled = should_enable_kwin_blur(
+      self.config.frosted_blur,
+      self.config.theme,
+      self.config.background_opacity,
+      self.config.webcam.mode,
+    );
+    let logical_size = self.logical_size;
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    let Some(shell) = &rt.shell else {
+      return;
+    };
+    let manager = rt.blur_manager.as_ref().and_then(|m| m.get().ok());
+    rt.blur_state.sync(
+      manager,
+      &rt.compositor,
+      shell.wl_surface(),
+      &rt.qh,
+      enabled,
+      logical_size,
+    );
   }
 
   fn apply_surface_scale_and_size(&mut self, logical_w: u32, logical_h: u32) {
@@ -4069,6 +4110,7 @@ impl LayerShellHandler for WaylandApp {
     if first_configure || size_changed {
       let rects = self.input_region.active_rects(w as i32, h as i32);
       self.apply_input_region(&rects);
+      self.sync_overlay_blur();
       self.needs_relayout = true;
     }
     self.needs_redraw = true;
@@ -4199,6 +4241,7 @@ impl WindowHandler for WaylandApp {
     if first_configure || size_changed {
       let rects = self.input_region.active_rects(w as i32, h as i32);
       self.apply_input_region(&rects);
+      self.sync_overlay_blur();
       self.needs_relayout = true;
     }
     self.needs_redraw = true;
@@ -4777,6 +4820,8 @@ delegate_registry!(WaylandApp);
 wayland_client::delegate_noop!(WaylandApp: ignore WpViewporter);
 wayland_client::delegate_noop!(WaylandApp: ignore WpViewport);
 wayland_client::delegate_noop!(WaylandApp: ignore WpFractionalScaleManagerV1);
+wayland_client::delegate_noop!(WaylandApp: ignore OrgKdeKwinBlurManager);
+wayland_client::delegate_noop!(WaylandApp: ignore OrgKdeKwinBlur);
 smithay_client_toolkit::delegate_dispatch2!(WaylandApp);
 
 #[cfg(test)]
