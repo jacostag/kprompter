@@ -32,16 +32,29 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Pre-fetch sherpa-onnx static archive with retries
+        run: |
+          mkdir -p /tmp/sherpa-archive
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o /tmp/sherpa-archive/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2 \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2
+
       - name: Check formatting
         run: cargo fmt --check
 
       - name: Run Clippy
+        env:
+          SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run test suite
+        env:
+          SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
         run: cargo test --locked
 
       - name: Build stripped Release binary (no debug info)
+        env:
+          SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
         run: cargo build --release --locked
 
       - name: Verify release binary has no debug or symbol tables

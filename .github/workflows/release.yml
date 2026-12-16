@@ -43,7 +43,16 @@ jobs:
           rustup default stable
           rustup component add rustfmt clippy
 
+      - name: Pre-fetch sherpa-onnx static archive with retries
+        run: |
+          mkdir -p /tmp/sherpa-archive
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o /tmp/sherpa-archive/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2 \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2
+
       - name: Format, Clippy & Test
+        env:
+          SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
         run: |
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings
@@ -69,7 +78,16 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
 
+      - name: Pre-fetch sherpa-onnx static archive with retries
+        run: |
+          mkdir -p /tmp/sherpa-archive
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o /tmp/sherpa-archive/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2 \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2
+
       - name: Build stripped Release binary (no debug info)
+        env:
+          SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
         run: cargo build --release --locked
 
       - name: Verify stripped Release binary
@@ -355,6 +373,14 @@ jobs:
             pipewire wayland libxkbcommon vulkan-icd-loader
           useradd -m builder
 
+      - name: Pre-fetch sherpa-onnx static archive with retries
+        run: |
+          mkdir -p /tmp/sherpa-archive
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o /tmp/sherpa-archive/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2 \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2
+          chmod -R a+rX /tmp/sherpa-archive
+
       - name: Build and verify Arch source package
         env:
           VERSION: ${{ needs.test.outputs.version }}
@@ -373,11 +399,11 @@ jobs:
           license=('MIT')
           depends=('pipewire' 'libxkbcommon' 'wayland' 'vulkan-icd-loader')
           makedepends=('rust' 'clang' 'cmake' 'pkgconf')
-          options=('!debug' 'strip')
+          options=('!lto' '!debug' 'strip')
 
           build() {
             cd "\${srcdir}/kprompter"
-            cargo build --release --locked
+            SHERPA_ONNX_ARCHIVE_DIR=/tmp/sherpa-archive cargo build --release --locked
           }
 
           package() {
