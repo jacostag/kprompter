@@ -514,6 +514,8 @@ pub struct WaylandApp {
   test_xdg_shell_available: Option<bool>,
   #[cfg(test)]
   test_open_setup_on_fallback: bool,
+  #[cfg(test)]
+  test_closed_resolution: Option<ClosedResolution>,
 }
 
 impl WaylandApp {
@@ -741,6 +743,8 @@ impl WaylandApp {
       test_xdg_shell_available: None,
       #[cfg(test)]
       test_open_setup_on_fallback: false,
+      #[cfg(test)]
+      test_closed_resolution: None,
     };
 
     // Perform two roundtrips so `wl_output`/`zxdg_output_v1` info and `wl_seat` data devices settle.
@@ -1675,23 +1679,32 @@ impl WaylandApp {
         slot,
         result,
       } => {
+        if generation == self.webcam_start_generation {
+          self.webcam_start_in_flight = false;
+        }
         if generation != self.webcam_start_generation
           || self.config.webcam.mode == WebcamMode::Off
           || !self.overlay_visible
           || self.exit
         {
+          if generation == self.webcam_start_generation
+            && self.webcam_status.as_deref() == Some("Starting webcam stream…")
+          {
+            self.webcam_status = None;
+            self.sync_setup_voice_state();
+          }
           // Stale portal/PipeWire start finished after user turned webcam Off, switched sources,
           // hid the overlay, or exited — drop cleanly without touching the active slot.
           drop(result);
           return;
         }
-        self.webcam_start_in_flight = false;
         match result {
           Ok(handle) => {
             self.video_frame_slot = slot;
             self.video_capture = Some(handle);
             self.last_video_seq = 0;
             self.webcam_status = None;
+            self.clear_status_message_if_starts_with("Webcam ");
             self.needs_redraw = true;
             self.ensure_playback_timer();
             self.sync_setup_voice_state();
@@ -1712,6 +1725,27 @@ impl WaylandApp {
       && let Some(setup) = &mut rt.setup_window
     {
       setup.state.status_message = Some(msg);
+      setup.needs_redraw = true;
+    }
+  }
+
+  fn clear_status_message_if_starts_with(&mut self, prefix: &str) {
+    if self
+      .last_status_message
+      .as_deref()
+      .is_some_and(|m| m.starts_with(prefix))
+    {
+      self.last_status_message = None;
+    }
+    if let Some(rt) = &mut self.wayland
+      && let Some(setup) = &mut rt.setup_window
+      && setup
+        .state
+        .status_message
+        .as_deref()
+        .is_some_and(|m| m.starts_with(prefix))
+    {
+      setup.state.status_message = None;
       setup.needs_redraw = true;
     }
   }
@@ -1829,6 +1863,7 @@ impl WaylandApp {
           self.video_capture = Some(handle);
           self.last_video_seq = 0;
           self.webcam_status = None;
+          self.clear_status_message_if_starts_with("Webcam ");
         }
         Err(err) => {
           self.handle_webcam_start_failure(err.to_string());
@@ -1850,6 +1885,9 @@ impl WaylandApp {
     self.video_capture = None;
     self.video_frame_slot.clear();
     self.last_video_seq = 0;
+    if self.webcam_status.as_deref() == Some("Starting webcam stream…") {
+      self.webcam_status = None;
+    }
     if let Some(rt) = &mut self.wayland {
       rt.webcam_renderer = None;
       rt.webcam_renderer_format = None;
@@ -2564,6 +2602,8 @@ impl WaylandApp {
       test_xdg_shell_available: None,
       #[cfg(test)]
       test_open_setup_on_fallback: false,
+      #[cfg(test)]
+      test_closed_resolution: None,
     }
   }
 
@@ -3411,16 +3451,32 @@ impl WaylandApp {
 
   fn post_dispatch(&mut self) {
     let now = Instant::now();
-    let closed_resolution = self.wayland.as_mut().map_or(ClosedResolution::Idle, |rt| {
-      rt.layer_lifecycle.poll_closed_timeout(now)
-    });
+    let closed_resolution = {
+      #[cfg(test)]
+      {
+        self.test_closed_resolution.take().unwrap_or_else(|| {
+          self.wayland.as_mut().map_or(ClosedResolution::Idle, |rt| {
+            rt.layer_lifecycle.poll_closed_timeout(now)
+          })
+        })
+      }
+      #[cfg(not(test))]
+      {
+        self.wayland.as_mut().map_or(ClosedResolution::Idle, |rt| {
+          rt.layer_lifecycle.poll_closed_timeout(now)
+        })
+      }
+    };
 
     if closed_resolution == ClosedResolution::Expired {
+      self.stop_webcam_pipeline();
       if self.has_tray || self.setup_open {
         self.overlay_visible = false;
+        self.sync_setup_voice_state();
       } else {
         self.overlay_visible = false;
         self.exit = true;
+        self.sync_shared_status();
         return;
       }
     }
@@ -6515,5 +6571,172 @@ mod tests {
       app.download_queue.iter().cloned().collect::<Vec<_>>(),
       vec!["silero-vad".to_string()]
     );
+  }
+
+  #[test]
+  fn post_dispatch_layer_closed_expired_stops_webcam_and_clears_slot() {
+    let rgba = vec![96u8; 16 * 16 * 4];
+
+    // Kept alive by tray: stops PipeWire capture & frees buffers while preserving configured mode.
+    let mut tray_cfg = AppConfig::default();
+    tray_cfg.webcam.mode = WebcamMode::Pip;
+    let mut tray_app = WaylandApp::new_for_test(tray_cfg);
+    tray_app.set_has_tray_for_test(true);
+    assert!(tray_app.video_frame_slot.write_rgba(16, 16, &rgba, 16 * 4));
+    tray_app.video_capture = Some(VideoCaptureHandle::new_inert_for_test(Arc::clone(
+      &tray_app.video_frame_slot,
+    )));
+    tray_app.last_video_seq = tray_app.video_frame_slot.latest_seq();
+    tray_app.test_closed_resolution = Some(ClosedResolution::Expired);
+
+    tray_app.post_dispatch();
+    assert!(!tray_app.is_overlay_visible());
+    assert!(!tray_app.should_exit());
+    assert!(tray_app.video_capture.is_none());
+    assert!(!tray_app.webcam_start_in_flight);
+    assert_eq!(tray_app.last_video_seq, 0);
+    assert_eq!(tray_app.video_frame_slot.latest_seq(), 0);
+    assert_eq!(tray_app.video_frame_slot.backing_capacity_bytes(), 0);
+    assert_eq!(tray_app.config().webcam.mode, WebcamMode::Pip);
+    assert!(!tray_app.app_status_snapshot().overlay_visible);
+
+    // Kept alive by Setup window while portal start is in flight: cancels start & clears banner.
+    let mut setup_cfg = AppConfig::default();
+    setup_cfg.webcam.mode = WebcamMode::Underlay;
+    let mut setup_app = WaylandApp::new_for_test(setup_cfg);
+    setup_app.setup_open = true;
+    setup_app.webcam_start_in_flight = true;
+    setup_app.webcam_status = Some("Starting webcam stream…".to_string());
+    setup_app.test_closed_resolution = Some(ClosedResolution::Expired);
+
+    setup_app.post_dispatch();
+    assert!(!setup_app.is_overlay_visible());
+    assert!(!setup_app.should_exit());
+    assert!(!setup_app.webcam_start_in_flight);
+    assert_eq!(setup_app.webcam_status(), None);
+    assert_eq!(setup_app.video_frame_slot.backing_capacity_bytes(), 0);
+
+    // No tray and no Setup window: exits and immediately drops capture & staging buffers.
+    let mut exit_cfg = AppConfig::default();
+    exit_cfg.webcam.mode = WebcamMode::Pip;
+    let mut exit_app = WaylandApp::new_for_test(exit_cfg);
+    assert!(exit_app.video_frame_slot.write_rgba(16, 16, &rgba, 16 * 4));
+    exit_app.video_capture = Some(VideoCaptureHandle::new_inert_for_test(Arc::clone(
+      &exit_app.video_frame_slot,
+    )));
+    exit_app.test_closed_resolution = Some(ClosedResolution::Expired);
+
+    exit_app.post_dispatch();
+    assert!(!exit_app.is_overlay_visible());
+    assert!(exit_app.should_exit());
+    assert!(exit_app.video_capture.is_none());
+    assert_eq!(exit_app.video_frame_slot.latest_seq(), 0);
+    assert_eq!(exit_app.video_frame_slot.backing_capacity_bytes(), 0);
+    assert!(!exit_app.app_status_snapshot().overlay_visible);
+  }
+
+  #[test]
+  fn webcam_start_result_discarded_for_current_generation_clears_in_flight_flag() {
+    let rgba = vec![64u8; 16 * 16 * 4];
+
+    // 1. Current generation discarded because overlay became hidden: must clear in-flight flag.
+    let mut cfg = AppConfig::default();
+    cfg.webcam.mode = WebcamMode::Pip;
+    let mut app = WaylandApp::new_for_test(cfg);
+    app.webcam_start_generation = 1;
+    app.webcam_start_in_flight = true;
+    app.webcam_status = Some("Starting webcam stream…".to_string());
+    app.overlay_visible = false;
+
+    let discarded_slot = Arc::new(VideoFrameSlot::new());
+    assert!(discarded_slot.write_rgba(16, 16, &rgba, 16 * 4));
+    let discarded_handle = VideoCaptureHandle::new_inert_for_test(Arc::clone(&discarded_slot));
+    app.handle_ui_async_event(UiAsyncEvent::WebcamStartResult {
+      generation: 1,
+      slot: Arc::clone(&discarded_slot),
+      result: Ok(discarded_handle),
+    });
+
+    assert!(!app.webcam_start_in_flight);
+    assert!(app.video_capture.is_none());
+    assert_eq!(app.webcam_status(), None);
+    assert_eq!(discarded_slot.backing_capacity_bytes(), 0);
+
+    // Subsequent webcam mode change must not be blocked by a stuck in-flight flag.
+    app.overlay_visible = true;
+    app.set_webcam_remote_override(Some("kprompter-nonexistent-pipewire-remote".to_string()));
+    app.handle_ui_action(UiAction::SetWebcamMode(WebcamMode::Underlay));
+    assert_eq!(app.config().webcam.mode, WebcamMode::Off);
+    assert!(
+      app
+        .webcam_status()
+        .is_some_and(|s| s.contains("Webcam unavailable"))
+    );
+
+    // 2. Current generation discarded because mode is Off: clears in-flight even on Err.
+    let mut off_app = WaylandApp::new_for_test(AppConfig::default());
+    off_app.webcam_start_generation = 3;
+    off_app.webcam_start_in_flight = true;
+    off_app.webcam_status = Some("Starting webcam stream…".to_string());
+    off_app.handle_ui_async_event(UiAsyncEvent::WebcamStartResult {
+      generation: 3,
+      slot: Arc::new(VideoFrameSlot::new()),
+      result: Err(crate::video::VideoError::PortalUnavailable(
+        "cancelled".to_string(),
+      )),
+    });
+    assert!(!off_app.webcam_start_in_flight);
+    assert_eq!(off_app.webcam_status(), None);
+    assert_eq!(off_app.config().webcam.mode, WebcamMode::Off);
+
+    // 3. Stale older generation must NOT clear in-flight flag belonging to newer generation.
+    let mut gen_cfg = AppConfig::default();
+    gen_cfg.webcam.mode = WebcamMode::Pip;
+    let mut gen_app = WaylandApp::new_for_test(gen_cfg);
+    gen_app.webcam_start_generation = 2;
+    gen_app.webcam_start_in_flight = true;
+    gen_app.webcam_status = Some("Starting webcam stream…".to_string());
+    gen_app.handle_ui_async_event(UiAsyncEvent::WebcamStartResult {
+      generation: 1,
+      slot: Arc::new(VideoFrameSlot::new()),
+      result: Err(crate::video::VideoError::PortalUnavailable(
+        "stale".to_string(),
+      )),
+    });
+    assert!(gen_app.webcam_start_in_flight);
+    assert_eq!(gen_app.config().webcam.mode, WebcamMode::Pip);
+    assert_eq!(gen_app.webcam_status(), Some("Starting webcam stream…"));
+
+    // 4. Successful matching generation clears prior webcam error in status_message, preserving others.
+    let mut ok_cfg = AppConfig::default();
+    ok_cfg.webcam.mode = WebcamMode::Pip;
+    let mut ok_app = WaylandApp::new_for_test(ok_cfg);
+    ok_app.webcam_start_generation = 1;
+    ok_app.webcam_start_in_flight = true;
+    ok_app.set_status_message("Webcam unavailable (timeout). Switched to Off.".to_string());
+    let active_slot = Arc::new(VideoFrameSlot::new());
+    let active_handle = VideoCaptureHandle::new_inert_for_test(Arc::clone(&active_slot));
+    ok_app.handle_ui_async_event(UiAsyncEvent::WebcamStartResult {
+      generation: 1,
+      slot: Arc::clone(&active_slot),
+      result: Ok(active_handle),
+    });
+    assert!(!ok_app.webcam_start_in_flight);
+    assert!(ok_app.video_capture.is_some());
+    assert_eq!(ok_app.status_message(), None);
+    assert_eq!(ok_app.webcam_status(), None);
+
+    // Unrelated status message must remain untouched on webcam start success.
+    ok_app.webcam_start_generation = 2;
+    ok_app.webcam_start_in_flight = true;
+    ok_app.set_status_message("Loaded /tmp/script.md".to_string());
+    let active_slot2 = Arc::new(VideoFrameSlot::new());
+    let active_handle2 = VideoCaptureHandle::new_inert_for_test(Arc::clone(&active_slot2));
+    ok_app.handle_ui_async_event(UiAsyncEvent::WebcamStartResult {
+      generation: 2,
+      slot: Arc::clone(&active_slot2),
+      result: Ok(active_handle2),
+    });
+    assert_eq!(ok_app.status_message(), Some("Loaded /tmp/script.md"));
   }
 }

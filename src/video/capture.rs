@@ -298,6 +298,16 @@ impl VideoCaptureHandle {
     self.shutdown();
   }
 
+  /// Creates an inert capture handle owning `slot` for unit tests without spawning PipeWire.
+  #[cfg(test)]
+  pub(crate) fn new_inert_for_test(slot: Arc<VideoFrameSlot>) -> Self {
+    Self {
+      slot,
+      quit_tx: None,
+      thread: None,
+    }
+  }
+
   fn shutdown(&mut self) {
     if let Some(tx) = self.quit_tx.take() {
       let _ = tx.send(());
