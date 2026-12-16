@@ -367,27 +367,52 @@ fn render_tray_icon_pixmap(size: i32) -> ksni::Icon {
 }
 
 fn sample_tray_icon_pixel(nx: f32, ny: f32, aa: f32) -> (u8, u8, u8, u8) {
-  let dist = sdf_rounded_rect(nx, ny, 0.5, 0.5, 0.42, 0.38, 0.14);
+  let dist = sdf_rounded_rect(nx, ny, 0.5, 0.5, 0.43, 0.43, 0.16);
   let badge_alpha = (0.5 - dist / aa).clamp(0.0, 1.0);
   if badge_alpha <= 0.0 {
     return (0, 0, 0, 0);
   }
 
-  let border_thickness = 0.06;
+  let border_thickness = 0.055;
   let rim_mix = ((dist + border_thickness) / aa + 0.5).clamp(0.0, 1.0);
 
-  let mut rgb = lerp_rgb([24.0, 28.0, 36.0], [226.0, 232.0, 240.0], rim_mix);
+  // Dark Breeze glass tile with metallic rim (matches Option 1 "Prompter Glass").
+  let bg = lerp_rgb([42.0, 48.0, 54.0], [26.0, 29.0, 33.0], ny);
+  let mut rgb = lerp_rgb(bg, [110.0, 120.0, 132.0], rim_mix);
 
-  let top_line = rect_coverage(nx, ny, 0.23, 0.27, 0.64, 0.34, aa);
-  let mid_line = rect_coverage(nx, ny, 0.20, 0.45, 0.80, 0.56, aa);
-  let bot_line = rect_coverage(nx, ny, 0.23, 0.66, 0.71, 0.73, aa);
+  // Soft golden spotlight band behind active reading line.
+  let band_cov = rect_coverage(nx, ny, 0.12, 0.36, 0.88, 0.54, aa);
+  if band_cov > 0.0 {
+    rgb = lerp_rgb(rgb, [255.0, 209.0, 102.0], band_cov * 0.18);
+  }
+
+  // Silver script lines above and below the reading line.
+  let top_line = rect_coverage(nx, ny, 0.21, 0.23, 0.68, 0.31, aa);
+  let mid_line = rect_coverage(nx, ny, 0.21, 0.41, 0.79, 0.50, aa);
+  let bot_line = rect_coverage(nx, ny, 0.21, 0.58, 0.72, 0.65, aa);
 
   let context_cov = top_line.max(bot_line);
   if context_cov > 0.0 {
-    rgb = lerp_rgb(rgb, [148.0, 163.0, 184.0], context_cov);
+    rgb = lerp_rgb(rgb, [198.0, 206.0, 214.0], context_cov);
   }
   if mid_line > 0.0 {
-    rgb = lerp_rgb(rgb, [248.0, 250.0, 252.0], mid_line);
+    rgb = lerp_rgb(rgb, [255.0, 209.0, 102.0], mid_line);
+  }
+
+  // Breeze Blue voice-sync waveform bars along the bottom.
+  let wave_bars = [
+    (0.28_f32, 0.75_f32, 0.33_f32, 0.81_f32),
+    (0.37, 0.72, 0.42, 0.84),
+    (0.47, 0.70, 0.53, 0.86),
+    (0.58, 0.72, 0.63, 0.84),
+    (0.67, 0.75, 0.72, 0.81),
+  ];
+  let mut wave_cov = 0.0_f32;
+  for (x0, y0, x1, y1) in wave_bars {
+    wave_cov = wave_cov.max(rect_coverage(nx, ny, x0, y0, x1, y1, aa));
+  }
+  if wave_cov > 0.0 {
+    rgb = lerp_rgb(rgb, [61.0, 174.0, 233.0], wave_cov);
   }
 
   let a = (badge_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -486,18 +511,31 @@ mod tests {
       // Rounded-corner badge has transparent outer corner (alpha byte first in ARGB32).
       assert_eq!(icon.data[0], 0, "top-left corner alpha must be 0");
 
-      // Center row / reading bar has opaque bright monochrome pixels: [A=255, R, G, B].
+      // Active golden reading bar pixel has opaque warm amber ARGB32 values.
       let cx = (icon.width as usize) / 2;
-      let cy = (icon.height as usize) / 2;
-      let center_offset = (cy * (icon.width as usize) + cx) * 4;
-      let a = icon.data[center_offset];
-      let r = icon.data[center_offset + 1];
-      let g = icon.data[center_offset + 2];
-      let b = icon.data[center_offset + 3];
-      assert_eq!(a, 255, "center reading bar pixel must be fully opaque");
+      let gold_y = ((icon.height as f32) * 0.455) as usize;
+      let gold_offset = (gold_y * (icon.width as usize) + cx) * 4;
+      let a = icon.data[gold_offset];
+      let r = icon.data[gold_offset + 1];
+      let g = icon.data[gold_offset + 2];
+      let b = icon.data[gold_offset + 3];
+      assert_eq!(a, 255, "reading bar pixel must be fully opaque");
       assert!(
-        r > 200 && g > 200 && b > 200,
-        "center reading bar pixel must be bright in ARGB32 order, got ({a}, {r}, {g}, {b})"
+        r > 220 && g > 175 && b < 140,
+        "reading bar pixel must be golden-amber in ARGB32 order, got ({a}, {r}, {g}, {b})"
+      );
+
+      // Center waveform bar pixel has opaque Breeze Blue ARGB32 values.
+      let wave_y = ((icon.height as f32) * 0.78) as usize;
+      let wave_offset = (wave_y * (icon.width as usize) + cx) * 4;
+      let wa = icon.data[wave_offset];
+      let wr = icon.data[wave_offset + 1];
+      let wg = icon.data[wave_offset + 2];
+      let wb = icon.data[wave_offset + 3];
+      assert_eq!(wa, 255, "waveform pixel must be fully opaque");
+      assert!(
+        wb > 150 && wb > wr + 100 && wg > wr + 50,
+        "waveform pixel must be Breeze Blue in ARGB32 order, got ({wa}, {wr}, {wg}, {wb})"
       );
     }
   }

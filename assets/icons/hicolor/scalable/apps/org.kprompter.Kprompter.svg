@@ -1,0 +1,156 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <!-- Soft outer drop shadow -->
+    <filter id="tileShadow" x="-12%" y="-10%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#0a0c0e" flood-opacity="0.52"/>
+    </filter>
+
+    <!-- Subtle golden glow for active reading line -->
+    <filter id="goldGlow" x="-15%" y="-80%" width="130%" height="260%">
+      <feGaussianBlur stdDeviation="5.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Subtle Breeze Blue glow for audio waveform -->
+    <filter id="blueGlow" x="-15%" y="-40%" width="130%" height="180%">
+      <feGaussianBlur stdDeviation="3.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Outer metallic glass bezel gradient -->
+    <linearGradient id="bezelGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#5a636d"/>
+      <stop offset="16%" stop-color="#3c4249"/>
+      <stop offset="84%" stop-color="#2c3137"/>
+      <stop offset="100%" stop-color="#22262b"/>
+    </linearGradient>
+
+    <!-- Inner Breeze dark-glass screen gradient -->
+    <linearGradient id="screenGrad" x1="0" y1="0" x2="0.2" y2="1">
+      <stop offset="0%" stop-color="#2e343a"/>
+      <stop offset="48%" stop-color="#24282d"/>
+      <stop offset="100%" stop-color="#1a1d21"/>
+    </linearGradient>
+
+    <!-- Diagonal glass sheen overlay -->
+    <linearGradient id="glassSheen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.09"/>
+      <stop offset="42%" stop-color="#ffffff" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Reading-line horizontal spotlight band -->
+    <linearGradient id="bandGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ffd166" stop-opacity="0.04"/>
+      <stop offset="18%" stop-color="#ffd166" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#ffd166" stop-opacity="0.28"/>
+      <stop offset="82%" stop-color="#ffd166" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffd166" stop-opacity="0.04"/>
+    </linearGradient>
+
+    <!-- Golden reading bar fill -->
+    <linearGradient id="goldBar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffe799"/>
+      <stop offset="55%" stop-color="#ffd166"/>
+      <stop offset="100%" stop-color="#f3b63a"/>
+    </linearGradient>
+
+    <!-- Breeze Blue waveform bar fill -->
+    <linearGradient id="waveBlue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#76d2ff"/>
+      <stop offset="55%" stop-color="#3daee9"/>
+      <stop offset="100%" stop-color="#2489c7"/>
+    </linearGradient>
+
+    <!-- Soft silver-white script bar fill -->
+    <linearGradient id="scriptSilver" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#d2d7dc"/>
+      <stop offset="100%" stop-color="#aeb5bd"/>
+    </linearGradient>
+
+    <clipPath id="screenClip">
+      <rect x="30" y="30" width="196" height="196" rx="34" ry="34"/>
+    </clipPath>
+  </defs>
+
+  <!-- Outer rounded glass tile + metallic bezel -->
+  <g filter="url(#tileShadow)">
+    <rect x="20" y="20" width="216" height="216" rx="44" ry="44" fill="url(#bezelGrad)"/>
+    <rect x="21.5" y="21.5" width="213" height="213" rx="42.5" ry="42.5" fill="none" stroke="#78838f" stroke-opacity="0.42" stroke-width="1.5"/>
+    <!-- Inner dark glass bezel recess -->
+    <rect x="28" y="28" width="200" height="200" rx="36" ry="36" fill="#171a1e"/>
+    <rect x="30" y="30" width="196" height="196" rx="34" ry="34" fill="url(#screenGrad)"/>
+  </g>
+
+  <!-- Clipped inner screen contents -->
+  <g clip-path="url(#screenClip)">
+    <!-- Subtle diagonal sheen -->
+    <polygon points="30,30 175,30 85,226 30,226" fill="url(#glassSheen)"/>
+
+    <!-- Script lines above reading guide -->
+    <g fill="url(#scriptSilver)" opacity="0.88">
+      <!-- Row 1 -->
+      <rect x="52" y="49" width="32" height="9" rx="4.5"/>
+      <rect x="91" y="49" width="34" height="9" rx="4.5"/>
+      <!-- Row 2 -->
+      <rect x="52" y="67" width="58" height="9" rx="4.5"/>
+      <rect x="117" y="67" width="56" height="9" rx="4.5"/>
+      <rect x="180" y="67" width="24" height="9" rx="4.5"/>
+    </g>
+
+    <!-- Glowing golden active reading-line band -->
+    <rect x="30" y="83" width="196" height="25" fill="url(#bandGrad)"/>
+    <line x1="30" y1="83.5" x2="226" y2="83.5" stroke="#ffd166" stroke-opacity="0.38" stroke-width="1"/>
+    <line x1="30" y1="107.5" x2="226" y2="107.5" stroke="#ffd166" stroke-opacity="0.28" stroke-width="1"/>
+
+    <g filter="url(#goldGlow)">
+      <rect x="52" y="91" width="60" height="9.5" rx="4.75" fill="url(#goldBar)"/>
+      <rect x="119" y="91" width="46" height="9.5" rx="4.75" fill="url(#goldBar)"/>
+      <rect x="172" y="91" width="32" height="9.5" rx="4.75" fill="url(#goldBar)"/>
+    </g>
+
+    <!-- Script lines below reading guide -->
+    <g fill="url(#scriptSilver)" opacity="0.86">
+      <!-- Row 4 -->
+      <rect x="52" y="116" width="44" height="8.5" rx="4.25"/>
+      <rect x="103" y="116" width="48" height="8.5" rx="4.25"/>
+      <rect x="158" y="116" width="28" height="8.5" rx="4.25"/>
+      <!-- Row 5 -->
+      <rect x="52" y="133" width="62" height="8.5" rx="4.25"/>
+      <!-- Row 6 -->
+      <rect x="52" y="150" width="80" height="8.5" rx="4.25"/>
+      <rect x="139" y="150" width="34" height="8.5" rx="4.25"/>
+      <rect x="180" y="150" width="24" height="8.5" rx="4.25"/>
+      <!-- Row 7 -->
+      <rect x="52" y="167" width="54" height="8.5" rx="4.25"/>
+      <rect x="113" y="167" width="68" height="8.5" rx="4.25"/>
+    </g>
+
+    <!-- Glowing Breeze Blue voice-sync audio waveform along bottom -->
+    <g filter="url(#blueGlow)" fill="url(#waveBlue)">
+      <rect x="65" y="196" width="5" height="6" rx="2.5" opacity="0.85"/>
+      <rect x="75" y="193" width="5" height="12" rx="2.5" opacity="0.92"/>
+      <rect x="85" y="195" width="5" height="8" rx="2.5" opacity="0.88"/>
+      <rect x="95" y="189" width="5.5" height="20" rx="2.75"/>
+      <rect x="105.5" y="192" width="5" height="14" rx="2.5"/>
+      <rect x="115.5" y="194" width="5" height="10" rx="2.5" opacity="0.92"/>
+      <rect x="125.5" y="186" width="5.5" height="26" rx="2.75"/>
+      <rect x="136" y="191" width="5" height="16" rx="2.5"/>
+      <rect x="146" y="194" width="5" height="10" rx="2.5" opacity="0.92"/>
+      <rect x="156" y="189" width="5.5" height="20" rx="2.75"/>
+      <rect x="166.5" y="193" width="5" height="12" rx="2.5" opacity="0.92"/>
+      <rect x="176.5" y="195" width="5" height="8" rx="2.5" opacity="0.88"/>
+      <rect x="186.5" y="196" width="5" height="6" rx="2.5" opacity="0.85"/>
+    </g>
+
+    <!-- Inner top bezel rim highlight -->
+    <rect x="30.75" y="30.75" width="194.5" height="194.5" rx="33.25" ry="33.25" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1.5"/>
+  </g>
+</svg>
