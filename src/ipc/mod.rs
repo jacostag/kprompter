@@ -36,15 +36,15 @@ pub fn ensure_portal_app_id_registered() {
     };
     match zbus::block_on(ashpd::register_host_app(app_id)) {
       Ok(()) => {
-        tracing::debug!(
+        tracing::info!(
           app_id = PORTAL_APP_ID,
           "registered host app ID with org.freedesktop.host.portal.Registry"
         );
       }
       Err(err) => {
-        tracing::debug!(
+        tracing::warn!(
           app_id = PORTAL_APP_ID,
-          "XDG host portal Register skipped or failed: {err}"
+          "XDG host portal Register failed (GlobalShortcuts needs a valid .desktop Exec path): {err}"
         );
       }
     }
