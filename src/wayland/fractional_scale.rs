@@ -18,11 +18,6 @@ impl FractionalScale {
     }
   }
 
-  /// Returns the raw scale value in 1/120th units.
-  pub fn scale_120(&self) -> u32 {
-    self.scale_120
-  }
-
   /// Returns the floating-point scale multiplier (`scale_120 / 120.0`).
   pub fn scale_factor(&self) -> f32 {
     self.scale_120 as f32 / 120.0

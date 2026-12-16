@@ -8,8 +8,8 @@ use crate::playback::PlaybackMode;
 
 pub use hud::{HUD_BAR_HEIGHT, draw_overlay_hud};
 pub use setup::{
-  SettingsSection, SettingsTab, SetupUiState, VuMeterBallistics, copy_clipboard_text,
-  draw_setup_ui, file_uri_to_path, open_markdown_file_dialog, read_clipboard_text,
+  SettingsSection, SetupUiState, VuMeterBallistics, copy_clipboard_text, draw_setup_ui,
+  file_uri_to_path, open_markdown_file_dialog, read_clipboard_text,
 };
 
 /// Semantic UI commands emitted by the overlay HUD, Settings window, and system tray.
@@ -51,7 +51,6 @@ pub struct HudSnapshot {
   pub is_countdown: bool,
   pub wpm: u16,
   pub click_through: bool,
-  pub overlay_visible: bool,
   pub setup_open: bool,
   pub theme: ThemePreset,
   pub playback_mode: PlaybackMode,
@@ -127,7 +126,6 @@ mod tests {
       is_countdown: false,
       wpm: 140,
       click_through: false,
-      overlay_visible: true,
       setup_open: false,
       theme: ThemePreset::DarkTranslucent,
       playback_mode: PlaybackMode::ManualWpm,
@@ -218,7 +216,6 @@ mod tests {
       is_countdown: false,
       wpm: 175,
       click_through: true,
-      overlay_visible: true,
       setup_open: true,
       theme: ThemePreset::ChromaGreen,
       playback_mode: PlaybackMode::ManualWpm,
@@ -538,7 +535,6 @@ mod tests {
         is_countdown: false,
         wpm: 140,
         click_through: false,
-        overlay_visible: true,
         setup_open,
         theme: ThemePreset::DarkTranslucent,
         playback_mode: PlaybackMode::ManualWpm,
@@ -597,7 +593,6 @@ mod tests {
       is_countdown: false,
       wpm: 140,
       click_through: false,
-      overlay_visible: true,
       setup_open: false,
       theme: ThemePreset::DarkTranslucent,
       playback_mode: PlaybackMode::ManualWpm,
@@ -653,7 +648,6 @@ mod tests {
       is_countdown: false,
       wpm: 162,
       click_through: false,
-      overlay_visible: true,
       setup_open: false,
       theme: ThemePreset::DarkTranslucent,
       playback_mode: PlaybackMode::VoiceSync,

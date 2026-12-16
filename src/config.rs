@@ -35,8 +35,8 @@ pub struct OverlayGeometry {
 impl Default for OverlayGeometry {
   fn default() -> Self {
     Self {
-      width: 780,
-      height: 260,
+      width: 820,
+      height: 300,
       top_margin: 8,
       horizontal_offset: 0,
     }
@@ -122,7 +122,7 @@ impl Default for SpeechConfig {
       active_model: "zipformer-en-int8".to_string(),
       language: SpeechLanguage::English,
       asr_threads: 2,
-      vad_silence_ms: 200,
+      vad_silence_ms: 300,
       hotwords_enabled: true,
     }
   }
@@ -148,17 +148,6 @@ pub enum PipSide {
   Right,
 }
 
-/// Legacy screen corner setting retained for backwards-compatible config loading.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PipCorner {
-  TopLeft,
-  TopRight,
-  BottomLeft,
-  #[default]
-  BottomRight,
-}
-
 /// PipeWire / portal webcam capture and rendering configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -172,7 +161,6 @@ pub struct WebcamConfig {
   pub dim_opacity: f32,
   pub blur_strength: f32,
   pub pip_side: PipSide,
-  pub pip_corner: PipCorner,
   pub pip_scale: f32,
 }
 
@@ -185,11 +173,10 @@ impl Default for WebcamConfig {
       height: 720,
       fps: 30,
       mirror_self_view: true,
-      dim_opacity: 0.35,
-      blur_strength: 0.0,
+      dim_opacity: 0.40,
+      blur_strength: 0.25,
       pip_side: PipSide::Right,
-      pip_corner: PipCorner::BottomRight,
-      pip_scale: 0.32,
+      pip_scale: 0.30,
     }
   }
 }
@@ -247,9 +234,9 @@ impl Default for AppConfig {
       geometry: OverlayGeometry::default(),
       theme: ThemePreset::default(),
       text_color: None,
-      background_opacity: 0.78,
+      background_opacity: 0.80,
       reading_line_ratio: 0.28,
-      frosted_blur: false,
+      frosted_blur: true,
       blockquotes_are_cues: false,
       mirror_horizontal: false,
       mirror_vertical: false,

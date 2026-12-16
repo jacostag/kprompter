@@ -2,14 +2,13 @@ use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::config::{PipCorner, PipSide, WebcamConfig, WebcamMode};
+use crate::config::{PipSide, WebcamConfig, WebcamMode};
 use crate::render::WgpuContext;
 use crate::video::{VideoFrameSlot, VideoPixelFormat};
 
 const WEBCAM_WGSL: &str = include_str!("shaders/webcam.wgsl");
 const OVERLAY_CORNER_RADIUS_LOGICAL_PX: f32 = 14.0;
 const PIP_CORNER_RADIUS_LOGICAL_PX: f32 = 10.0;
-const PIP_MARGIN_LOGICAL_PX: f32 = 12.0;
 const DOCKED_PIP_MARGIN_LOGICAL_PX: f32 = 10.0;
 const DOCKED_PIP_GAP_LOGICAL_PX: f32 = 14.0;
 const DOCKED_TEXT_MIN_WIDTH_PX: f32 = 64.0;
@@ -24,7 +23,6 @@ pub struct WebcamDrawParams {
   pub dim_opacity: f32,
   pub blur_strength: f32,
   pub pip_side: PipSide,
-  pub pip_corner: PipCorner,
   pub pip_scale: f32,
 }
 
@@ -39,7 +37,6 @@ impl WebcamDrawParams {
       dim_opacity: cfg.dim_opacity,
       blur_strength: cfg.blur_strength,
       pip_side: cfg.pip_side,
-      pip_corner: cfg.pip_corner,
       pip_scale: cfg.pip_scale,
     }
   }
@@ -69,12 +66,12 @@ pub fn compute_docked_pip_layout(
   let safe_w = if logical_w.is_finite() && logical_w > 0.0 {
     logical_w
   } else {
-    780.0
+    820.0
   };
   let safe_h = if logical_h.is_finite() && logical_h > 0.0 {
     logical_h
   } else {
-    260.0
+    300.0
   };
   let safe_pad = if padding_x.is_finite() && padding_x >= 0.0 {
     padding_x
@@ -84,7 +81,7 @@ pub fn compute_docked_pip_layout(
   let safe_scale = if pip_scale.is_finite() {
     pip_scale.clamp(0.18, 0.45)
   } else {
-    0.32
+    0.30
   };
 
   let margin = DOCKED_PIP_MARGIN_LOGICAL_PX
@@ -122,68 +119,6 @@ pub fn compute_docked_pip_layout(
       }
     }
   }
-}
-
-/// Computes an inset, aspect-preserving `[x, y, width, height]` rectangle in physical pixels for
-/// the Picture-in-Picture preview without ever overflowing `surface_size_px`.
-pub fn compute_pip_rect_px(
-  surface_size_px: (u32, u32),
-  video_size_px: (u32, u32),
-  corner: PipCorner,
-  pip_scale: f32,
-  scale: f32,
-) -> [f32; 4] {
-  if surface_size_px.0 == 0 || surface_size_px.1 == 0 {
-    return [0.0, 0.0, 0.0, 0.0];
-  }
-
-  let surf_w = surface_size_px.0 as f32;
-  let surf_h = surface_size_px.1 as f32;
-  let safe_scale = if scale.is_finite() && scale > 0.0 {
-    scale
-  } else {
-    1.0
-  };
-  let safe_pip_scale = if pip_scale.is_finite() {
-    pip_scale.clamp(0.10, 0.85)
-  } else {
-    0.32
-  };
-  let aspect = if video_size_px.0 > 0 && video_size_px.1 > 0 {
-    (video_size_px.0 as f32 / video_size_px.1 as f32).clamp(0.25, 4.0)
-  } else {
-    16.0 / 9.0
-  };
-
-  let margin = (PIP_MARGIN_LOGICAL_PX * safe_scale)
-    .min(surf_w * 0.15)
-    .min(surf_h * 0.15);
-  let avail_w = (surf_w - 2.0 * margin).max(1.0);
-  let avail_h = (surf_h - 2.0 * margin).max(1.0);
-
-  let mut pip_h = (surf_h * safe_pip_scale).max(1.0);
-  let mut pip_w = pip_h * aspect;
-  if pip_w > avail_w {
-    pip_w = avail_w;
-    pip_h = pip_w / aspect;
-  }
-  if pip_h > avail_h {
-    pip_h = avail_h;
-    pip_w = pip_h * aspect;
-  }
-  pip_w = pip_w.clamp(1.0, avail_w);
-  pip_h = pip_h.clamp(1.0, avail_h);
-
-  let x = match corner {
-    PipCorner::TopLeft | PipCorner::BottomLeft => margin,
-    PipCorner::TopRight | PipCorner::BottomRight => (surf_w - margin - pip_w).max(margin),
-  };
-  let y = match corner {
-    PipCorner::TopLeft | PipCorner::TopRight => margin,
-    PipCorner::BottomLeft | PipCorner::BottomRight => (surf_h - margin - pip_h).max(margin),
-  };
-
-  [x, y, pip_w, pip_h]
 }
 
 #[repr(C)]

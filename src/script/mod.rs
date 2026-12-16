@@ -90,7 +90,6 @@ pub struct StyleFlags {
 /// Single word or cue token mapped between spoken normalization and rendered vertical layout bounds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptToken {
-  pub token_id: u32,
   pub raw_text: String,
   pub normalized: String,
   pub spoken_variants: Vec<String>,

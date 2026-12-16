@@ -131,21 +131,6 @@ impl MonoResampler {
     }
   }
 
-  /// Returns the configured source sample rate in Hz.
-  pub fn src_rate(&self) -> u32 {
-    self.src_rate
-  }
-
-  /// Returns the configured destination sample rate in Hz.
-  pub fn dst_rate(&self) -> u32 {
-    self.dst_rate
-  }
-
-  /// Returns the configured interleaved source channel count.
-  pub fn channels(&self) -> u32 {
-    self.channels
-  }
-
   /// Downmixes and resamples interleaved `f32` PCM frames, invoking `on_sample` per output sample
   /// without allocating on the heap.
   pub fn process_interleaved<F>(&mut self, interleaved: &[f32], mut on_sample: F) -> usize

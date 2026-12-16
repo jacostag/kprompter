@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kprompter::config::{AppConfig, PipCorner, ThemePreset, WebcamMode};
+use kprompter::config::{AppConfig, PipSide, ThemePreset, WebcamMode};
 use kprompter::playback::PlaybackMode;
 use kprompter::tray::{TrayStateSnapshot, build_tray_menu_labels};
 use kprompter::ui::{
@@ -321,7 +321,7 @@ fn phase3_setup_hud_and_tray_render_expected_controls_and_constraints() {
     "expected Frosted Blur checkbox in: {texts}"
   );
 
-  // Clicking Frosted Blur emits UpdateConfig with frosted_blur enabled.
+  // Clicking Frosted Blur emits UpdateConfig toggling frosted_blur off from its true default.
   let (_, _, blur_actions) = click_egui_text(
     &ctx,
     window_size,
@@ -330,7 +330,7 @@ fn phase3_setup_hud_and_tray_render_expected_controls_and_constraints() {
   );
   assert!(matches!(
     blur_actions.as_slice(),
-    [UiAction::UpdateConfig(cfg)] if cfg.frosted_blur
+    [UiAction::UpdateConfig(cfg)] if !cfg.frosted_blur
   ));
 
   // Switch to Webcam section and verify all webcam modes + docked PiP options.
@@ -405,7 +405,7 @@ fn phase3_setup_hud_and_tray_render_expected_controls_and_constraints() {
   assert!(matches!(
     pip_actions.as_slice(),
     [UiAction::UpdateConfig(cfg)]
-      if cfg.webcam.mode == WebcamMode::Pip && cfg.webcam.pip_corner == PipCorner::BottomRight
+      if cfg.webcam.mode == WebcamMode::Pip && cfg.webcam.pip_side == PipSide::Right
   ));
 
   let (_, _, detached_actions) =
@@ -459,7 +459,6 @@ fn phase3_setup_hud_and_tray_render_expected_controls_and_constraints() {
     is_countdown: false,
     wpm: 140,
     click_through: false,
-    overlay_visible: true,
     setup_open: false,
     theme: kprompter::config::ThemePreset::DarkTranslucent,
     playback_mode: PlaybackMode::ManualWpm,

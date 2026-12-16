@@ -146,7 +146,7 @@ fn app_config_phase2_defaults_roundtrip_and_models_dir() {
       active_model: "zipformer-en-int8".to_string(),
       language: SpeechLanguage::English,
       asr_threads: 2,
-      vad_silence_ms: 200,
+      vad_silence_ms: 300,
       hotwords_enabled: true,
     }
   );
@@ -166,7 +166,7 @@ fn app_config_phase2_defaults_roundtrip_and_models_dir() {
   assert_eq!(partial.config.speech.language, SpeechLanguage::Spanish);
   assert_eq!(partial.config.speech.asr_threads, 4);
   assert_eq!(partial.config.speech.active_model, "zipformer-en-int8");
-  assert_eq!(partial.config.speech.vad_silence_ms, 200);
+  assert_eq!(partial.config.speech.vad_silence_ms, 300);
   assert!(partial.config.speech.hotwords_enabled);
 
   // Full TOML serialization roundtrip preserves all Phase 2 fields.

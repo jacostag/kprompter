@@ -11,12 +11,13 @@ fn defaults_match_openspec_values() {
   assert_eq!(cfg.shell_mode, ShellMode::LayerShell);
   assert!(cfg.overlay_interactive_default);
   assert_eq!(cfg.theme, ThemePreset::DarkTranslucent);
-  assert!((cfg.background_opacity - 0.78).abs() < 1e-4);
+  assert!((cfg.background_opacity - 0.80).abs() < 1e-4);
   assert!((cfg.reading_line_ratio - 0.28).abs() < 1e-4);
+  assert!(cfg.frosted_blur);
   assert_eq!(cfg.playback.manual_wpm, 140);
   assert_eq!(cfg.playback.countdown_seconds, 3);
-  assert_eq!(cfg.geometry.width, 780);
-  assert_eq!(cfg.geometry.height, 260);
+  assert_eq!(cfg.geometry.width, 820);
+  assert_eq!(cfg.geometry.height, 300);
   assert_eq!(cfg.geometry.top_margin, 8);
   assert_eq!(cfg.geometry.horizontal_offset, 0);
   assert_eq!(cfg.font.family, "Sans");

@@ -1,10 +1,8 @@
-use kprompter::config::{AppConfig, PipCorner, PipSide, ThemePreset, WebcamConfig, WebcamMode};
+use kprompter::config::{AppConfig, PipSide, ThemePreset, WebcamConfig, WebcamMode};
 use kprompter::playback::{PlaybackState, ProgressStats};
 use kprompter::render::WgpuContext;
 use kprompter::render::overlay::{OverlayFrameParams, OverlayRenderer};
-use kprompter::render::webcam::{
-  WebcamDrawParams, WebcamRenderer, compute_docked_pip_layout, compute_pip_rect_px,
-};
+use kprompter::render::webcam::{WebcamDrawParams, WebcamRenderer, compute_docked_pip_layout};
 use kprompter::script::parse_markdown;
 use kprompter::video::{VideoFrameSlot, VideoPixelFormat};
 use kprompter::wayland::input_region::RectI32;
@@ -126,64 +124,22 @@ fn webcam_wgsl_parses_and_validates_with_naga() {
 }
 
 #[test]
-fn compute_pip_rect_px_positions_all_corners_with_margins_and_clamps_aspect() {
-  let surface = (780, 260);
-  let video = (1280, 720);
+fn compute_docked_pip_layout_splits_sides_without_overlapping_script_text() {
+  let right = compute_docked_pip_layout(820.0, 300.0, PipSide::Right, 0.30, 32.0);
+  assert!(right.pip_rect_logical.iter().all(|v| v.is_finite()));
+  assert!(right.text_left_logical + right.text_wrap_width_logical < right.pip_rect_logical[0]);
+  assert!(right.pip_rect_logical[0] + right.pip_rect_logical[2] <= 820.0);
+  assert!(right.pip_rect_logical[1] + right.pip_rect_logical[3] <= 300.0);
 
-  let tl = compute_pip_rect_px(surface, video, PipCorner::TopLeft, 0.32, 1.0);
-  let tr = compute_pip_rect_px(surface, video, PipCorner::TopRight, 0.32, 1.0);
-  let bl = compute_pip_rect_px(surface, video, PipCorner::BottomLeft, 0.32, 1.0);
-  let br = compute_pip_rect_px(surface, video, PipCorner::BottomRight, 0.32, 1.0);
+  let left = compute_docked_pip_layout(820.0, 300.0, PipSide::Left, 0.30, 32.0);
+  assert!(left.pip_rect_logical.iter().all(|v| v.is_finite()));
+  assert!(left.pip_rect_logical[0] + left.pip_rect_logical[2] < left.text_left_logical);
+  assert!(left.text_left_logical + left.text_wrap_width_logical <= 820.0);
 
-  for rect in [tl, tr, bl, br] {
-    assert!(rect.iter().all(|v| v.is_finite()));
-    assert!(
-      rect[0] >= 8.0,
-      "expected left margin inset, got {}",
-      rect[0]
-    );
-    assert!(rect[1] >= 8.0, "expected top margin inset, got {}", rect[1]);
-    assert!(
-      rect[0] + rect[2] <= surface.0 as f32 - 8.0,
-      "PiP overflowed right edge: {:?}",
-      rect
-    );
-    assert!(
-      rect[1] + rect[3] <= surface.1 as f32 - 8.0,
-      "PiP overflowed bottom edge: {:?}",
-      rect
-    );
-    let aspect = rect[2] / rect[3];
-    assert!(
-      (aspect - 16.0 / 9.0).abs() < 0.05,
-      "expected 16:9 PiP aspect, got {aspect}"
-    );
-  }
-
-  assert!(tl[0] < tr[0]);
-  assert!((tl[1] - tr[1]).abs() < 1e-3);
-  assert!(bl[0] < br[0]);
-  assert!((bl[1] - br[1]).abs() < 1e-3);
-  assert!(tl[1] < bl[1]);
-  assert!(tr[1] < br[1]);
-
-  // Narrow/tall surface + oversized pip_scale must clamp cleanly without overflow while preserving aspect.
-  let narrow = compute_pip_rect_px((200, 400), (1280, 720), PipCorner::BottomRight, 2.5, 1.0);
-  assert!(narrow[0] >= 0.0 && narrow[1] >= 0.0);
-  assert!(narrow[0] + narrow[2] <= 200.0);
-  assert!(narrow[1] + narrow[3] <= 400.0);
-  assert!((narrow[2] / narrow[3] - 16.0 / 9.0).abs() < 0.05);
-
-  // Degenerate inputs must never panic or produce NaNs.
-  let zero_surf = compute_pip_rect_px((0, 0), (1280, 720), PipCorner::TopLeft, 0.32, 1.0);
-  assert_eq!(zero_surf, [0.0, 0.0, 0.0, 0.0]);
-
-  let fallback_aspect =
-    compute_pip_rect_px((1560, 520), (0, 0), PipCorner::TopRight, f32::NAN, 2.0);
-  assert!(fallback_aspect.iter().all(|v| v.is_finite()));
-  assert!(fallback_aspect[2] > 0.0 && fallback_aspect[3] > 0.0);
-  assert!(fallback_aspect[0] + fallback_aspect[2] <= 1560.0);
-  assert!(fallback_aspect[1] + fallback_aspect[3] <= 520.0);
+  // Degenerate/NaN inputs clamp cleanly without panics or NaNs.
+  let fallback = compute_docked_pip_layout(f32::NAN, -10.0, PipSide::Right, f32::NAN, -5.0);
+  assert!(fallback.pip_rect_logical.iter().all(|v| v.is_finite()));
+  assert!(fallback.text_wrap_width_logical >= 64.0);
 }
 
 #[test]
@@ -287,9 +243,8 @@ fn webcam_renderer_upload_deduplicates_seq_reallocates_and_renders_offscreen() {
       mirror_x: false,
       dim_opacity: 0.0,
       blur_strength: 0.0,
-      pip_corner: PipCorner::BottomRight,
       pip_side: PipSide::Right,
-      pip_scale: 0.32,
+      pip_scale: 0.30,
     },
   );
   let left_unmirrored = read_texture_pixel_bgra(&ctx, &target, surf_w, surf_h, 30, 45);
@@ -316,9 +271,8 @@ fn webcam_renderer_upload_deduplicates_seq_reallocates_and_renders_offscreen() {
       mirror_x: true,
       dim_opacity: 0.5,
       blur_strength: 0.0,
-      pip_corner: PipCorner::BottomRight,
       pip_side: PipSide::Right,
-      pip_scale: 0.32,
+      pip_scale: 0.30,
     },
   );
   let left_mirrored = read_texture_pixel_bgra(&ctx, &target, surf_w, surf_h, 30, 45);
@@ -343,9 +297,8 @@ fn webcam_renderer_upload_deduplicates_seq_reallocates_and_renders_offscreen() {
       mirror_x: true,
       dim_opacity: 0.5,
       blur_strength: 1.0,
-      pip_corner: PipCorner::BottomRight,
       pip_side: PipSide::Right,
-      pip_scale: 0.32,
+      pip_scale: 0.30,
     },
   );
   let seam_blurred = read_texture_pixel_bgra(&ctx, &target, surf_w, surf_h, surf_w / 2 - 2, 45);
@@ -370,7 +323,6 @@ fn webcam_renderer_upload_deduplicates_seq_reallocates_and_renders_offscreen() {
     mirror_x: true,
     dim_opacity: 0.35,
     blur_strength: 0.0,
-    pip_corner: PipCorner::TopLeft,
     pip_side: PipSide::Left,
     pip_scale: 0.40,
   };
@@ -403,9 +355,8 @@ fn webcam_renderer_upload_deduplicates_seq_reallocates_and_renders_offscreen() {
       mirror_x: true,
       dim_opacity: 0.85,
       blur_strength: 1.0,
-      pip_corner: PipCorner::BottomRight,
       pip_side: PipSide::Right,
-      pip_scale: 0.32,
+      pip_scale: 0.30,
     },
   );
   let detached_corner =

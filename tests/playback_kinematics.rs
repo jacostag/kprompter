@@ -5,7 +5,6 @@ use kprompter::speech::CursorState;
 fn sample_tokens(count: usize) -> Vec<ScriptToken> {
   (0..count)
     .map(|i| ScriptToken {
-      token_id: i as u32,
       raw_text: format!("word{i}"),
       normalized: format!("word{i}"),
       spoken_variants: vec![format!("word{i}")],
@@ -20,7 +19,6 @@ fn sample_tokens(count: usize) -> Vec<ScriptToken> {
 fn cue_only_tokens(count: usize) -> Vec<ScriptToken> {
   (0..count)
     .map(|i| ScriptToken {
-      token_id: i as u32,
       raw_text: format!("[cue{i}]"),
       normalized: String::new(),
       spoken_variants: Vec::new(),

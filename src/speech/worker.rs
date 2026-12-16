@@ -156,12 +156,6 @@ impl SharedCursorState {
     (state, seq, epoch)
   }
 
-  /// Loads a coherent `(sequence, CursorState)` snapshot without blocking on a mutex or allocating.
-  pub fn load_with_seq(&self) -> (u64, CursorState) {
-    let (state, seq, _) = self.load_with_meta();
-    (seq, state)
-  }
-
   /// Loads a coherent [`CursorState`] snapshot without blocking on a mutex or allocating.
   pub fn load(&self) -> CursorState {
     self.load_with_meta().0

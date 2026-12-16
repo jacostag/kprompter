@@ -40,12 +40,6 @@ pub struct VideoCaptureHandle {
 }
 
 impl VideoCaptureHandle {
-  /// Starts OBS-safe webcam capture using the `xdg-desktop-portal` Camera portal when available,
-  /// falling back cleanly to the local PipeWire daemon on minimal compositors without portals.
-  pub fn start(cfg: &WebcamConfig, slot: Arc<VideoFrameSlot>) -> Result<Self, VideoError> {
-    Self::start_with_remote(cfg, None, slot)
-  }
-
   /// Starts webcam capture against an explicit PipeWire remote name (`None` uses the Camera
   /// portal with automatic PipeWire daemon fallback).
   pub fn start_with_remote(
@@ -291,11 +285,6 @@ impl VideoCaptureHandle {
     });
 
     devices
-  }
-
-  /// Signals the PipeWire `MainLoop` thread to exit, joins it, and releases staging buffers.
-  pub fn stop(mut self) {
-    self.shutdown();
   }
 
   /// Creates an inert capture handle owning `slot` for unit tests without spawning PipeWire.

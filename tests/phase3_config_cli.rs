@@ -1,6 +1,6 @@
 use clap::Parser;
 use kprompter::cli::{CliArgs, CliCommand, CtlSubcommand};
-use kprompter::config::{AppConfig, PipCorner, PipSide, WebcamMode};
+use kprompter::config::{AppConfig, PipSide, WebcamMode};
 use kprompter::script::parse_markdown;
 
 #[test]
@@ -11,16 +11,14 @@ fn phase3_config_defaults_and_toml_roundtrip() {
   assert_eq!(cfg.webcam.height, 720);
   assert_eq!(cfg.webcam.fps, 30);
   assert!(cfg.webcam.mirror_self_view);
-  assert!((cfg.webcam.dim_opacity - 0.35).abs() < 1e-4);
-  assert!((cfg.webcam.blur_strength - 0.0).abs() < 1e-4);
-  assert_eq!(cfg.webcam.pip_corner, PipCorner::BottomRight);
+  assert!((cfg.webcam.dim_opacity - 0.40).abs() < 1e-4);
+  assert!((cfg.webcam.blur_strength - 0.25).abs() < 1e-4);
   assert_eq!(cfg.webcam.pip_side, PipSide::Right);
-  assert!((cfg.webcam.pip_scale - 0.32).abs() < 1e-4);
+  assert!((cfg.webcam.pip_scale - 0.30).abs() < 1e-4);
   assert!(cfg.shortcuts.enabled);
 
   let mut custom = cfg;
   custom.webcam.mode = WebcamMode::Detached;
-  custom.webcam.pip_corner = PipCorner::TopLeft;
   custom.webcam.pip_side = PipSide::Left;
   custom.webcam.source_node = Some("v4l2_input.pci-0000".into());
   custom.shortcuts.enabled = false;
@@ -28,6 +26,12 @@ fn phase3_config_defaults_and_toml_roundtrip() {
   let decoded = AppConfig::load_from_str(&encoded);
   assert!(decoded.warning.is_none());
   assert_eq!(decoded.config, custom);
+
+  // Legacy config files with removed `pip_corner` key continue loading without warnings.
+  let legacy = AppConfig::load_from_str("[webcam]\nmode = \"pip\"\npip_corner = \"top_left\"\n");
+  assert!(legacy.warning.is_none());
+  assert_eq!(legacy.config.webcam.mode, WebcamMode::Pip);
+  assert_eq!(legacy.config.webcam.pip_side, PipSide::Right);
 }
 
 #[test]

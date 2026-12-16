@@ -400,7 +400,6 @@ impl ScriptBuilder {
       self.spoken_word_count += 1;
     }
     self.tokens.push(ScriptToken {
-      token_id,
       raw_text,
       normalized,
       spoken_variants,

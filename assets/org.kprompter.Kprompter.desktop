@@ -2,9 +2,20 @@
 Type=Application
 Name=Kprompter
 GenericName=Wayland Teleprompter
-Comment=Native Wayland voice-synced teleprompter overlay
+Comment=Native Wayland voice-synced teleprompter overlay for podcasts and video
 Exec=kprompter
-Icon=kprompter
+Icon=org.kprompter.Kprompter
 Terminal=false
-Categories=AudioVideo;Video;
+Categories=AudioVideo;Video;Audio;
+Keywords=teleprompter;prompter;podcast;video;script;speech;voice;wayland;
 StartupNotify=false
+StartupWMClass=org.kprompter.Kprompter
+Actions=Settings;TogglePlay;
+
+[Desktop Action Settings]
+Name=Open Settings
+Exec=kprompter --setup
+
+[Desktop Action TogglePlay]
+Name=Play / Pause
+Exec=kprompter ctl toggle-play

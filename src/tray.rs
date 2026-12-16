@@ -338,7 +338,8 @@ pub fn build_tray_menu_labels(snapshot: &TrayStateSnapshot) -> TrayMenuLabels {
 }
 
 /// Generates bundled monochrome ARGB32 icon pixmaps (network byte order) for Plasma panels.
-pub fn build_tray_icon_pixmaps() -> Vec<ksni::Icon> {
+#[cfg(test)]
+pub(crate) fn build_tray_icon_pixmaps() -> Vec<ksni::Icon> {
   TRAY_ICONS.clone()
 }
 

@@ -57,16 +57,6 @@ impl EguiSurfaceBridge {
     }
   }
 
-  /// Returns a reference to the underlying `egui::Context`.
-  pub fn egui_context(&self) -> &egui::Context {
-    &self.egui_ctx
-  }
-
-  /// Returns the latest pointer position in logical coordinates, if inside the surface.
-  pub fn pointer_pos(&self) -> Option<(f32, f32)> {
-    self.pointer_pos
-  }
-
   /// Queues a logical pointer motion event.
   pub fn push_pointer_motion(&mut self, pos: (f32, f32)) {
     self.pointer_pos = Some(pos);

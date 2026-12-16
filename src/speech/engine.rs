@@ -105,11 +105,6 @@ impl SherpaOnnxVad {
       speech_detected: false,
     })
   }
-
-  /// Returns whether Silero VAD currently detects ongoing speech (including trailing silence hold).
-  pub fn is_speech_detected(&self) -> bool {
-    self.speech_detected
-  }
 }
 
 impl VadBackend for SherpaOnnxVad {

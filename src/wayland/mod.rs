@@ -375,11 +375,6 @@ impl SetupWindow {
   pub fn wl_surface(&self) -> &wl_surface::WlSurface {
     self.window.wl_surface()
   }
-
-  /// Returns a shared reference to the Setup UI state.
-  pub fn state(&self) -> &SetupUiState {
-    &self.state
-  }
 }
 
 /// On-demand standalone `xdg_toplevel` camera monitor window (`WebcamMode::Detached`).
@@ -558,15 +553,6 @@ pub struct WaylandApp {
 }
 
 impl WaylandApp {
-  /// Connects to the Wayland compositor and runs the event loop until exit.
-  pub fn run(
-    config: AppConfig,
-    initial_script: Option<(String, Option<PathBuf>)>,
-    open_setup: bool,
-  ) -> Result<(), AppError> {
-    Self::run_with_options(config, initial_script, open_setup, false)
-  }
-
   /// Connects to the Wayland compositor and runs the event loop with startup `--voice` support.
   pub fn run_with_options(
     config: AppConfig,
@@ -878,16 +864,6 @@ impl WaylandApp {
     app.flush_config_if_dirty();
 
     Ok(())
-  }
-
-  /// Selects the target output index from `outputs`, preferring `pinned_name` and falling back to `0`.
-  pub fn select_output(outputs: &[OutputInfo], pinned_name: Option<&str>) -> Option<usize> {
-    select_output(outputs, pinned_name)
-  }
-
-  /// Returns the currently discovered outputs.
-  pub fn outputs(&self) -> &[OutputInfo] {
-    &self.outputs
   }
 
   /// Returns a shared reference to the active runtime configuration.
@@ -1351,13 +1327,6 @@ impl WaylandApp {
   /// Toggles overlay surface visibility.
   pub fn toggle_overlay_visible(&mut self) {
     self.set_overlay_visible(!self.overlay_visible);
-  }
-
-  /// Updates the pinned output name and switches the `LayerSurface` to that monitor when active.
-  pub fn set_pinned_output(&mut self, output_name: Option<String>) {
-    self.config.pinned_output = output_name;
-    self.schedule_debounced_config_save(Instant::now());
-    self.maybe_rebind_pinned_output();
   }
 
   /// Replaces the active script from raw Markdown text and optional backing file path.
@@ -3939,7 +3908,6 @@ impl WaylandApp {
       is_countdown: matches!(self.playback.state(), PlaybackState::Countdown { .. }),
       wpm: wpm_display,
       click_through: self.input_region.is_click_through(),
-      overlay_visible: self.overlay_visible,
       setup_open: self.setup_open,
       theme: self.config.theme,
       playback_mode: self.playback.mode(),
@@ -6137,7 +6105,7 @@ mod tests {
       Some(1)
     );
     assert_eq!(
-      WaylandApp::select_output(&outputs, cfg.pinned_output.as_deref()),
+      select_output(&outputs, cfg.pinned_output.as_deref()),
       Some(1)
     );
 

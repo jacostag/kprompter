@@ -1744,7 +1744,6 @@ dependencies = [
  "bzip2 0.6.1",
  "calloop",
  "clap",
- "cosmic-text",
  "directories",
  "egui",
  "egui-wgpu",

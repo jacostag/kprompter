@@ -24,8 +24,6 @@ pub enum RenderError {
   SurfaceUnsupported,
   #[error("failed to configure GPU surface: {0}")]
   SurfaceConfigure(String),
-  #[error("surface configuration is outdated")]
-  SurfaceOutdated,
   #[error("surface lost and must be recreated")]
   SurfaceLost,
   #[error("surface validation error occurred")]

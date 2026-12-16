@@ -196,7 +196,8 @@ pub fn format_overlay_footer_status(params: &OverlayFrameParams) -> String {
 }
 
 /// Shapes `doc` into a temporary [`Buffer`], populates `token.y_top`/`token.y_bottom`, and returns total `content_height`.
-pub fn shape_document_layout(
+#[cfg(test)]
+pub(crate) fn shape_document_layout(
   font_system: &mut FontSystem,
   doc: &mut ScriptDocument,
   cfg: &AppConfig,
@@ -834,29 +835,6 @@ impl OverlayRenderer {
       cfg,
       logical_w,
     )
-  }
-
-  /// Renders a single overlay frame (scrim, edge-faded text, unfaded progress/countdown, and HUD).
-  ///
-  /// Returns `Ok(true)` when a frame was submitted and presented to the surface, or `Ok(false)`
-  /// when rendering was skipped cleanly (zero surface size, `Timeout`, `Occluded`, or `Outdated`).
-  ///
-  /// `hud_prepare` runs before any render pass begins so it can safely record staging uploads
-  /// (such as `egui_wgpu::Renderer::update_buffers`) onto the unlocked `CommandEncoder` and return
-  /// any extra command buffers. `hud_render` runs inside the final active render pass after text,
-  /// edge-fade mask, and status overlays.
-  ///
-  /// Note: Callers sharing a single `egui_wgpu::Renderer` across `hud_prepare` (`&mut`) and
-  /// `hud_render` (`&`) should wrap the `egui_wgpu::Renderer` in interior mutability (e.g. `RefCell`).
-  pub fn render_frame(
-    &mut self,
-    ctx: &WgpuContext,
-    surface: &ConfiguredSurface,
-    params: OverlayFrameParams,
-    hud_prepare: impl FnOnce(&mut wgpu::CommandEncoder) -> Vec<wgpu::CommandBuffer>,
-    hud_render: impl FnOnce(&mut wgpu::RenderPass<'static>),
-  ) -> Result<bool, RenderError> {
-    self.render_frame_with_webcam(ctx, surface, params, None, hud_prepare, hud_render)
   }
 
   /// Renders a single overlay frame with optional [`WebcamRenderer`] Underlay (before scrim) or
@@ -1652,10 +1630,11 @@ mod tests {
       paint_jobs: &[egui::ClippedPrimitive],
       screen_desc: &egui_wgpu::ScreenDescriptor,
     ) -> Result<bool, RenderError> {
-      renderer.render_frame(
+      renderer.render_frame_with_webcam(
         ctx,
         surface,
         params,
+        None,
         |encoder| {
           egui_renderer.borrow_mut().update_buffers(
             &ctx.device,

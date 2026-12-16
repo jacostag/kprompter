@@ -51,9 +51,6 @@ pub enum SettingsSection {
   ShortcutsIpc,
 }
 
-/// Backward-compatible alias for [`SettingsSection`].
-pub type SettingsTab = SettingsSection;
-
 impl SettingsSection {
   /// All sidebar navigation sections in display order.
   pub const ALL: [Self; 7] = [
@@ -1137,7 +1134,7 @@ fn draw_voice_models_section(
       let vad_installed = state.installed_models.contains("silero-vad");
       ui.horizontal_wrapped(|ui| {
         ui.label("Voice Activity Detector (VAD):");
-        ui.label(egui::RichText::new("Silero VAD v5").strong());
+        ui.label(egui::RichText::new("Silero VAD (v4)").strong());
         if vad_installed {
           ui.colored_label(BREEZE_POSITIVE, "[Active — Always On]");
         } else {
@@ -1607,7 +1604,6 @@ pub(crate) fn config_meaningfully_changed(a: &AppConfig, b: &AppConfig) -> bool 
     || a.webcam.mirror_self_view != b.webcam.mirror_self_view
     || (a.webcam.dim_opacity - b.webcam.dim_opacity).abs() > EPS
     || (a.webcam.blur_strength - b.webcam.blur_strength).abs() > EPS
-    || a.webcam.pip_corner != b.webcam.pip_corner
     || a.webcam.pip_side != b.webcam.pip_side
     || (a.webcam.pip_scale - b.webcam.pip_scale).abs() > EPS
     || a.shortcuts != b.shortcuts
