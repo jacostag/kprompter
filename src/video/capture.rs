@@ -411,6 +411,7 @@ fn connect_pipewire_core(
     });
   }
 
+  crate::ipc::ensure_portal_app_id_registered();
   match crate::render::block_on(acquire_portal_camera_fd()) {
     PortalCameraOutcome::Fd(fd) => match context.connect_fd_rc(fd, None) {
       Ok(core) => {
@@ -532,7 +533,8 @@ fn run_capture_loop(
     .add_local_listener_with_user_data(state)
     .state_changed({
       let ml_weak = mainloop.downgrade();
-      move |_, _, _old, new| {
+      move |_, _, old, new| {
+        tracing::debug!(?old, ?new, "PipeWire video stream state changed");
         if let pw::stream::StreamState::Error(ref msg) = new {
           tracing::warn!(error = %msg, "PipeWire video stream entered error state");
           if let Some(ml) = ml_weak.upgrade() {
@@ -541,8 +543,30 @@ fn run_capture_loop(
         }
       }
     })
-    .param_changed(|_, user_data, id, param| {
-      handle_video_param_changed(&mut user_data.negotiated, id, param);
+    .param_changed(|stream, user_data, id, param| {
+      if handle_video_param_changed(&mut user_data.negotiated, id, param)
+        && !matches!(user_data.negotiated, NegotiatedVideoFormat::None)
+      {
+        tracing::info!(
+          format = ?user_data.negotiated,
+          "PipeWire video format negotiated; advertising MemPtr/MemFd buffer params"
+        );
+        match build_video_buffers_param_pod() {
+          Ok(buf_bytes) => {
+            if let Some(buf_pod) = Pod::from_bytes(&buf_bytes)
+              && let Err(err) = stream.update_params(&mut [buf_pod])
+            {
+              tracing::warn!(
+                error = %err,
+                "failed to update PipeWire video SPA_PARAM_Buffers"
+              );
+            }
+          }
+          Err(err) => {
+            tracing::warn!(error = %err, "failed to build PipeWire video SPA_PARAM_Buffers");
+          }
+        }
+      }
     })
     .process(|stream, user_data| {
       let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -609,35 +633,77 @@ fn handle_video_param_changed(
   negotiated: &mut NegotiatedVideoFormat,
   id: u32,
   param: Option<&Pod>,
-) {
+) -> bool {
   if id != spa::param::ParamType::Format.as_raw() {
-    return;
+    return false;
   }
   let Some(param) = param else {
     *negotiated = NegotiatedVideoFormat::None;
-    return;
+    return false;
   };
 
   let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
-    return;
+    return false;
   };
   if media_type != MediaType::Video {
-    return;
+    return false;
   }
 
   if media_subtype == MediaSubtype::Raw {
     let mut info = VideoInfoRaw::new();
     if info.parse(param).is_err() {
-      return;
+      return false;
     }
     let size = info.size();
     if size.width == 0 || size.height == 0 {
-      return;
+      return false;
     }
     *negotiated = NegotiatedVideoFormat::Raw(info);
+    true
   } else if media_subtype == MediaSubtype::Mjpg {
     *negotiated = NegotiatedVideoFormat::Mjpg;
+    true
+  } else {
+    false
   }
+}
+
+/// Builds a `SPA_TYPE_OBJECT_ParamBuffers` (`ParamType::Buffers`) pod requesting CPU-mappable
+/// `MemPtr | MemFd` buffers (explicitly excluding `DmaBuf` so `StreamFlags::MAP_BUFFERS` succeeds
+/// across V4L2 and libcamera PipeWire sources).
+fn build_video_buffers_param_pod() -> Result<Vec<u8>, VideoError> {
+  let cpu_data_types = ((1_u32 << spa::buffer::DataType::MemPtr.as_raw())
+    | (1_u32 << spa::buffer::DataType::MemFd.as_raw())) as i32;
+
+  serialize_format_object(spa::pod::Object {
+    type_: spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
+    id: spa::param::ParamType::Buffers.as_raw(),
+    properties: vec![
+      spa::pod::Property {
+        key: spa::sys::SPA_PARAM_BUFFERS_buffers,
+        flags: spa::pod::PropertyFlags::empty(),
+        value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Int(spa::utils::Choice(
+          spa::utils::ChoiceFlags::empty(),
+          spa::utils::ChoiceEnum::Range {
+            default: 4,
+            min: 2,
+            max: 16,
+          },
+        ))),
+      },
+      spa::pod::Property {
+        key: spa::sys::SPA_PARAM_BUFFERS_dataType,
+        flags: spa::pod::PropertyFlags::empty(),
+        value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Int(spa::utils::Choice(
+          spa::utils::ChoiceFlags::empty(),
+          spa::utils::ChoiceEnum::Flags {
+            default: cpu_data_types,
+            flags: Vec::new(),
+          },
+        ))),
+      },
+    ],
+  })
 }
 
 fn process_video_datas(
@@ -1098,5 +1164,60 @@ mod tests {
     );
     assert!(matches!(negotiated, NegotiatedVideoFormat::None));
     process_video_datas(&mut [], negotiated, &VideoFrameSlot::new(), &mut Vec::new());
+  }
+
+  #[test]
+  fn builds_video_buffers_param_pod_for_memptr_and_memfd_without_dmabuf() {
+    use spa::pod::deserialize::PodDeserializer;
+
+    let bytes = build_video_buffers_param_pod().expect("ParamBuffers pod should serialize");
+    let (_, value) = PodDeserializer::deserialize_any_from(&bytes)
+      .expect("ParamBuffers pod should deserialize cleanly");
+    let spa::pod::Value::Object(obj) = value else {
+      panic!("expected SPA Object pod, got {value:?}");
+    };
+    assert_eq!(obj.type_, spa::utils::SpaTypes::ObjectParamBuffers.as_raw());
+    assert_eq!(obj.id, spa::param::ParamType::Buffers.as_raw());
+
+    let expected_mask = ((1_u32 << spa::buffer::DataType::MemPtr.as_raw())
+      | (1_u32 << spa::buffer::DataType::MemFd.as_raw())) as i32;
+    let dmabuf_bit = (1_u32 << spa::buffer::DataType::DmaBuf.as_raw()) as i32;
+
+    let mut saw_buffers = false;
+    let mut saw_data_type = false;
+    for prop in &obj.properties {
+      if prop.key == spa::sys::SPA_PARAM_BUFFERS_buffers {
+        assert_eq!(
+          prop.value,
+          spa::pod::Value::Choice(spa::pod::ChoiceValue::Int(spa::utils::Choice(
+            spa::utils::ChoiceFlags::empty(),
+            spa::utils::ChoiceEnum::Range {
+              default: 4,
+              min: 2,
+              max: 16,
+            },
+          )))
+        );
+        saw_buffers = true;
+      } else if prop.key == spa::sys::SPA_PARAM_BUFFERS_dataType {
+        assert_eq!(
+          prop.value,
+          spa::pod::Value::Choice(spa::pod::ChoiceValue::Int(spa::utils::Choice(
+            spa::utils::ChoiceFlags::empty(),
+            spa::utils::ChoiceEnum::Flags {
+              default: expected_mask,
+              flags: Vec::new(),
+            },
+          )))
+        );
+        assert_eq!(expected_mask & dmabuf_bit, 0);
+        saw_data_type = true;
+      }
+    }
+    assert!(saw_buffers, "ParamBuffers pod must specify buffers range");
+    assert!(
+      saw_data_type,
+      "ParamBuffers pod must specify CPU-mappable MemPtr|MemFd dataType flags"
+    );
   }
 }

@@ -279,3 +279,19 @@ fn global_shortcuts_event_variants_preserve_reasons_and_equality() {
   assert!(format!("{inactive:?}").contains("bind cancelled"));
   assert!(format!("{failed:?}").contains("portal v1 unsupported"));
 }
+
+#[test]
+fn portal_app_id_is_valid_and_app_id_error_hint_is_actionable() {
+  use kprompter::ipc::PORTAL_APP_ID;
+  use kprompter::ipc::global_shortcuts::format_shortcuts_portal_error;
+
+  assert_eq!(PORTAL_APP_ID, "org.kprompter.Kprompter");
+  assert!(ashpd::AppID::try_from(PORTAL_APP_ID).is_ok());
+
+  let enriched = format_shortcuts_portal_error("an app id is required");
+  assert!(enriched.contains("org.kprompter.Kprompter.desktop"));
+  assert!(enriched.contains("kprompter ctl"));
+
+  let other = format_shortcuts_portal_error("portal disconnected");
+  assert_eq!(other, "portal disconnected");
+}

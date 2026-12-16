@@ -88,6 +88,17 @@ pub enum GlobalShortcutsEvent {
   ConfigureFailed(String),
 }
 
+/// Enriches raw XDG GlobalShortcuts portal errors with actionable guidance for unsandboxed runs.
+pub fn format_shortcuts_portal_error(raw: &str) -> String {
+  if raw.to_ascii_lowercase().contains("app id") {
+    format!(
+      "{raw} — install assets/org.kprompter.Kprompter.desktop into ~/.local/share/applications/ or bind `kprompter ctl` shortcuts in Plasma System Settings"
+    )
+  } else {
+    raw.to_string()
+  }
+}
+
 /// Background worker owning an XDG `GlobalShortcuts` portal session and signal listener.
 #[derive(Debug)]
 pub struct GlobalShortcutsHandle {
@@ -114,12 +125,15 @@ impl GlobalShortcutsHandle {
     F: FnMut(GlobalShortcutsEvent) + Send + 'static,
   {
     let worker = IpcWorker::spawn("kprompter-shortcuts", move |worker_control, ready_tx| {
+      crate::ipc::ensure_portal_app_id_registered();
       zbus::block_on(async move {
         let portal = match GlobalShortcuts::new().await {
           Ok(portal) => portal,
           Err(err) => {
             tracing::info!("GlobalShortcuts portal unavailable: {err}");
-            let _ = ready_tx.send(Err(IpcError::Portal(err.to_string())));
+            let _ = ready_tx.send(Err(IpcError::Portal(format_shortcuts_portal_error(
+              &err.to_string(),
+            ))));
             return;
           }
         };
@@ -128,7 +142,9 @@ impl GlobalShortcutsHandle {
           Ok(session) => session,
           Err(err) => {
             tracing::info!("GlobalShortcuts CreateSession failed: {err}");
-            let _ = ready_tx.send(Err(IpcError::Portal(err.to_string())));
+            let _ = ready_tx.send(Err(IpcError::Portal(format_shortcuts_portal_error(
+              &err.to_string(),
+            ))));
             return;
           }
         };

@@ -4,7 +4,7 @@ pub mod global_shortcuts;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
+use std::sync::{Arc, Mutex, Once, PoisonError, RwLock, mpsc};
 use std::task::{Poll, Waker};
 use std::thread::JoinHandle;
 
@@ -19,6 +19,37 @@ pub const DBUS_SERVICE_NAME: &str = "org.kprompter.Control";
 pub const DBUS_OBJECT_PATH: &str = "/org/kprompter/Control";
 /// D-Bus interface name for live remote control and status queries.
 pub const DBUS_INTERFACE_NAME: &str = "org.kprompter.Control";
+/// Reverse-DNS application ID registered with `org.freedesktop.host.portal.Registry` and Wayland.
+pub const PORTAL_APP_ID: &str = "org.kprompter.Kprompter";
+
+/// Registers [`PORTAL_APP_ID`] with `org.freedesktop.host.portal.Registry` once per process before
+/// any XDG desktop portal call (`GlobalShortcuts`, `Camera`, `FileChooser`).
+///
+/// Unsandboxed binaries launched directly from a terminal lack a Flatpak/cgroup app ID, which
+/// causes KDE Plasma 6's `GlobalShortcuts` portal to reject sessions with "an app id is required".
+/// Must be called outside any active `zbus::block_on` / `block_on` context.
+pub fn ensure_portal_app_id_registered() {
+  static REGISTER_ONCE: Once = Once::new();
+  REGISTER_ONCE.call_once(|| {
+    let Ok(app_id) = ashpd::AppID::try_from(PORTAL_APP_ID) else {
+      return;
+    };
+    match zbus::block_on(ashpd::register_host_app(app_id)) {
+      Ok(()) => {
+        tracing::debug!(
+          app_id = PORTAL_APP_ID,
+          "registered host app ID with org.freedesktop.host.portal.Registry"
+        );
+      }
+      Err(err) => {
+        tracing::debug!(
+          app_id = PORTAL_APP_ID,
+          "XDG host portal Register skipped or failed: {err}"
+        );
+      }
+    }
+  });
+}
 
 /// Errors produced by D-Bus IPC control, `kprompter ctl` CLI calls, or portal shortcuts.
 #[derive(Debug, Error)]

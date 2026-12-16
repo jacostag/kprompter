@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kprompter
+GenericName=Wayland Teleprompter
+Comment=Native Wayland voice-synced teleprompter overlay
+Exec=kprompter
+Icon=kprompter
+Terminal=false
+Categories=AudioVideo;Video;
+StartupNotify=false

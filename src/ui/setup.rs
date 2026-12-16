@@ -961,6 +961,7 @@ fn theme_label(preset: ThemePreset) -> &'static str {
 
 /// Opens an XDG Desktop Portal file picker for Markdown scripts and returns the chosen path.
 pub fn open_markdown_file_dialog() -> Result<Option<PathBuf>, String> {
+  crate::ipc::ensure_portal_app_id_registered();
   let response = crate::render::block_on(async {
     let request = SelectedFiles::open_file()
       .title("Open Markdown Script")
