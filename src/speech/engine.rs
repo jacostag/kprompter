@@ -13,9 +13,10 @@ use crate::speech::models::InstalledModelPaths;
 
 const SILERO_WINDOW_SAMPLES: usize = 512;
 const SILERO_THRESHOLD: f32 = 0.5;
-const SILERO_MIN_SPEECH_SECS: f32 = 0.25;
+const SILERO_MIN_SPEECH_SECS: f32 = 0.06;
 const SILERO_MAX_SPEECH_SECS: f32 = 20.0;
 const VAD_BUFFER_SECS: f32 = 30.0;
+const PAUSE_TAIL_PAD_SAMPLES: usize = 5120; // 320 ms at 16 kHz mono
 
 const FEATURE_DIM: i32 = 80;
 const DEFAULT_MAX_ACTIVE_PATHS: i32 = 4;
@@ -54,6 +55,12 @@ pub trait StreamingAsrBackend {
 
   /// Decodes any ready frames and returns updated partial transcript text when available.
   fn poll_partial_text(&mut self) -> Option<String>;
+
+  /// Flushes trailing lookahead context on a `speaking -> silence` transition and returns any
+  /// newly decoded hypothesis.
+  fn on_speech_pause(&mut self) -> Option<String> {
+    None
+  }
 
   /// Resets the streaming decoder state for a fresh segment or cursor jump.
   fn reset(&mut self);
@@ -246,6 +253,14 @@ impl StreamingAsrBackend for SherpaOnnxRecognizer {
       }
       _ => None,
     }
+  }
+
+  fn on_speech_pause(&mut self) -> Option<String> {
+    static PAUSE_TAIL_PAD: [f32; PAUSE_TAIL_PAD_SAMPLES] = [0.0; PAUSE_TAIL_PAD_SAMPLES];
+    self
+      .stream
+      .accept_waveform(TARGET_SAMPLE_RATE as i32, &PAUSE_TAIL_PAD);
+    self.poll_partial_text()
   }
 
   fn reset(&mut self) {
@@ -685,5 +700,25 @@ mod tests {
     assert_eq!(prepared, None);
 
     let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn silero_min_speech_budget_and_default_pause_hook_stay_within_bounds() {
+    struct DummyAsr;
+    impl StreamingAsrBackend for DummyAsr {
+      fn accept_waveform(&mut self, _sample_rate: i32, _samples: &[f32]) {}
+      fn poll_partial_text(&mut self) -> Option<String> {
+        None
+      }
+      fn reset(&mut self) {}
+    }
+
+    const {
+      assert!(SILERO_MIN_SPEECH_SECS == 0.06);
+      assert!(SILERO_MIN_SPEECH_SECS < 0.18);
+      assert!(PAUSE_TAIL_PAD_SAMPLES == 5120);
+    }
+    let mut asr = DummyAsr;
+    assert_eq!(asr.on_speech_pause(), None);
   }
 }

@@ -436,3 +436,29 @@ fn backward_retake_enforces_exclusive_local_lookback_boundary() {
   let hold = degenerate.ingest_partial_words(&words("alpha bravo charlie"), 2000);
   assert_eq!(hold.recovery_kind, RecoveryKind::Hold);
 }
+
+#[test]
+fn two_word_partial_revision_does_not_duplicate_prefix_in_tail_buffer() {
+  // Script repeats "alpha beta"; if "alpha" were duplicated into ["alpha", "zzz", "alpha", "beta"],
+  // the aligner would align alpha(1), zzz(gap), alpha(3), beta(4) and jump to token 4 (second "beta")
+  // instead of token 2 (first "beta").
+  let doc = parse_markdown("Intro alpha beta alpha beta gamma.", false);
+  let mut aligner = ScriptConstrainedAligner::new(&doc, AlignerConfig::default());
+
+  let p0 = aligner.ingest_partial_words(&words("intro"), 300);
+  assert_eq!(p0.cursor_token_idx, 0);
+
+  let p1 = aligner.ingest_partial_words(&words("alpha zzz"), 500);
+  assert_eq!(p1.cursor_token_idx, 1);
+
+  let p2 = aligner.ingest_partial_words(&words("alpha beta"), 700);
+  assert!(p2.matched);
+  assert_eq!(
+    p2.cursor_token_idx, 2,
+    "2-word partial revision must replace trailing word without duplicating 'alpha'"
+  );
+
+  let p3 = aligner.ingest_partial_words(&words("alpha beta alpha"), 900);
+  assert!(p3.matched);
+  assert_eq!(p3.cursor_token_idx, 3);
+}

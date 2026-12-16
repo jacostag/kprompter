@@ -112,6 +112,11 @@ impl PlaybackController {
     self.voice_is_speaking
   }
 
+  /// Clears active voice-speaking state without altering scroll position or target token.
+  pub fn clear_voice_speaking(&mut self) {
+    self.voice_is_speaking = false;
+  }
+
   /// Returns the current [`PlaybackState`].
   pub fn state(&self) -> PlaybackState {
     self.state
@@ -149,11 +154,15 @@ impl PlaybackController {
       PlaybackState::Paused => PlaybackState::Playing,
       PlaybackState::Countdown { .. } | PlaybackState::Playing => PlaybackState::Paused,
     };
+    if self.state == PlaybackState::Paused {
+      self.voice_is_speaking = false;
+    }
   }
 
   /// Starts playback, entering `Countdown` first when enabled with non-zero seconds.
   pub fn start_with_countdown(&mut self) {
     if self.countdown_enabled && self.countdown_seconds > 0 {
+      self.voice_is_speaking = false;
       self.state = PlaybackState::Countdown {
         remaining_secs: f32::from(self.countdown_seconds),
       };
@@ -201,6 +210,7 @@ impl PlaybackController {
     self.target_y = (self.target_y + dy_px).clamp(0.0, safe_max);
     self.voice_lead_px = 0.0;
     self.voice_anchor_y = self.target_y;
+    self.voice_is_speaking = false;
     self.last_voice_token_idx = None;
     let safe_reading_y = sanitize_non_negative(reading_line_y);
     self.current_token_idx = if self.target_y <= 0.0 {
@@ -229,6 +239,7 @@ impl PlaybackController {
     }
     self.voice_lead_px = 0.0;
     self.voice_anchor_y = self.target_y;
+    self.voice_is_speaking = false;
     self.last_voice_token_idx = None;
   }
 

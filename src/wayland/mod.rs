@@ -98,6 +98,7 @@ const SPRING_SETTLE_DURATION: Duration = Duration::from_millis(750);
 const OCCLUDED_FRAME_TIMEOUT: Duration = Duration::from_millis(60);
 const LAYER_CLOSED_GRACE_PERIOD: Duration = Duration::from_millis(150);
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
+const SPEECH_RESTART_DEBOUNCE: Duration = Duration::from_millis(350);
 const AUDIO_RING_CAPACITY: usize = 32_000;
 const DOWNLOAD_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -387,6 +388,7 @@ struct WaylandRuntime {
   async_tx: Sender<UiAsyncEvent>,
   playback_timer_armed: bool,
   config_save_timer_armed: bool,
+  speech_restart_timer_armed: bool,
 
   // Bound Wayland globals & SCTK state trackers.
   registry_state: RegistryState,
@@ -457,6 +459,8 @@ pub struct WaylandApp {
   audio_consumer: Option<AudioConsumer>,
   shared_cursor: Arc<SharedCursorState>,
   last_cursor_seq: u64,
+  speech_epoch: u64,
+  speech_restart_after: Option<Instant>,
   mic_muted: Arc<AtomicBool>,
   vu_meter: Arc<VuMeterAtomic>,
   models_dir: PathBuf,
@@ -473,6 +477,8 @@ pub struct WaylandApp {
   test_config_path: Option<PathBuf>,
   #[cfg(test)]
   test_xdg_shell_available: Option<bool>,
+  #[cfg(test)]
+  test_open_setup_on_fallback: bool,
 }
 
 impl WaylandApp {
@@ -589,6 +595,7 @@ impl WaylandApp {
       async_tx,
       playback_timer_armed: false,
       config_save_timer_armed: false,
+      speech_restart_timer_armed: false,
       registry_state,
       compositor,
       output_state,
@@ -652,6 +659,8 @@ impl WaylandApp {
       audio_consumer: None,
       shared_cursor,
       last_cursor_seq: 0,
+      speech_epoch: 0,
+      speech_restart_after: None,
       mic_muted,
       vu_meter,
       models_dir,
@@ -668,6 +677,8 @@ impl WaylandApp {
       test_config_path: None,
       #[cfg(test)]
       test_xdg_shell_available: None,
+      #[cfg(test)]
+      test_open_setup_on_fallback: false,
     };
 
     // Perform two roundtrips so `wl_output`/`zxdg_output_v1` info and `wl_seat` data devices settle.
@@ -906,6 +917,7 @@ impl WaylandApp {
     match action {
       UiAction::TogglePlayPause => {
         self.playback.toggle_play_pause();
+        self.sync_speech_worker_paused();
         if self.playback.state() == PlaybackState::Playing {
           self.notify_speech_manual_jump(self.playback.current_token_idx());
         }
@@ -917,6 +929,7 @@ impl WaylandApp {
         self.pending_reanchor_token = None;
         self.playback.reset_to_top(with_countdown);
         self.notify_speech_reset();
+        self.sync_speech_worker_paused();
         self.last_tick = Instant::now();
         self.spring_settling_until = None;
         self.needs_redraw = true;
@@ -1066,6 +1079,7 @@ impl WaylandApp {
     self.pending_reanchor_token = None;
     self.playback.reset_to_top(false);
     self.notify_speech_update_script(0);
+    self.sync_speech_worker_paused();
     self.spring_settling_until = None;
     self.needs_relayout = true;
     self.needs_redraw = true;
@@ -1181,10 +1195,10 @@ impl WaylandApp {
     {
       setup.state.script_text = text;
       setup.state.script_dirty = false;
-      if let Some(msg) = status_msg {
-        setup.state.status_message = Some(msg);
-      }
       setup.needs_redraw = true;
+    }
+    if let Some(msg) = status_msg {
+      self.set_setup_status(msg);
     }
   }
 
@@ -1216,12 +1230,7 @@ impl WaylandApp {
     self.needs_redraw = true;
 
     if audio_muted_changed {
-      self
-        .mic_muted
-        .store(self.config.audio.muted, Ordering::Relaxed);
-      if let Some(cap) = &self.audio_capture {
-        cap.set_muted(self.config.audio.muted);
-      }
+      self.apply_mic_mute_state(self.config.audio.muted);
     }
 
     if cues_changed || speech_language_changed {
@@ -1250,22 +1259,13 @@ impl WaylandApp {
         self.voice_status = None;
       }
     }
-    if speech_engine_changed && !worker_restarted {
+    if worker_restarted {
+      self.speech_restart_after = None;
+    } else if speech_engine_changed {
       if self.playback.mode() == PlaybackMode::VoiceSync {
-        self.speech_worker = None;
-        if (self.audio_capture.is_none() || self.audio_consumer.is_none())
-          && let Err(err) = self.restart_audio_capture()
-        {
-          self.fallback_to_manual_wpm(format!(
-            "Voice Sync unavailable ({err}). Switched to Manual WPM."
-          ));
-        }
-        if self.audio_consumer.is_some()
-          && let Err(err) = self.spawn_speech_worker_from_current_capture()
-        {
-          self.fallback_to_manual_wpm(err);
-        }
+        self.schedule_debounced_speech_restart(Instant::now());
       } else {
+        self.speech_restart_after = None;
         let mgr = ModelManager::new(self.models_dir.clone());
         if mgr
           .resolve_voice_sync_paths(&self.config.speech.active_model)
@@ -1432,27 +1432,52 @@ impl WaylandApp {
           .contains(&self.config.speech.active_model))
   }
 
+  fn next_speech_epoch(&mut self) -> u64 {
+    self.speech_epoch = self.speech_epoch.wrapping_add(1);
+    self.speech_epoch
+  }
+
   fn notify_speech_manual_jump(&mut self, token_idx: usize) {
-    self.last_cursor_seq = self.shared_cursor.load_with_seq().0;
+    let epoch = self.next_speech_epoch();
     if let Some(worker) = &self.speech_worker {
-      worker.send(SpeechCommand::ManualJump { token_idx });
+      worker.send(SpeechCommand::ManualJump { token_idx, epoch });
     }
   }
 
   fn notify_speech_reset(&mut self) {
-    self.last_cursor_seq = self.shared_cursor.load_with_seq().0;
+    let epoch = self.next_speech_epoch();
     if let Some(worker) = &self.speech_worker {
-      worker.send(SpeechCommand::Reset);
+      worker.send(SpeechCommand::Reset { epoch });
     }
   }
 
   fn notify_speech_update_script(&mut self, anchor_token_idx: usize) {
-    self.last_cursor_seq = self.shared_cursor.load_with_seq().0;
+    let epoch = self.next_speech_epoch();
     if let Some(worker) = &self.speech_worker {
       worker.send(SpeechCommand::UpdateScript {
         doc: self.script_doc.clone(),
         anchor_token_idx,
+        epoch,
       });
+    }
+  }
+
+  fn sync_speech_worker_paused(&self) {
+    if let Some(worker) = &self.speech_worker {
+      worker.send(SpeechCommand::SetPaused(
+        self.playback.state() != PlaybackState::Playing,
+      ));
+    }
+  }
+
+  fn apply_mic_mute_state(&mut self, muted: bool) {
+    self.mic_muted.store(muted, Ordering::Relaxed);
+    if let Some(cap) = &self.audio_capture {
+      cap.set_muted(muted);
+    }
+    if muted {
+      self.playback.clear_voice_speaking();
+      self.notify_speech_manual_jump(self.playback.current_token_idx());
     }
   }
 
@@ -1488,6 +1513,7 @@ impl WaylandApp {
   }
 
   fn shutdown_voice_pipeline(&mut self) {
+    self.speech_restart_after = None;
     self.speech_worker = None;
     self.audio_capture = None;
     self.audio_consumer = None;
@@ -1524,13 +1550,15 @@ impl WaylandApp {
     .map_err(|err| format!("Voice Sync engine failed ({err}). Switched to Manual WPM."))?;
 
     self.speech_worker = Some(worker);
-    self.last_cursor_seq = self.shared_cursor.load_with_seq().0;
+    self.sync_speech_worker_paused();
+    self.notify_speech_manual_jump(self.playback.current_token_idx());
     Ok(())
   }
 
   fn set_playback_mode(&mut self, mode: PlaybackMode) {
     match mode {
       PlaybackMode::ManualWpm => {
+        self.speech_restart_after = None;
         self.speech_worker = None;
         self.playback.set_mode(PlaybackMode::ManualWpm);
         self.voice_status = None;
@@ -1550,23 +1578,28 @@ impl WaylandApp {
         self.refresh_installed_models();
         let mgr = ModelManager::new(self.models_dir.clone());
         if let Err(err) = mgr.resolve_voice_sync_paths(&self.config.speech.active_model) {
-          self.fallback_to_manual_wpm(format!(
-            "Voice Sync unavailable ({err}). Download required models to enable Voice Sync."
-          ));
+          self.fallback_to_manual_wpm_with_setup(
+            format!(
+              "Voice Sync unavailable ({err}). Download required models to enable Voice Sync."
+            ),
+            true,
+          );
           return;
         }
         if (self.audio_capture.is_none() || self.audio_consumer.is_none())
           && let Err(err) = self.restart_audio_capture()
         {
-          self.fallback_to_manual_wpm(format!(
-            "Voice Sync unavailable ({err}). Switched to Manual WPM."
-          ));
+          self.fallback_to_manual_wpm_with_setup(
+            format!("Voice Sync unavailable ({err}). Switched to Manual WPM."),
+            true,
+          );
           return;
         }
         if let Err(err) = self.spawn_speech_worker_from_current_capture() {
-          self.fallback_to_manual_wpm(err);
+          self.fallback_to_manual_wpm_with_setup(err, true);
           return;
         }
+        self.speech_restart_after = None;
         self.playback.set_mode(PlaybackMode::VoiceSync);
         self.voice_status = None;
         self.set_status_message("Voice Sync active".to_string());
@@ -1578,14 +1611,33 @@ impl WaylandApp {
   }
 
   fn fallback_to_manual_wpm(&mut self, reason: String) {
+    self.fallback_to_manual_wpm_with_setup(reason, false);
+  }
+
+  fn should_open_setup_on_voice_fallback(&self, open_setup: bool) -> bool {
+    if !open_setup || self.setup_open {
+      return false;
+    }
+    #[cfg(test)]
+    if self.test_open_setup_on_fallback {
+      return true;
+    }
+    self.wayland.is_some()
+  }
+
+  fn fallback_to_manual_wpm_with_setup(&mut self, reason: String, open_setup: bool) {
+    self.speech_restart_after = None;
     self.speech_worker = None;
     self.playback.set_mode(PlaybackMode::ManualWpm);
-    if !self.setup_open {
-      self.stop_audio_capture();
-    }
     tracing::warn!("{reason}");
     self.voice_status = Some(reason.clone());
     self.set_status_message(reason);
+    if self.should_open_setup_on_voice_fallback(open_setup) {
+      self.open_setup_window();
+    }
+    if !self.setup_open {
+      self.stop_audio_capture();
+    }
     self.needs_redraw = true;
     self.sync_setup_voice_state();
   }
@@ -1593,10 +1645,7 @@ impl WaylandApp {
   fn toggle_mic_mute(&mut self) {
     let next = !self.config.audio.muted;
     self.config.audio.muted = next;
-    self.mic_muted.store(next, Ordering::Relaxed);
-    if let Some(cap) = &self.audio_capture {
-      cap.set_muted(next);
-    }
+    self.apply_mic_mute_state(next);
     self.schedule_debounced_config_save(Instant::now());
     self.sync_setup_draft_config();
     self.sync_setup_voice_state();
@@ -1635,6 +1684,9 @@ impl WaylandApp {
     if self.active_download.is_some() {
       return;
     }
+    let Some(tx) = self.wayland.as_ref().map(|rt| rt.async_tx.clone()) else {
+      return;
+    };
     let Some(next_id) = self.download_queue.pop_front() else {
       return;
     };
@@ -1647,10 +1699,6 @@ impl WaylandApp {
     self.set_setup_status(format!("Downloading '{next_id}'…"));
     self.sync_setup_voice_state();
 
-    let Some(rt) = &self.wayland else {
-      return;
-    };
-    let tx = rt.async_tx.clone();
     let models_dir = self.models_dir.clone();
     let _ = std::thread::Builder::new()
       .name("kprompter-model-dl".to_string())
@@ -1794,6 +1842,85 @@ impl WaylandApp {
     TimeoutAction::Drop
   }
 
+  fn restart_speech_worker_for_current_config(&mut self) {
+    if self.playback.mode() != PlaybackMode::VoiceSync {
+      return;
+    }
+    self.speech_worker = None;
+    if (self.audio_capture.is_none() || self.audio_consumer.is_none())
+      && let Err(err) = self.restart_audio_capture()
+    {
+      self.fallback_to_manual_wpm(format!(
+        "Voice Sync unavailable ({err}). Switched to Manual WPM."
+      ));
+      return;
+    }
+    if self.audio_consumer.is_some()
+      && let Err(err) = self.spawn_speech_worker_from_current_capture()
+    {
+      self.fallback_to_manual_wpm(err);
+    } else {
+      self.voice_status = None;
+      self.sync_setup_voice_state();
+    }
+  }
+
+  fn schedule_debounced_speech_restart(&mut self, now: Instant) {
+    self.speech_restart_after = Some(now + SPEECH_RESTART_DEBOUNCE);
+    self.ensure_speech_restart_timer();
+  }
+
+  fn flush_speech_restart_if_pending(&mut self) {
+    if self.speech_restart_after.take().is_some() {
+      self.restart_speech_worker_for_current_config();
+    }
+  }
+
+  fn poll_debounced_speech_restart(&mut self, now: Instant) -> bool {
+    let Some(deadline) = self.speech_restart_after else {
+      return false;
+    };
+    if now < deadline {
+      return false;
+    }
+    self.flush_speech_restart_if_pending();
+    true
+  }
+
+  fn ensure_speech_restart_timer(&mut self) {
+    let Some(deadline) = self.speech_restart_after else {
+      return;
+    };
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    if rt.speech_restart_timer_armed {
+      return;
+    }
+    let timer = Timer::from_deadline(deadline);
+    if rt
+      .loop_handle
+      .insert_source(timer, |_, _, app| app.on_speech_restart_timer())
+      .is_ok()
+    {
+      rt.speech_restart_timer_armed = true;
+    }
+  }
+
+  fn on_speech_restart_timer(&mut self) -> TimeoutAction {
+    let now = Instant::now();
+    if let Some(deadline) = self.speech_restart_after {
+      if now < deadline {
+        return TimeoutAction::ToInstant(deadline);
+      }
+      self.flush_speech_restart_if_pending();
+    }
+    if let Some(rt) = &mut self.wayland {
+      rt.speech_restart_timer_armed = false;
+    }
+    TimeoutAction::Drop
+  }
+
   /// Persists the current configuration to `AppConfig::default_path()`.
   pub fn persist_config(&mut self) {
     #[cfg(test)]
@@ -1861,6 +1988,8 @@ impl WaylandApp {
       audio_consumer: None,
       shared_cursor: Arc::new(SharedCursorState::new()),
       last_cursor_seq: 0,
+      speech_epoch: 0,
+      speech_restart_after: None,
       mic_muted,
       vu_meter: Arc::new(VuMeterAtomic::new()),
       models_dir,
@@ -1877,7 +2006,14 @@ impl WaylandApp {
       test_config_path: None,
       #[cfg(test)]
       test_xdg_shell_available: None,
+      #[cfg(test)]
+      test_open_setup_on_fallback: false,
     }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn set_open_setup_on_fallback_for_test(&mut self, enabled: bool) {
+    self.test_open_setup_on_fallback = enabled;
   }
 
   #[cfg(test)]
@@ -2370,6 +2506,7 @@ impl WaylandApp {
   fn close_setup_window(&mut self) {
     self.setup_open = false;
     self.needs_redraw = true;
+    self.flush_speech_restart_if_pending();
     if self.playback.mode() == PlaybackMode::ManualWpm {
       self.stop_audio_capture();
     }
@@ -2558,17 +2695,19 @@ impl WaylandApp {
     if self.playback.mode() == PlaybackMode::VoiceSync
       && self.playback.state() == PlaybackState::Playing
     {
-      let (seq, cursor) = self.shared_cursor.load_with_seq();
+      let (cursor, seq, epoch, is_command_ack) = self.shared_cursor.load_snapshot();
       if seq != self.last_cursor_seq {
         self.last_cursor_seq = seq;
-        let reading_line_y = self.reading_line_y();
-        self.playback.apply_voice_cursor(
-          cursor,
-          &self.script_doc.tokens,
-          reading_line_y,
-          self.content_height,
-        );
-        self.mark_spring_settling();
+        if epoch >= self.speech_epoch && !is_command_ack && !self.config.audio.muted {
+          let reading_line_y = self.reading_line_y();
+          self.playback.apply_voice_cursor(
+            cursor,
+            &self.script_doc.tokens,
+            reading_line_y,
+            self.content_height,
+          );
+          self.mark_spring_settling();
+        }
       }
     }
     let was_countdown = matches!(self.playback.state(), PlaybackState::Countdown { .. });
@@ -2580,6 +2719,7 @@ impl WaylandApp {
       self.content_height,
     );
     if was_countdown && self.playback.state() == PlaybackState::Playing {
+      self.sync_speech_worker_paused();
       self.notify_speech_manual_jump(self.playback.current_token_idx());
     }
     scroll_y
@@ -2694,6 +2834,8 @@ impl WaylandApp {
       self.render_setup_window();
     }
 
+    self.poll_debounced_speech_restart(now);
+    self.ensure_speech_restart_timer();
     self.poll_debounced_config_save(now);
     self.ensure_config_save_timer();
     self.ensure_playback_timer();
@@ -2730,6 +2872,57 @@ impl WaylandApp {
       }
     }
     false
+  }
+
+  fn effective_voice_speaking(&self) -> bool {
+    self.playback.mode() == PlaybackMode::VoiceSync
+      && !self.config.audio.muted
+      && self.playback.state() == PlaybackState::Playing
+      && self.playback.is_voice_speaking()
+  }
+
+  fn build_overlay_frame_params(&self, scroll_y: f32) -> OverlayFrameParams {
+    let progress = self
+      .playback
+      .progress(&self.script_doc.tokens, self.content_height);
+    let corner_pill =
+      InputRegionState::corner_pill_rect(self.logical_size.0 as i32, self.logical_size.1 as i32);
+    let voice_active = self.playback.mode() == PlaybackMode::VoiceSync;
+    let voice_speaking = self.effective_voice_speaking();
+    OverlayFrameParams::from_config(
+      &self.config,
+      self.scale.scale_factor(),
+      scroll_y,
+      self.playback.state(),
+      progress,
+      !self.script_doc.blocks.is_empty(),
+      self.input_region.is_click_through(),
+      corner_pill,
+    )
+    .with_voice_status(voice_active, voice_speaking, self.config.audio.muted)
+  }
+
+  fn build_hud_snapshot(&self) -> HudSnapshot {
+    let voice_active = self.playback.mode() == PlaybackMode::VoiceSync;
+    let voice_speaking = self.effective_voice_speaking();
+    let wpm_display = if voice_active {
+      self.playback.effective_wpm().round().clamp(40.0, 320.0) as u16
+    } else {
+      self.playback.manual_wpm()
+    };
+    HudSnapshot {
+      is_playing: self.playback.state() == PlaybackState::Playing,
+      is_countdown: matches!(self.playback.state(), PlaybackState::Countdown { .. }),
+      wpm: wpm_display,
+      click_through: self.input_region.is_click_through(),
+      overlay_visible: self.overlay_visible,
+      setup_open: self.setup_open,
+      theme: self.config.theme,
+      playback_mode: self.playback.mode(),
+      mic_muted: self.config.audio.muted,
+      voice_speaking,
+      voice_ready: self.voice_ready(),
+    }
   }
 
   fn render_and_schedule(&mut self, allow_drag_flush: bool) {
@@ -2769,46 +2962,9 @@ impl WaylandApp {
       self.spring_settling_until = None;
     }
 
-    let progress = self
-      .playback
-      .progress(&self.script_doc.tokens, self.content_height);
-    let corner_pill =
-      InputRegionState::corner_pill_rect(self.logical_size.0 as i32, self.logical_size.1 as i32);
-    let voice_active = self.playback.mode() == PlaybackMode::VoiceSync;
-    let voice_speaking = voice_active
-      && self.playback.state() == PlaybackState::Playing
-      && self.playback.is_voice_speaking();
-    let wpm_display = if voice_active {
-      self.playback.effective_wpm().round().clamp(40.0, 320.0) as u16
-    } else {
-      self.playback.manual_wpm()
-    };
-    let params = OverlayFrameParams::from_config(
-      &self.config,
-      self.scale.scale_factor(),
-      scroll_y,
-      self.playback.state(),
-      progress,
-      !self.script_doc.blocks.is_empty(),
-      self.input_region.is_click_through(),
-      corner_pill,
-    )
-    .with_voice_status(voice_active, voice_speaking);
-
+    let params = self.build_overlay_frame_params(scroll_y);
     let show_hud = self.input_region.hud_visible();
-    let hud_snapshot = HudSnapshot {
-      is_playing: self.playback.state() == PlaybackState::Playing,
-      is_countdown: matches!(self.playback.state(), PlaybackState::Countdown { .. }),
-      wpm: wpm_display,
-      click_through: self.input_region.is_click_through(),
-      overlay_visible: self.overlay_visible,
-      setup_open: self.setup_open,
-      theme: self.config.theme,
-      playback_mode: self.playback.mode(),
-      mic_muted: self.config.audio.muted,
-      voice_speaking,
-      voice_ready: self.voice_ready(),
-    };
+    let hud_snapshot = self.build_hud_snapshot();
     let scale = self.scale.scale_factor();
 
     let Some(rt) = &mut self.wayland else {
@@ -5269,5 +5425,432 @@ mod tests {
     );
 
     let _ = std::fs::remove_dir_all(&empty_models);
+  }
+
+  #[test]
+  fn voice_sync_epoch_and_command_ack_preserve_subline_scroll_and_mute_resets_worker() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::audio::{create_audio_ring, push_samples_nonblocking};
+    use crate::playback::PlaybackMode;
+    use crate::speech::{CursorState, SpeechWorkerHandle, StreamingAsrBackend, VadBackend};
+
+    struct AlwaysSpeakingVad;
+    impl VadBackend for AlwaysSpeakingVad {
+      fn accept_chunk(&mut self, _pcm_16k: &[f32]) -> bool {
+        true
+      }
+      fn reset(&mut self) {}
+    }
+
+    struct EchoAsr(Option<String>);
+    impl StreamingAsrBackend for EchoAsr {
+      fn accept_waveform(&mut self, _sample_rate: i32, _samples: &[f32]) {}
+      fn poll_partial_text(&mut self) -> Option<String> {
+        self.0.take()
+      }
+      fn reset(&mut self) {}
+    }
+
+    let initial = "# Section One\n\nAlpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima.\n\nSecond paragraph with anchor word and more spoken tokens trailing out.\n";
+    let (mut app, _, baseline_scroll) = setup_scrolled_app_with_script(initial, true);
+    app.playback.set_mode(PlaybackMode::VoiceSync);
+    app.playback.toggle_play_pause();
+    assert_eq!(app.playback.state(), PlaybackState::Playing);
+
+    let tok = app.playback.current_token_idx();
+    let reading_line_y = app.reading_line_y();
+    // Apply an aligned cursor at epoch 0 so target_y settles on tok.y_top - reading_line_y.
+    app.shared_cursor.publish_with_epoch(
+      CursorState {
+        target_word_index: tok,
+        speaking_rate_wpm: 160.0,
+        is_speaking: true,
+        confidence: 0.9,
+        timestamp_ms: 500,
+      },
+      app.speech_epoch,
+    );
+    app.poll_and_tick_playback(0.016);
+    assert!(app.playback.is_voice_speaking());
+
+    // Sub-line manual wheel scroll (+6 px on the same token) clears speaking and bumps speech_epoch.
+    app.playback.manual_scroll_delta(
+      6.0,
+      &app.script_doc.tokens,
+      reading_line_y,
+      app.content_height,
+    );
+    let scrolled_tok = app.playback.current_token_idx();
+    let expected_subline_y = (app.script_doc.tokens[tok].y_top - reading_line_y).max(0.0) + 6.0;
+    app.notify_speech_manual_jump(scrolled_tok);
+    let jump_epoch = app.speech_epoch;
+    assert!(jump_epoch >= 1);
+    assert!(!app.playback.is_voice_speaking());
+
+    // Stale pre-jump snapshot (epoch 0) must be discarded.
+    app.shared_cursor.publish_with_epoch(
+      CursorState {
+        target_word_index: 1,
+        speaking_rate_wpm: 160.0,
+        is_speaking: true,
+        confidence: 0.9,
+        timestamp_ms: 600,
+      },
+      0,
+    );
+    app.poll_and_tick_playback(0.016);
+    assert!(!app.playback.is_voice_speaking());
+    assert_eq!(app.playback.current_token_idx(), scrolled_tok);
+
+    // Command-ack idle snapshot at jump_epoch must NOT snap the +6 px manual scroll back to y_top.
+    app.shared_cursor.publish_ack_with_epoch(
+      CursorState {
+        target_word_index: scrolled_tok,
+        speaking_rate_wpm: 160.0,
+        is_speaking: false,
+        confidence: 0.0,
+        timestamp_ms: 650,
+      },
+      jump_epoch,
+    );
+    for _ in 0..120 {
+      app.poll_and_tick_playback(1.0 / 60.0);
+    }
+    assert!(
+      (app.playback.scroll_y() - expected_subline_y).abs() < 0.75,
+      "command ack snapped sub-line scroll {} away from expected {expected_subline_y} (baseline {baseline_scroll})",
+      app.playback.scroll_y()
+    );
+
+    // Genuine speech snapshot at jump_epoch activates voice speaking cleanly.
+    let (mut prod, cons) = create_audio_ring(16_000);
+    let _vad_chunks = Arc::new(AtomicUsize::new(0));
+    let worker = SpeechWorkerHandle::spawn_with_backends(
+      cons,
+      Box::new(AlwaysSpeakingVad),
+      Box::new(EchoAsr(Some("anchor".to_string()))),
+      app.script_doc.clone(),
+      scrolled_tok,
+      Arc::clone(&app.shared_cursor),
+    );
+    app.speech_worker = Some(worker);
+    app.notify_speech_manual_jump(scrolled_tok);
+    let active_epoch = app.speech_epoch;
+
+    // Wait for ManualJump ack first, then feed speaking audio so worker publishes is_speaking=true.
+    let mut acked = false;
+    for _ in 0..100 {
+      let (_, _, ep, ack) = app.shared_cursor.load_snapshot();
+      if ep == active_epoch && ack {
+        acked = true;
+        break;
+      }
+      std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(acked);
+    assert_eq!(push_samples_nonblocking(&mut prod, &[0.2_f32; 480]), 480);
+
+    let mut worker_spoke = false;
+    for _ in 0..100 {
+      let (st, _, ep, ack) = app.shared_cursor.load_snapshot();
+      if ep == active_epoch && !ack && st.is_speaking {
+        worker_spoke = true;
+        break;
+      }
+      std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(worker_spoke);
+    app.poll_and_tick_playback(0.016);
+    assert!(app.effective_voice_speaking());
+
+    // Muting mid-utterance clears playback speaking AND sends ManualJump so SharedCursorState drops to false.
+    app.handle_ui_action(UiAction::ToggleMicMute);
+    assert!(!app.playback.is_voice_speaking());
+    assert!(!app.effective_voice_speaking());
+    let mute_epoch = app.speech_epoch;
+    let mut dropped = false;
+    for _ in 0..100 {
+      let (st, _, ep, _) = app.shared_cursor.load_snapshot();
+      if ep == mute_epoch && !st.is_speaking {
+        dropped = true;
+        break;
+      }
+      std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+      dropped,
+      "muting must reset worker and drop SharedCursorState.is_speaking"
+    );
+    app.speech_worker = None;
+  }
+
+  #[test]
+  fn mic_mute_and_pause_gate_overlay_footer_hud_and_pause_worker() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::audio::{create_audio_ring, push_samples_nonblocking};
+    use crate::playback::PlaybackMode;
+    use crate::render::overlay::format_overlay_footer_status;
+    use crate::speech::{CursorState, SpeechWorkerHandle, StreamingAsrBackend, VadBackend};
+
+    struct CountingVad(Arc<AtomicUsize>);
+    impl VadBackend for CountingVad {
+      fn accept_chunk(&mut self, _pcm_16k: &[f32]) -> bool {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        true
+      }
+      fn reset(&mut self) {}
+    }
+
+    struct CountingAsr(Arc<AtomicUsize>);
+    impl StreamingAsrBackend for CountingAsr {
+      fn accept_waveform(&mut self, _sample_rate: i32, _samples: &[f32]) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+      }
+      fn poll_partial_text(&mut self) -> Option<String> {
+        None
+      }
+      fn reset(&mut self) {}
+    }
+
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    app.load_script_text("One two three four.".to_string(), None);
+    let (mut prod, cons) = create_audio_ring(16_000);
+    let vad_calls = Arc::new(AtomicUsize::new(0));
+    let asr_calls = Arc::new(AtomicUsize::new(0));
+    app.speech_worker = Some(SpeechWorkerHandle::spawn_with_backends(
+      cons,
+      Box::new(CountingVad(Arc::clone(&vad_calls))),
+      Box::new(CountingAsr(Arc::clone(&asr_calls))),
+      app.script_doc.clone(),
+      0,
+      Arc::clone(&app.shared_cursor),
+    ));
+
+    app.playback.set_mode(PlaybackMode::VoiceSync);
+    app.playback.toggle_play_pause();
+    app.sync_speech_worker_paused();
+    app.shared_cursor.publish_with_epoch(
+      CursorState {
+        target_word_index: 1,
+        speaking_rate_wpm: 150.0,
+        is_speaking: true,
+        confidence: 0.9,
+        timestamp_ms: 100,
+      },
+      app.speech_epoch,
+    );
+    app.poll_and_tick_playback(0.016);
+    assert!(app.effective_voice_speaking());
+    let live_params = app.build_overlay_frame_params(0.0);
+    assert!(live_params.voice_speaking);
+    assert!(app.build_hud_snapshot().voice_speaking);
+    assert!(format_overlay_footer_status(&live_params).starts_with("Voice (Live)"));
+
+    // Setup mute (UpdateConfig) clears voice_speaking immediately and formats Voice (Muted).
+    let mut muted_cfg = app.config().clone();
+    muted_cfg.audio.muted = true;
+    app.handle_ui_action(UiAction::UpdateConfig(muted_cfg));
+    assert!(!app.effective_voice_speaking());
+    let muted_params = app.build_overlay_frame_params(0.0);
+    assert!(!muted_params.voice_speaking);
+    assert!(!app.build_hud_snapshot().voice_speaking);
+    assert!(format_overlay_footer_status(&muted_params).starts_with("Voice (Muted)"));
+
+    // Unmute, re-activate speaking, then pause via TogglePlayPause: worker pauses ASR while draining.
+    let mut unmuted_cfg = app.config().clone();
+    unmuted_cfg.audio.muted = false;
+    app.handle_ui_action(UiAction::UpdateConfig(unmuted_cfg));
+    app.shared_cursor.publish_with_epoch(
+      CursorState {
+        target_word_index: 2,
+        speaking_rate_wpm: 150.0,
+        is_speaking: true,
+        confidence: 0.9,
+        timestamp_ms: 200,
+      },
+      app.speech_epoch,
+    );
+    app.poll_and_tick_playback(0.016);
+    assert!(app.effective_voice_speaking());
+
+    app.handle_ui_action(UiAction::TogglePlayPause);
+    assert_eq!(app.playback.state(), PlaybackState::Paused);
+    assert!(!app.effective_voice_speaking());
+    let paused_params = app.build_overlay_frame_params(0.0);
+    assert!(!paused_params.voice_speaking);
+    assert!(format_overlay_footer_status(&paused_params).starts_with("Voice (Paused)"));
+
+    let mut pause_acked = false;
+    for _ in 0..100 {
+      let (st, _, _, ack) = app.shared_cursor.load_snapshot();
+      if ack && !st.is_speaking {
+        pause_acked = true;
+        break;
+      }
+      std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(pause_acked);
+
+    let vad_before = vad_calls.load(Ordering::Relaxed);
+    let asr_before = asr_calls.load(Ordering::Relaxed);
+    assert_eq!(push_samples_nonblocking(&mut prod, &[0.2_f32; 480]), 480);
+    std::thread::sleep(Duration::from_millis(35));
+    assert_eq!(vad_calls.load(Ordering::Relaxed), vad_before);
+    assert_eq!(asr_calls.load(Ordering::Relaxed), asr_before);
+
+    // Resuming Playing unpauses worker so post-resume audio feeds VAD/ASR again.
+    app.handle_ui_action(UiAction::TogglePlayPause);
+    assert_eq!(app.playback.state(), PlaybackState::Playing);
+    let resume_epoch = app.speech_epoch;
+    let mut resume_acked = false;
+    for _ in 0..100 {
+      let (_, _, ep, ack) = app.shared_cursor.load_snapshot();
+      if ep == resume_epoch && ack {
+        resume_acked = true;
+        break;
+      }
+      std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(resume_acked);
+
+    assert_eq!(push_samples_nonblocking(&mut prod, &[0.2_f32; 480]), 480);
+    let mut resumed = false;
+    for _ in 0..100 {
+      if vad_calls.load(Ordering::Relaxed) > vad_before
+        && asr_calls.load(Ordering::Relaxed) > asr_before
+      {
+        resumed = true;
+        break;
+      }
+      std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(resumed);
+    app.speech_worker = None;
+  }
+
+  #[test]
+  fn voice_fallback_opens_setup_when_wayland_active_and_not_already_open() {
+    use crate::playback::PlaybackMode;
+
+    let unique = format!(
+      "kprompter-test-fallback-setup-{}-{:?}",
+      std::process::id(),
+      std::thread::current().id()
+    );
+    let empty_models = std::env::temp_dir().join(unique);
+    let _ = std::fs::remove_dir_all(&empty_models);
+
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    app.set_models_dir_for_test(empty_models.clone());
+    app.set_open_setup_on_fallback_for_test(true);
+    assert!(!app.is_setup_open());
+
+    app.handle_ui_action(UiAction::SetPlaybackMode(PlaybackMode::VoiceSync));
+    assert_eq!(app.playback().mode(), PlaybackMode::ManualWpm);
+    assert!(app.is_setup_open());
+    assert!(app.voice_status().is_some());
+
+    let _ = std::fs::remove_dir_all(&empty_models);
+  }
+
+  #[test]
+  fn apply_script_edit_persists_status_across_setup_voice_sync() {
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    app.set_status_message("Old status".to_string());
+
+    app.handle_ui_action(UiAction::ApplyScriptEdit {
+      text: "Updated script without file.".to_string(),
+      save_to_disk: true,
+    });
+    assert_eq!(
+      app.status_message(),
+      Some("No backing file; applied to active buffer")
+    );
+    app.sync_setup_voice_state();
+    assert_eq!(
+      app.status_message(),
+      Some("No backing file; applied to active buffer")
+    );
+
+    let unique = format!(
+      "kprompter-test-edit-{}-{:?}.md",
+      std::process::id(),
+      std::thread::current().id()
+    );
+    let path = std::env::temp_dir().join(unique);
+    app.script_path = Some(path.clone());
+    app.handle_ui_action(UiAction::ApplyScriptEdit {
+      text: "Saved script text.".to_string(),
+      save_to_disk: true,
+    });
+    assert_eq!(
+      app.status_message(),
+      Some(format!("Saved {}", path.display()).as_str())
+    );
+    assert_eq!(
+      std::fs::read_to_string(&path).unwrap(),
+      "Saved script text."
+    );
+    let _ = std::fs::remove_file(&path);
+  }
+
+  #[test]
+  fn debounced_speech_restart_defers_slider_drags_and_flushes_on_deadline_or_close() {
+    use crate::playback::PlaybackMode;
+
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    app.playback.set_mode(PlaybackMode::VoiceSync);
+
+    let mut cfg1 = app.config().clone();
+    cfg1.speech.vad_silence_ms = 600;
+    app.handle_ui_action(UiAction::UpdateConfig(cfg1));
+    let d1 = app
+      .speech_restart_after
+      .expect("slider drag must schedule debounced speech restart");
+    assert!(!app.poll_debounced_speech_restart(d1 - Duration::from_millis(20)));
+    assert_eq!(app.playback().mode(), PlaybackMode::VoiceSync);
+
+    let mut cfg2 = app.config().clone();
+    cfg2.speech.asr_threads = 2;
+    app.handle_ui_action(UiAction::UpdateConfig(cfg2));
+    let d2 = app
+      .speech_restart_after
+      .expect("second engine edit must keep restart debounced");
+    assert!(d2 >= d1);
+
+    // Unrelated visual config edit must not cancel armed speech restart.
+    let mut cfg3 = app.config().clone();
+    cfg3.background_opacity = 0.72;
+    app.handle_ui_action(UiAction::UpdateConfig(cfg3));
+    assert!(app.speech_restart_after.is_some());
+
+    // Flushing at deadline runs restart (and falls back cleanly when models/audio unavailable).
+    assert!(app.poll_debounced_speech_restart(d2));
+    assert_eq!(app.speech_restart_after, None);
+    assert_eq!(app.playback().mode(), PlaybackMode::ManualWpm);
+
+    // CloseSetup flushes pending speech restart immediately.
+    app.playback.set_mode(PlaybackMode::VoiceSync);
+    app.handle_ui_action(UiAction::OpenSetup);
+    let mut cfg4 = app.config().clone();
+    cfg4.speech.hotwords_enabled = false;
+    app.handle_ui_action(UiAction::UpdateConfig(cfg4));
+    assert!(app.speech_restart_after.is_some());
+    app.handle_ui_action(UiAction::CloseSetup);
+    assert_eq!(app.speech_restart_after, None);
+    assert_eq!(app.playback().mode(), PlaybackMode::ManualWpm);
+  }
+
+  #[test]
+  fn download_queue_does_not_pop_when_wayland_runtime_is_absent() {
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    app.handle_ui_action(UiAction::DownloadModel("silero-vad".to_string()));
+    assert!(app.active_download.is_none());
+    assert_eq!(
+      app.download_queue.iter().cloned().collect::<Vec<_>>(),
+      vec!["silero-vad".to_string()]
+    );
   }
 }

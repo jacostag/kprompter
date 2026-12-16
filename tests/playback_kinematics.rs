@@ -388,3 +388,92 @@ fn voice_sync_manual_scroll_and_reset_do_not_drift_back_to_stale_anchor() {
   assert_eq!(ctrl.scroll_y(), 0.0);
   assert!(!ctrl.is_voice_speaking());
 }
+
+#[test]
+fn clear_voice_speaking_and_manual_controls_clear_speaking_without_snapping() {
+  let tokens = sample_tokens(200);
+  let mut ctrl = PlaybackController::new(140, false, 0);
+  ctrl.set_mode(PlaybackMode::VoiceSync);
+  ctrl.toggle_play_pause();
+
+  ctrl.apply_voice_cursor(
+    CursorState {
+      target_word_index: 20, // line y_top = 192, anchor_y = 112
+      speaking_rate_wpm: 160.0,
+      is_speaking: true,
+      confidence: 0.9,
+      timestamp_ms: 1000,
+    },
+    &tokens,
+    80.0,
+    1920.0,
+  );
+  assert!(ctrl.is_voice_speaking());
+
+  // Sub-line manual scroll delta clears voice_is_speaking and preserves the +6px target offset.
+  ctrl.manual_scroll_delta(6.0, &tokens, 80.0, 1920.0);
+  assert!(!ctrl.is_voice_speaking());
+  assert_eq!(ctrl.current_token_idx(), 20);
+  for _ in 0..120 {
+    ctrl.tick(1.0 / 60.0, &tokens, 80.0, 1920.0);
+  }
+  assert!(
+    (ctrl.scroll_y() - 118.0).abs() < 0.5,
+    "expected sub-line manual scroll offset 118.0, got {}",
+    ctrl.scroll_y()
+  );
+
+  // clear_voice_speaking drops active speaking state without disturbing scroll_y or token index.
+  ctrl.apply_voice_cursor(
+    CursorState {
+      target_word_index: 20,
+      speaking_rate_wpm: 160.0,
+      is_speaking: true,
+      confidence: 0.9,
+      timestamp_ms: 1200,
+    },
+    &tokens,
+    80.0,
+    1920.0,
+  );
+  assert!(ctrl.is_voice_speaking());
+  let before_y = ctrl.scroll_y();
+  let before_tok = ctrl.current_token_idx();
+  ctrl.clear_voice_speaking();
+  assert!(!ctrl.is_voice_speaking());
+  assert_eq!(ctrl.scroll_y(), before_y);
+  assert_eq!(ctrl.current_token_idx(), before_tok);
+
+  // set_target_token and pausing via toggle_play_pause also clear voice_is_speaking.
+  ctrl.apply_voice_cursor(
+    CursorState {
+      target_word_index: 20,
+      speaking_rate_wpm: 160.0,
+      is_speaking: true,
+      confidence: 0.9,
+      timestamp_ms: 1400,
+    },
+    &tokens,
+    80.0,
+    1920.0,
+  );
+  ctrl.set_target_token(25, &tokens, 80.0);
+  assert!(!ctrl.is_voice_speaking());
+
+  ctrl.apply_voice_cursor(
+    CursorState {
+      target_word_index: 25,
+      speaking_rate_wpm: 160.0,
+      is_speaking: true,
+      confidence: 0.9,
+      timestamp_ms: 1600,
+    },
+    &tokens,
+    80.0,
+    1920.0,
+  );
+  assert!(ctrl.is_voice_speaking());
+  ctrl.toggle_play_pause();
+  assert_eq!(ctrl.state(), PlaybackState::Paused);
+  assert!(!ctrl.is_voice_speaking());
+}

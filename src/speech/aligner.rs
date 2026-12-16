@@ -383,7 +383,7 @@ impl ScriptConstrainedAligner {
     let push_start = if lcp == prev_len {
       // Exact cumulative extension (or identical duplicate when cur_len == prev_len).
       lcp
-    } else if prev_len >= 3
+    } else if prev_len >= 2
       && cur_len >= prev_len
       && lcp == prev_len - 1
       && !self.tail_buffer.is_empty()
@@ -944,4 +944,26 @@ fn normalized_levenshtein_sim(
 
   let dist = prev[len_b];
   1.0 - (dist as f32 / max_len as f32)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::script::parse_markdown;
+
+  #[test]
+  fn two_word_partial_revision_replaces_tail_without_duplicating_prefix() {
+    let doc = parse_markdown("Hello world today.", false);
+    let mut aligner = ScriptConstrainedAligner::new(&doc, AlignerConfig::default());
+
+    let _ = aligner.ingest_partial_words(&["hello".to_string(), "wor".to_string()], 200);
+    let _ = aligner.ingest_partial_words(&["hello".to_string(), "world".to_string()], 400);
+
+    let tail_words: Vec<&str> = aligner
+      .tail_buffer
+      .iter()
+      .map(|k| k.norm.as_str())
+      .collect();
+    assert_eq!(tail_words, vec!["hello", "world"]);
+  }
 }

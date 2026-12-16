@@ -153,6 +153,24 @@ pub fn format_progress_eta(stats: ProgressStats) -> String {
   format!("{pct}% \u{2022} ~{mins}:{secs:02} left")
 }
 
+/// Formats the bottom-right overlay footer status text (Voice Sync state + completion/ETA).
+pub fn format_overlay_footer_status(params: &OverlayFrameParams) -> String {
+  let eta_text = format_progress_eta(params.progress);
+  if !params.voice_sync_active {
+    return eta_text;
+  }
+  let prefix = if params.mic_muted {
+    "Voice (Muted)"
+  } else if params.playback_state == PlaybackState::Paused {
+    "Voice (Paused)"
+  } else if params.playback_state == PlaybackState::Playing && params.voice_speaking {
+    "Voice (Live)"
+  } else {
+    "Voice"
+  };
+  format!("{prefix} \u{2022} {eta_text}")
+}
+
 /// Shapes `doc` into a temporary [`Buffer`], populates `token.y_top`/`token.y_bottom`, and returns total `content_height`.
 pub fn shape_document_layout(
   font_system: &mut FontSystem,
@@ -464,6 +482,7 @@ pub struct OverlayFrameParams {
   pub corner_pill: RectI32,
   pub voice_sync_active: bool,
   pub voice_speaking: bool,
+  pub mic_muted: bool,
 }
 
 impl OverlayFrameParams {
@@ -496,13 +515,15 @@ impl OverlayFrameParams {
       corner_pill,
       voice_sync_active: false,
       voice_speaking: false,
+      mic_muted: false,
     }
   }
 
-  /// Attaches live Voice Sync active/speaking indicators for the overlay status readout.
-  pub fn with_voice_status(mut self, active: bool, speaking: bool) -> Self {
+  /// Attaches live Voice Sync active/speaking/muted indicators for the overlay status readout.
+  pub fn with_voice_status(mut self, active: bool, speaking: bool, mic_muted: bool) -> Self {
     self.voice_sync_active = active;
-    self.voice_speaking = speaking;
+    self.voice_speaking = speaking && !mic_muted && self.playback_state == PlaybackState::Playing;
+    self.mic_muted = mic_muted;
     self
   }
 }
@@ -957,17 +978,7 @@ impl OverlayRenderer {
       self.prepare_empty_prompt(wrap_w, palette.muted_rgba);
     }
     if show_eta {
-      let eta_text = format_progress_eta(params.progress);
-      let status_text = if params.voice_sync_active {
-        let prefix = if params.voice_speaking {
-          "Voice (Live)"
-        } else {
-          "Voice"
-        };
-        format!("{prefix} \u{2022} {eta_text}")
-      } else {
-        eta_text
-      };
+      let status_text = format_overlay_footer_status(&params);
       self.prepare_progress_text(wrap_w, palette.muted_rgba, &status_text);
     }
     let countdown_size = (logical_h * 0.36).clamp(44.0, 96.0);
@@ -1344,6 +1355,104 @@ mod tests {
       total_spoken_words: 100,
     };
     assert_eq!(format_progress_eta(stats), "42% \u{2022} ~2:15 left");
+  }
+
+  #[test]
+  fn overlay_footer_distinguishes_voice_live_paused_muted_and_idle_states() {
+    let cfg = AppConfig::default();
+    let stats = ProgressStats {
+      fraction: 0.25,
+      remaining_seconds: 90,
+      current_word_idx: 25,
+      total_spoken_words: 100,
+    };
+    let pill = RectI32 {
+      x: 0,
+      y: 0,
+      width: 28,
+      height: 20,
+    };
+
+    let manual = OverlayFrameParams::from_config(
+      &cfg,
+      1.0,
+      0.0,
+      PlaybackState::Playing,
+      stats,
+      true,
+      false,
+      pill,
+    );
+    assert_eq!(
+      format_overlay_footer_status(&manual),
+      "25% \u{2022} ~1:30 left"
+    );
+
+    let live = OverlayFrameParams::from_config(
+      &cfg,
+      1.0,
+      0.0,
+      PlaybackState::Playing,
+      stats,
+      true,
+      false,
+      pill,
+    )
+    .with_voice_status(true, true, false);
+    assert_eq!(
+      format_overlay_footer_status(&live),
+      "Voice (Live) \u{2022} 25% \u{2022} ~1:30 left"
+    );
+
+    let idle = OverlayFrameParams::from_config(
+      &cfg,
+      1.0,
+      0.0,
+      PlaybackState::Playing,
+      stats,
+      true,
+      false,
+      pill,
+    )
+    .with_voice_status(true, false, false);
+    assert_eq!(
+      format_overlay_footer_status(&idle),
+      "Voice \u{2022} 25% \u{2022} ~1:30 left"
+    );
+
+    let paused = OverlayFrameParams::from_config(
+      &cfg,
+      1.0,
+      0.0,
+      PlaybackState::Paused,
+      stats,
+      true,
+      false,
+      pill,
+    )
+    .with_voice_status(true, true, false);
+    assert!(!paused.voice_speaking);
+    assert_eq!(
+      format_overlay_footer_status(&paused),
+      "Voice (Paused) \u{2022} 25% \u{2022} ~1:30 left"
+    );
+
+    let muted = OverlayFrameParams::from_config(
+      &cfg,
+      1.0,
+      0.0,
+      PlaybackState::Playing,
+      stats,
+      true,
+      false,
+      pill,
+    )
+    .with_voice_status(true, true, true);
+    assert!(!muted.voice_speaking);
+    assert_eq!(
+      format_overlay_footer_status(&muted),
+      "Voice (Muted) \u{2022} 25% \u{2022} ~1:30 left"
+    );
   }
 
   #[test]
