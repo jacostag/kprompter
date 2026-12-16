@@ -14,6 +14,7 @@ pub use setup::{
 
 /// Semantic UI commands emitted by the overlay HUD, Settings window, and system tray.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum UiAction {
   TogglePlayPause,
   SetPlaying(bool),
@@ -1086,5 +1087,75 @@ mod tests {
     // Pause transitions cleanly to paused.
     app.handle_ui_action(UiAction::SetPlaying(false));
     assert_eq!(app.playback().state(), PlaybackState::Paused);
+  }
+
+  #[test]
+  fn settings_text_color_wpm_10_compact_resize_and_status_auto_dismiss() {
+    use std::time::{Duration, Instant};
+
+    use crate::render::overlay::theme_palette_with_text_color;
+
+    // 1. Custom text_color overrides theme palette and roundtrips in TOML + config diff.
+    let base = AppConfig::default();
+    let mut custom = base.clone();
+    custom.text_color = Some([0xFF, 0xD1, 0x66]);
+    assert!(super::setup::config_meaningfully_changed(&base, &custom));
+    let encoded = toml::to_string_pretty(&custom).unwrap();
+    let decoded = AppConfig::load_from_str(&encoded);
+    assert_eq!(decoded.config.text_color, Some([0xFF, 0xD1, 0x66]));
+
+    let palette =
+      theme_palette_with_text_color(ThemePreset::DarkTranslucent, 0.78, custom.text_color);
+    assert_eq!(palette.text_rgba, [0xFF, 0xD1, 0x66, 0xFF]);
+
+    // 2. Settings renders Text Color controls, WPM (±10), compact Kirigami nav (< 660px), and auto-dismisses expired status banners.
+    let ctx = egui::Context::default();
+    let mut state = SetupUiState::from_app(&custom, "# Script".to_string(), None);
+    state.active_section = super::SettingsSection::Appearance;
+    state.status_message = Some("Voice Sync active".to_string());
+    state.status_message_expires_at = Some(Instant::now() - Duration::from_millis(10));
+
+    let compact_input = egui::RawInput {
+      screen_rect: Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(520.0, 560.0),
+      )),
+      ..Default::default()
+    };
+    let mut actions = Vec::new();
+    let out = ctx.run_pass(compact_input.clone(), |egui_ctx| {
+      actions = draw_setup_ui(egui_ctx, &mut state, &[]);
+    });
+    assert!(actions.is_empty());
+    assert_eq!(state.status_message, None);
+    let (items, _) = collect_shapes_info(out);
+    let texts: String = items
+      .iter()
+      .map(|(t, _)| t.as_str())
+      .collect::<Vec<_>>()
+      .join(" | ");
+    assert!(
+      texts.contains("Text Color:") && texts.contains("Theme Default"),
+      "expected text color picker & reset in Appearance: {texts}"
+    );
+    assert!(
+      !texts.contains("Voice Sync active"),
+      "expired status banner must not render: {texts}"
+    );
+
+    state.active_section = super::SettingsSection::Playback;
+    let pb_out = ctx.run_pass(compact_input, |egui_ctx| {
+      actions = draw_setup_ui(egui_ctx, &mut state, &[]);
+    });
+    let (pb_items, _) = collect_shapes_info(pb_out);
+    let pb_texts: String = pb_items
+      .iter()
+      .map(|(t, _)| t.as_str())
+      .collect::<Vec<_>>()
+      .join(" | ");
+    assert!(
+      pb_texts.contains("Adjust Manual WPM (±10)"),
+      "expected WPM (±10) shortcut label in Playback: {pb_texts}"
+    );
   }
 }

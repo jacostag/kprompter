@@ -43,6 +43,19 @@ pub struct ThemePalette {
   pub border_rgba: [f32; 4],
 }
 
+/// Computes theme colors and premultiplied background RGBA for `preset`, `opacity`, and optional custom `text_color`.
+pub fn theme_palette_with_text_color(
+  preset: ThemePreset,
+  opacity: f32,
+  text_color: Option<[u8; 3]>,
+) -> ThemePalette {
+  let mut palette = theme_palette(preset, opacity);
+  if let Some([r, g, b]) = text_color {
+    palette.text_rgba = [r, g, b, 0xFF];
+  }
+  palette
+}
+
 /// Computes theme colors and premultiplied background RGBA for `preset` and `opacity` (`0.0..=1.0`).
 pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
   let alpha = if opacity.is_finite() {
@@ -249,7 +262,7 @@ fn shape_document_into_buffer(
     return 0.0;
   }
 
-  let palette = theme_palette(cfg.theme, cfg.background_opacity);
+  let palette = theme_palette_with_text_color(cfg.theme, cfg.background_opacity, cfg.text_color);
   let mut rich_spans: Vec<(String, Attrs<'_>)> = Vec::new();
 
   // Leading spacer keeps line 0 clear of the top 10% fade zone at scroll_y = 0.0
@@ -489,6 +502,7 @@ fn sanitized_line_height(mult: f32) -> f32 {
 #[derive(Debug, Clone, Copy)]
 pub struct OverlayFrameParams {
   pub theme: ThemePreset,
+  pub text_color: Option<[u8; 3]>,
   pub background_opacity: f32,
   pub reading_line_ratio: f32,
   pub padding_x: f32,
@@ -525,6 +539,7 @@ impl OverlayFrameParams {
   ) -> Self {
     Self {
       theme: cfg.theme,
+      text_color: cfg.text_color,
       background_opacity: cfg.background_opacity,
       reading_line_ratio: cfg.reading_line_ratio,
       padding_x: cfg.font.padding_x,
@@ -1008,7 +1023,7 @@ impl OverlayRenderer {
     } else {
       params.background_opacity
     };
-    let palette = theme_palette(params.theme, scrim_opacity);
+    let palette = theme_palette_with_text_color(params.theme, scrim_opacity, params.text_color);
     let convert = |c: [f32; 4]| -> [f32; 4] {
       if self.is_srgb {
         premul_srgb_to_linear(c)

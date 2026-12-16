@@ -83,9 +83,9 @@ impl ksni::Tray for KprompterTray {
 
   fn tool_tip(&self) -> ksni::ToolTip {
     let description = match (self.snapshot.overlay_visible, self.snapshot.click_through) {
-      (true, true) => "Overlay visible (Click-Through)",
-      (true, false) => "Overlay visible",
-      (false, _) => "Overlay hidden",
+      (true, true) => "Overlay visible (Click-Through) — Middle-click for Settings",
+      (true, false) => "Overlay visible — Middle-click for Settings",
+      (false, _) => "Overlay hidden — Middle-click for Settings",
     };
     ksni::ToolTip {
       title: TRAY_TITLE.to_string(),
@@ -97,6 +97,12 @@ impl ksni::Tray for KprompterTray {
   fn activate(&mut self, _x: i32, _y: i32) {
     if let Err(err) = self.tx.send(UiAction::ToggleOverlayVisible) {
       tracing::warn!("failed to dispatch tray activate action: {err}");
+    }
+  }
+
+  fn secondary_activate(&mut self, _x: i32, _y: i32) {
+    if let Err(err) = self.tx.send(UiAction::OpenSetup) {
+      tracing::warn!("failed to dispatch tray secondary_activate action: {err}");
     }
   }
 
@@ -605,10 +611,16 @@ mod tests {
     assert_eq!(tray.category(), ksni::Category::ApplicationStatus);
     assert_eq!(tray.status(), ksni::Status::Active);
     assert!(!tray.icon_pixmap().is_empty());
-    assert_eq!(tray.tool_tip().description, "Overlay visible");
+    assert_eq!(
+      tray.tool_tip().description,
+      "Overlay visible — Middle-click for Settings"
+    );
 
     tray.activate(12, 34);
     assert_eq!(rx.try_recv().ok(), Some(UiAction::ToggleOverlayVisible));
+
+    tray.secondary_activate(12, 34);
+    assert_eq!(rx.try_recv().ok(), Some(UiAction::OpenSetup));
 
     let menu = tray.menu();
     assert_eq!(menu.len(), 8);
@@ -679,7 +691,10 @@ mod tests {
       click_through: true,
       webcam_active: true,
     };
-    assert_eq!(tray.tool_tip().description, "Overlay hidden");
+    assert_eq!(
+      tray.tool_tip().description,
+      "Overlay hidden — Middle-click for Settings"
+    );
     let updated_menu = tray.menu();
     match &updated_menu[0] {
       MenuItem::Standard(item) => assert_eq!(item.label, "Show Overlay"),

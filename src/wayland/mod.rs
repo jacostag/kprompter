@@ -99,8 +99,9 @@ const APP_TITLE: &str = "Kprompter";
 const SETUP_TITLE: &str = "Kprompter Settings";
 const SETUP_DEFAULT_WIDTH: u32 = 840;
 const SETUP_DEFAULT_HEIGHT: u32 = 620;
-const SETUP_MIN_WIDTH: u32 = 620;
-const SETUP_MIN_HEIGHT: u32 = 460;
+const SETUP_MIN_WIDTH: u32 = 440;
+const SETUP_MIN_HEIGHT: u32 = 380;
+const STATUS_MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
 const CAMERA_TITLE: &str = "Kprompter Camera";
 const CAMERA_DEFAULT_WIDTH: u32 = 640;
 const CAMERA_DEFAULT_HEIGHT: u32 = 360;
@@ -528,6 +529,7 @@ pub struct WaylandApp {
   download_queue: VecDeque<String>,
   voice_status: Option<String>,
   last_status_message: Option<String>,
+  status_message_expires_at: Option<Instant>,
   // Webcam capture pipeline & status.
   video_frame_slot: Arc<VideoFrameSlot>,
   video_capture: Option<VideoCaptureHandle>,
@@ -760,6 +762,7 @@ impl WaylandApp {
       download_queue: VecDeque::new(),
       voice_status: None,
       last_status_message: None,
+      status_message_expires_at: None,
       video_frame_slot,
       video_capture: None,
       webcam_start_generation: 0,
@@ -1501,6 +1504,7 @@ impl WaylandApp {
     let cues_changed = new_cfg.blockquotes_are_cues != self.config.blockquotes_are_cues;
     let font_changed = new_cfg.font != self.config.font;
     let theme_changed = new_cfg.theme != self.config.theme;
+    let text_color_changed = new_cfg.text_color != self.config.text_color;
     let audio_source_changed = new_cfg.audio.source_node != self.config.audio.source_node;
     let audio_muted_changed = new_cfg.audio.muted != self.config.audio.muted;
     let speech_language_changed = new_cfg.speech.language != self.config.speech.language;
@@ -1541,7 +1545,7 @@ impl WaylandApp {
 
     if cues_changed || speech_language_changed {
       self.replace_script_preserving_anchor(self.raw_script_text.clone());
-    } else if font_changed || theme_changed || webcam_layout_changed {
+    } else if font_changed || theme_changed || text_color_changed || webcam_layout_changed {
       self.needs_relayout = true;
     }
 
@@ -1661,6 +1665,7 @@ impl WaylandApp {
       setup.state.dbus_available = self.dbus_available;
       if let Some(msg) = &self.last_status_message {
         setup.state.status_message = Some(msg.clone());
+        setup.state.status_message_expires_at = self.status_message_expires_at;
       }
       setup.needs_redraw = true;
     }
@@ -1827,13 +1832,17 @@ impl WaylandApp {
   }
 
   fn set_status_message(&mut self, msg: String) {
+    let expires_at = Instant::now() + STATUS_MESSAGE_TIMEOUT;
     self.last_status_message = Some(msg.clone());
+    self.status_message_expires_at = Some(expires_at);
     if let Some(rt) = &mut self.wayland
       && let Some(setup) = &mut rt.setup_window
     {
       setup.state.status_message = Some(msg);
+      setup.state.status_message_expires_at = Some(expires_at);
       setup.needs_redraw = true;
     }
+    self.ensure_playback_timer();
   }
 
   fn clear_status_message_if_starts_with(&mut self, prefix: &str) {
@@ -1843,6 +1852,7 @@ impl WaylandApp {
       .is_some_and(|m| m.starts_with(prefix))
     {
       self.last_status_message = None;
+      self.status_message_expires_at = None;
     }
     if let Some(rt) = &mut self.wayland
       && let Some(setup) = &mut rt.setup_window
@@ -1853,8 +1863,34 @@ impl WaylandApp {
         .is_some_and(|m| m.starts_with(prefix))
     {
       setup.state.status_message = None;
+      setup.state.status_message_expires_at = None;
       setup.needs_redraw = true;
     }
+  }
+
+  fn poll_status_message_expiry(&mut self, now: Instant) -> bool {
+    let mut cleared = false;
+    if self
+      .status_message_expires_at
+      .is_some_and(|deadline| now >= deadline)
+    {
+      self.last_status_message = None;
+      self.status_message_expires_at = None;
+      cleared = true;
+    }
+    if let Some(rt) = &mut self.wayland
+      && let Some(setup) = &mut rt.setup_window
+      && setup
+        .state
+        .status_message_expires_at
+        .is_some_and(|deadline| now >= deadline)
+    {
+      setup.state.status_message = None;
+      setup.state.status_message_expires_at = None;
+      setup.needs_redraw = true;
+      cleared = true;
+    }
+    cleared
   }
 
   fn set_setup_status(&mut self, msg: String) {
@@ -2720,6 +2756,7 @@ impl WaylandApp {
       download_queue: VecDeque::new(),
       voice_status: None,
       last_status_message: None,
+      status_message_expires_at: None,
       video_frame_slot: Arc::new(VideoFrameSlot::new()),
       video_capture: None,
       webcam_start_generation: 0,
@@ -3247,7 +3284,15 @@ impl WaylandApp {
       ui_state.webcam_status = self.webcam_status.clone();
       ui_state.shortcuts_status = self.shortcuts_status.clone();
       ui_state.dbus_available = self.dbus_available;
+      if self
+        .status_message_expires_at
+        .is_some_and(|deadline| Instant::now() >= deadline)
+      {
+        self.last_status_message = None;
+        self.status_message_expires_at = None;
+      }
       ui_state.status_message = self.last_status_message.clone();
+      ui_state.status_message_expires_at = self.status_message_expires_at;
 
       rt.setup_window = Some(SetupWindow {
         gpu_surface: Some(gpu_surface),
@@ -3556,6 +3601,7 @@ impl WaylandApp {
   fn needs_event_timer(&self) -> bool {
     self.is_animating()
       || (self.setup_open && self.audio_capture.is_some())
+      || self.status_message_expires_at.is_some()
       || (((self.overlay_visible
         && matches!(
           self.config.webcam.mode,
@@ -3566,10 +3612,9 @@ impl WaylandApp {
       || self.wayland.as_ref().is_some_and(|rt| {
         rt.render_retry_after.is_some()
           || rt.resize_awaiting_configure
-          || rt
-            .setup_window
-            .as_ref()
-            .is_some_and(|s| s.render_retry_after.is_some())
+          || rt.setup_window.as_ref().is_some_and(|s| {
+            s.render_retry_after.is_some() || s.state.status_message_expires_at.is_some()
+          })
           || rt
             .camera_window
             .as_ref()
@@ -3643,14 +3688,15 @@ impl WaylandApp {
   }
 
   fn on_playback_timer(&mut self) -> TimeoutAction {
-    if !self.needs_event_timer() {
+    let now = Instant::now();
+    let status_cleared = self.poll_status_message_expiry(now);
+    if !status_cleared && !self.needs_event_timer() {
       if let Some(rt) = &mut self.wayland {
         rt.playback_timer_armed = false;
       }
       return TimeoutAction::Drop;
     }
 
-    let now = Instant::now();
     if self.setup_open
       && self.audio_capture.is_some()
       && let Some(rt) = &mut self.wayland
@@ -3743,6 +3789,7 @@ impl WaylandApp {
 
   fn post_dispatch(&mut self) {
     let now = Instant::now();
+    self.poll_status_message_expiry(now);
     let closed_resolution = {
       #[cfg(test)]
       {
@@ -4266,6 +4313,7 @@ impl WaylandApp {
     for action in actions {
       self.handle_ui_action(action);
     }
+    self.ensure_playback_timer();
   }
 
   fn apply_setup_scale_and_size(&mut self, logical_w: u32, logical_h: u32) {
@@ -5323,7 +5371,7 @@ impl WindowHandler for WaylandApp {
       .and_then(|rt| rt.setup_window.as_ref())
       .is_some_and(|s| &s.window == window);
     if matches_setup {
-      let (w, h) = {
+      let (w, h, was_configured, size_changed) = {
         let setup = self
           .wayland
           .as_ref()
@@ -5332,26 +5380,37 @@ impl WindowHandler for WaylandApp {
         let w = configure
           .new_size
           .0
-          .map_or(setup.logical_size.0, |v| v.get().max(1));
+          .map_or(setup.logical_size.0, |v| v.get().max(SETUP_MIN_WIDTH));
         let h = configure
           .new_size
           .1
-          .map_or(setup.logical_size.1, |v| v.get().max(1));
-        (w, h)
+          .map_or(setup.logical_size.1, |v| v.get().max(SETUP_MIN_HEIGHT));
+        (
+          w,
+          h,
+          setup.configured,
+          w != setup.logical_size.0 || h != setup.logical_size.1,
+        )
       };
 
-      window.set_window_geometry(0, 0, w, h);
-      self.apply_setup_scale_and_size(w, h);
+      if !was_configured || size_changed {
+        window.set_window_geometry(0, 0, w, h);
+        self.apply_setup_scale_and_size(w, h);
+      }
 
       if let Some(rt) = &mut self.wayland
         && let Some(setup) = &mut rt.setup_window
       {
         setup.configured = true;
-        setup.frame_pending = false;
-        setup.render_retry_after = None;
-        setup.needs_redraw = true;
+        if !was_configured || size_changed {
+          setup.frame_pending = false;
+          setup.render_retry_after = None;
+          setup.needs_redraw = true;
+        }
       }
-      self.render_setup_window();
+      if !was_configured {
+        self.render_setup_window();
+      }
       return;
     }
 
@@ -7454,5 +7513,33 @@ mod tests {
     app.handle_ui_action(UiAction::UpdateConfig(off_cfg));
     assert_eq!(app.webcam_status(), None);
     assert_eq!(app.status_message(), None);
+  }
+
+  #[test]
+  fn status_banner_auto_dismisses_after_five_seconds_and_text_color_triggers_relayout() {
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    app.needs_relayout = false;
+
+    // Text color change triggers relayout cleanly.
+    let mut cfg = app.config().clone();
+    cfg.text_color = Some([0xA7, 0xF3, 0xD0]);
+    app.handle_ui_action(UiAction::UpdateConfig(cfg));
+    assert!(app.needs_relayout);
+    assert_eq!(app.config().text_color, Some([0xA7, 0xF3, 0xD0]));
+
+    // Status message stays visible before 5s and clears once the 5s deadline passes.
+    app.set_status_message("Voice Sync active".to_string());
+    assert_eq!(app.status_message(), Some("Voice Sync active"));
+    let deadline = app
+      .status_message_expires_at
+      .expect("status banner must arm 5s expiry");
+    assert!(app.needs_event_timer());
+
+    assert!(!app.poll_status_message_expiry(deadline - Duration::from_millis(50)));
+    assert_eq!(app.status_message(), Some("Voice Sync active"));
+
+    assert!(app.poll_status_message_expiry(deadline + Duration::from_millis(1)));
+    assert_eq!(app.status_message(), None);
+    assert_eq!(app.status_message_expires_at, None);
   }
 }
