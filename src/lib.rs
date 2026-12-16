@@ -7,4 +7,5 @@ pub mod script;
 pub mod speech;
 pub mod tray;
 pub mod ui;
+pub mod video;
 pub mod wayland;
