@@ -1,0 +1,479 @@
+name: Release Linux Packages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release-packages
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test & Derive Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Derive version from Cargo.toml
+        id: meta
+        run: |
+          VERSION="$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: failed to read version from Cargo.toml" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Detected Kprompter version: ${VERSION}"
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang cmake pkg-config \
+            libpipewire-0.3-dev libclang-dev libwayland-dev libxkbcommon-dev libvulkan-dev
+
+      - name: Ensure Rust toolchain is up to date
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+
+      - name: Format, Clippy & Test
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+
+  build-tarball:
+    name: Release Tarball (x86_64)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang cmake pkg-config file binutils \
+            libpipewire-0.3-dev libclang-dev libwayland-dev libxkbcommon-dev libvulkan-dev
+
+      - name: Ensure Rust toolchain is up to date
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+
+      - name: Build stripped Release binary (no debug info)
+        run: cargo build --release --locked
+
+      - name: Verify stripped Release binary
+        run: |
+          BIN="target/release/kprompter"
+          FILE_OUT="$(file "$BIN")"
+          echo "$FILE_OUT"
+          echo "$FILE_OUT" | grep -q "stripped"
+          if echo "$FILE_OUT" | grep -q "not stripped"; then
+            echo "ERROR: release binary is not stripped" >&2
+            exit 1
+          fi
+          if readelf -S "$BIN" | grep -Eq '\.debug_|\.symtab'; then
+            echo "ERROR: release binary contains debug or symbol sections" >&2
+            exit 1
+          fi
+
+      - name: Package portable tar.gz with install/uninstall scripts
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
+        run: |
+          PKG_DIR="kprompter-${VERSION}-linux-x86_64"
+          mkdir -p "${PKG_DIR}/bin" "${PKG_DIR}/share/applications" "${PKG_DIR}/share/icons"
+          install -Dm755 target/release/kprompter "${PKG_DIR}/bin/kprompter"
+          install -Dm644 assets/org.kprompter.Kprompter.desktop "${PKG_DIR}/share/applications/org.kprompter.Kprompter.desktop"
+          cp -r assets/icons/hicolor "${PKG_DIR}/share/icons/"
+          install -Dm644 LICENSE "${PKG_DIR}/LICENSE"
+
+          cat > "${PKG_DIR}/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          PREFIX="${PREFIX:-$HOME/.local}"
+          SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          install -Dm755 "${SCRIPT_DIR}/bin/kprompter" "${PREFIX}/bin/kprompter"
+          install -Dm644 "${SCRIPT_DIR}/share/applications/org.kprompter.Kprompter.desktop" "${PREFIX}/share/applications/org.kprompter.Kprompter.desktop"
+          mkdir -p "${PREFIX}/share/icons"
+          cp -r "${SCRIPT_DIR}/share/icons/hicolor" "${PREFIX}/share/icons/"
+          gtk-update-icon-cache -f "${PREFIX}/share/icons/hicolor" 2>/dev/null || true
+          kbuildsycoca6 2>/dev/null || true
+          echo "Installed Kprompter into ${PREFIX}"
+          EOF
+          sed -i 's/^          //' "${PKG_DIR}/install.sh"
+          chmod +x "${PKG_DIR}/install.sh"
+
+          cat > "${PKG_DIR}/uninstall.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          PREFIX="${PREFIX:-$HOME/.local}"
+          rm -f "${PREFIX}/bin/kprompter"
+          rm -f "${PREFIX}/share/applications/org.kprompter.Kprompter.desktop"
+          rm -f "${PREFIX}/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg"
+          rm -f "${PREFIX}/share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png"
+          rm -f "${PREFIX}/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png"
+          rm -f "${PREFIX}/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png"
+          gtk-update-icon-cache -f "${PREFIX}/share/icons/hicolor" 2>/dev/null || true
+          kbuildsycoca6 2>/dev/null || true
+          echo "Removed Kprompter from ${PREFIX}"
+          EOF
+          sed -i 's/^          //' "${PKG_DIR}/uninstall.sh"
+          chmod +x "${PKG_DIR}/uninstall.sh"
+
+          mkdir -p out
+          tar -czf "out/kprompter-${VERSION}-linux-x86_64.tar.gz" "${PKG_DIR}"
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-tarball
+          path: out/*.tar.gz
+
+  package-deb:
+    name: Debian / Ubuntu (.deb)
+    needs: [test, build-tarball]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: pkg-tarball
+          path: dist
+
+      - name: Build and verify .deb package
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
+        run: |
+          tar -xf "dist/kprompter-${VERSION}-linux-x86_64.tar.gz"
+          SRC="kprompter-${VERSION}-linux-x86_64"
+          ROOT="deb-root"
+          mkdir -p "${ROOT}/DEBIAN" "${ROOT}/usr/bin" "${ROOT}/usr/share/applications" "${ROOT}/usr/share/icons" "${ROOT}/usr/share/doc/kprompter"
+          install -Dm755 "${SRC}/bin/kprompter" "${ROOT}/usr/bin/kprompter"
+          install -Dm644 "${SRC}/share/applications/org.kprompter.Kprompter.desktop" "${ROOT}/usr/share/applications/org.kprompter.Kprompter.desktop"
+          cp -r "${SRC}/share/icons/hicolor" "${ROOT}/usr/share/icons/"
+          install -Dm644 "${SRC}/LICENSE" "${ROOT}/usr/share/doc/kprompter/copyright"
+
+          FILE_OUT="$(file "${ROOT}/usr/bin/kprompter")"
+          echo "$FILE_OUT" | grep -q "stripped"
+          ! echo "$FILE_OUT" | grep -q "not stripped"
+          ! readelf -S "${ROOT}/usr/bin/kprompter" | grep -Eq '\.debug_|\.symtab'
+
+          cat > "${ROOT}/DEBIAN/control" <<EOF
+          Package: kprompter
+          Version: ${VERSION}
+          Section: video
+          Priority: optional
+          Architecture: amd64
+          Maintainer: jacostag <5092159+jacostag@users.noreply.github.com>
+          Depends: libc6, libstdc++6, libgcc-s1, libpipewire-0.3-0t64 | libpipewire-0.3-0, libxkbcommon0, libwayland-client0, libvulkan1
+          Description: Native Wayland voice-synced teleprompter overlay
+           Fast, lightweight native Wayland teleprompter for podcast and video
+           recording with offline voice sync, OBS-safe PipeWire webcam preview,
+           and KDE Plasma 6 integration.
+          EOF
+          sed -i 's/^          //' "${ROOT}/DEBIAN/control"
+
+          mkdir -p out
+          dpkg-deb --build --root-owner-group "${ROOT}" "out/kprompter_${VERSION}_amd64.deb"
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-deb
+          path: out/*.deb
+
+  package-rpm:
+    name: Fedora (.rpm)
+    needs: [test, build-tarball]
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+      - name: Download release tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: pkg-tarball
+          path: dist
+
+      - name: Install rpm-build tools
+        run: dnf install -y rpm-build file binutils
+
+      - name: Build and verify .rpm package
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
+        run: |
+          tar -xf "dist/kprompter-${VERSION}-linux-x86_64.tar.gz"
+          SRC="$(pwd)/kprompter-${VERSION}-linux-x86_64"
+
+          FILE_OUT="$(file "${SRC}/bin/kprompter")"
+          echo "$FILE_OUT" | grep -q "stripped"
+          ! echo "$FILE_OUT" | grep -q "not stripped"
+          ! readelf -S "${SRC}/bin/kprompter" | grep -Eq '\.debug_|\.symtab'
+
+          mkdir -p /root/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cat > /root/rpmbuild/SPECS/kprompter.spec <<EOF
+          %global debug_package %{nil}
+
+          Name:           kprompter
+          Version:        ${VERSION}
+          Release:        1%{?dist}
+          Summary:        Native Wayland voice-synced teleprompter overlay
+          License:        MIT
+          URL:            https://github.com/jacostag/kprompter
+          Requires:       pipewire-libs, libxkbcommon, libwayland-client, vulkan-loader
+
+          %description
+          Fast, lightweight native Wayland teleprompter for podcast and video recording
+          with offline voice sync, OBS-safe PipeWire webcam preview, and KDE Plasma 6 integration.
+
+          %install
+          install -Dm755 "${SRC}/bin/kprompter" %{buildroot}/usr/bin/kprompter
+          install -Dm644 "${SRC}/share/applications/org.kprompter.Kprompter.desktop" %{buildroot}/usr/share/applications/org.kprompter.Kprompter.desktop
+          install -Dm644 "${SRC}/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg
+          install -Dm644 "${SRC}/share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png" %{buildroot}/usr/share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png
+          install -Dm644 "${SRC}/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png" %{buildroot}/usr/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png
+          install -Dm644 "${SRC}/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png" %{buildroot}/usr/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png
+          install -Dm644 "${SRC}/LICENSE" %{buildroot}/usr/share/licenses/kprompter/LICENSE
+
+          %files
+          %license /usr/share/licenses/kprompter/LICENSE
+          /usr/bin/kprompter
+          /usr/share/applications/org.kprompter.Kprompter.desktop
+          /usr/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg
+          /usr/share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png
+          /usr/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png
+          /usr/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png
+          EOF
+          sed -i 's/^          //' /root/rpmbuild/SPECS/kprompter.spec
+
+          rpmbuild -bb /root/rpmbuild/SPECS/kprompter.spec
+          mkdir -p out
+          cp /root/rpmbuild/RPMS/x86_64/kprompter-*.rpm out/
+
+      - name: Upload .rpm artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-rpm
+          path: out/*.rpm
+
+  package-arch-bin:
+    name: Arch Linux -bin (.pkg.tar.zst)
+    needs: [test, build-tarball]
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Download release tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: pkg-tarball
+          path: dist
+
+      - name: Install Arch packaging tools
+        run: |
+          pacman -Syu --noconfirm --needed base-devel file binutils
+          useradd -m builder
+
+      - name: Build and verify Arch -bin package
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
+        run: |
+          mkdir -p /tmp/arch-bin
+          cp "dist/kprompter-${VERSION}-linux-x86_64.tar.gz" /tmp/arch-bin/
+
+          cat > /tmp/arch-bin/PKGBUILD <<EOF
+          # Maintainer: jacostag <5092159+jacostag@users.noreply.github.com>
+          pkgname=kprompter-bin
+          pkgver=${VERSION}
+          pkgrel=1
+          pkgdesc="Native Wayland voice-synced teleprompter overlay (prebuilt release binary)"
+          arch=('x86_64')
+          url="https://github.com/jacostag/kprompter"
+          license=('MIT')
+          depends=('pipewire' 'libxkbcommon' 'wayland' 'vulkan-icd-loader')
+          provides=('kprompter')
+          conflicts=('kprompter')
+          options=('!debug' 'strip')
+          source=("kprompter-${VERSION}-linux-x86_64.tar.gz")
+          sha256sums=('SKIP')
+
+          package() {
+            cd "\${srcdir}/kprompter-\${pkgver}-linux-x86_64"
+            install -Dm755 bin/kprompter "\${pkgdir}/usr/bin/kprompter"
+            install -Dm644 share/applications/org.kprompter.Kprompter.desktop "\${pkgdir}/usr/share/applications/org.kprompter.Kprompter.desktop"
+            install -Dm644 share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg "\${pkgdir}/usr/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg"
+            install -Dm644 share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png "\${pkgdir}/usr/share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png"
+            install -Dm644 share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png "\${pkgdir}/usr/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png"
+            install -Dm644 share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png "\${pkgdir}/usr/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png"
+            install -Dm644 LICENSE "\${pkgdir}/usr/share/licenses/\${pkgname}/LICENSE"
+          }
+          EOF
+          sed -i 's/^          //' /tmp/arch-bin/PKGBUILD
+          chown -R builder:builder /tmp/arch-bin
+
+          su - builder -c "cd /tmp/arch-bin && makepkg -f -d --noconfirm"
+
+          FILE_OUT="$(file /tmp/arch-bin/pkg/kprompter-bin/usr/bin/kprompter)"
+          echo "$FILE_OUT" | grep -q "stripped"
+          ! echo "$FILE_OUT" | grep -q "not stripped"
+          ! readelf -S /tmp/arch-bin/pkg/kprompter-bin/usr/bin/kprompter | grep -Eq '\.debug_|\.symtab'
+
+          mkdir -p out
+          cp /tmp/arch-bin/kprompter-bin-*.pkg.tar.zst out/
+
+      - name: Upload Arch -bin artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-arch-bin
+          path: out/*.pkg.tar.zst
+
+  package-arch-source:
+    name: Arch Linux Source (.pkg.tar.zst)
+    needs: test
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel rust clang cmake pkgconf file binutils \
+            pipewire wayland libxkbcommon vulkan-icd-loader
+          useradd -m builder
+
+      - name: Build and verify Arch source package
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
+        run: |
+          mkdir -p /tmp/arch-src/src/kprompter
+          cp -a Cargo.toml Cargo.lock LICENSE src assets /tmp/arch-src/src/kprompter/
+
+          cat > /tmp/arch-src/PKGBUILD <<EOF
+          # Maintainer: jacostag <5092159+jacostag@users.noreply.github.com>
+          pkgname=kprompter
+          pkgver=${VERSION}
+          pkgrel=1
+          pkgdesc="Native Wayland voice-synced teleprompter overlay"
+          arch=('x86_64')
+          url="https://github.com/jacostag/kprompter"
+          license=('MIT')
+          depends=('pipewire' 'libxkbcommon' 'wayland' 'vulkan-icd-loader')
+          makedepends=('rust' 'clang' 'cmake' 'pkgconf')
+          options=('!debug' 'strip')
+
+          build() {
+            cd "\${srcdir}/kprompter"
+            cargo build --release --locked
+          }
+
+          package() {
+            cd "\${srcdir}/kprompter"
+            install -Dm755 target/release/kprompter "\${pkgdir}/usr/bin/kprompter"
+            install -Dm644 assets/org.kprompter.Kprompter.desktop "\${pkgdir}/usr/share/applications/org.kprompter.Kprompter.desktop"
+            install -Dm644 assets/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg "\${pkgdir}/usr/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg"
+            install -Dm644 assets/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png "\${pkgdir}/usr/share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png"
+            install -Dm644 assets/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png "\${pkgdir}/usr/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png"
+            install -Dm644 assets/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png "\${pkgdir}/usr/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png"
+            install -Dm644 LICENSE "\${pkgdir}/usr/share/licenses/\${pkgname}/LICENSE"
+          }
+          EOF
+          sed -i 's/^          //' /tmp/arch-src/PKGBUILD
+          chown -R builder:builder /tmp/arch-src
+
+          su - builder -c "cd /tmp/arch-src && makepkg -f -e --noconfirm"
+
+          FILE_OUT="$(file /tmp/arch-src/pkg/kprompter/usr/bin/kprompter)"
+          echo "$FILE_OUT" | grep -q "stripped"
+          ! echo "$FILE_OUT" | grep -q "not stripped"
+          ! readelf -S /tmp/arch-src/pkg/kprompter/usr/bin/kprompter | grep -Eq '\.debug_|\.symtab'
+
+          mkdir -p out
+          cp /tmp/arch-src/kprompter-*.pkg.tar.zst out/
+
+      - name: Upload Arch source artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-arch-source
+          path: out/*.pkg.tar.zst
+
+  release:
+    name: Publish GitHub Release
+    needs: [test, build-tarball, package-deb, package-rpm, package-arch-bin, package-arch-source]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.test.outputs.version }}
+    steps:
+      - name: Checkout CHANGELOG.md
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: CHANGELOG.md
+
+      - name: Download all release packages
+        uses: actions/download-artifact@v8
+        with:
+          path: release-packages
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-packages
+          sha256sum * > /tmp/SHA256SUMS.txt
+          mv /tmp/SHA256SUMS.txt SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Extract plain-English release notes from CHANGELOG.md
+        run: |
+          TAG="v${VERSION}"
+          awk -v tag="[${TAG}]" '
+            $0 ~ "^## " && index($0, tag) > 0 { found=1; next }
+            /^## / && found { exit }
+            found { print }
+          ' CHANGELOG.md > /tmp/release-notes.md
+          if [ ! -s /tmp/release-notes.md ]; then
+            echo "Kprompter ${TAG} Linux release packages." > /tmp/release-notes.md
+          fi
+          cat /tmp/release-notes.md
+
+      - name: Publish single versioned Latest GitHub Release
+        run: |
+          TAG="v${VERSION}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            EXISTING="$(gh release view "${TAG}" --json assets --jq '.assets[].name')"
+            for asset in $EXISTING; do
+              if [ ! -f "release-packages/${asset}" ]; then
+                echo "Pruning stale asset: ${asset}"
+                gh release delete-asset "${TAG}" "${asset}" --yes
+              fi
+            done
+            gh release upload "${TAG}" release-packages/* --clobber
+            gh release edit "${TAG}" \
+              --title "Kprompter ${TAG}" \
+              --notes-file /tmp/release-notes.md \
+              --draft=false \
+              --prerelease=false \
+              --latest
+          else
+            gh release create "${TAG}" release-packages/* \
+              --target "${GITHUB_SHA}" \
+              --title "Kprompter ${TAG}" \
+              --notes-file /tmp/release-notes.md \
+              --latest
+          fi
