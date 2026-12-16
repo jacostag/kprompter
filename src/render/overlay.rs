@@ -462,6 +462,8 @@ pub struct OverlayFrameParams {
   pub has_script: bool,
   pub click_through: bool,
   pub corner_pill: RectI32,
+  pub voice_sync_active: bool,
+  pub voice_speaking: bool,
 }
 
 impl OverlayFrameParams {
@@ -492,7 +494,16 @@ impl OverlayFrameParams {
       has_script,
       click_through,
       corner_pill,
+      voice_sync_active: false,
+      voice_speaking: false,
     }
+  }
+
+  /// Attaches live Voice Sync active/speaking indicators for the overlay status readout.
+  pub fn with_voice_status(mut self, active: bool, speaking: bool) -> Self {
+    self.voice_sync_active = active;
+    self.voice_speaking = speaking;
+    self
   }
 }
 
@@ -947,7 +958,17 @@ impl OverlayRenderer {
     }
     if show_eta {
       let eta_text = format_progress_eta(params.progress);
-      self.prepare_progress_text(wrap_w, palette.muted_rgba, &eta_text);
+      let status_text = if params.voice_sync_active {
+        let prefix = if params.voice_speaking {
+          "Voice (Live)"
+        } else {
+          "Voice"
+        };
+        format!("{prefix} \u{2022} {eta_text}")
+      } else {
+        eta_text
+      };
+      self.prepare_progress_text(wrap_w, palette.muted_rgba, &status_text);
     }
     let countdown_size = (logical_h * 0.36).clamp(44.0, 96.0);
     if let Some(digit) = countdown_digit {

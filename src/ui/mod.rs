@@ -2,6 +2,7 @@ pub mod hud;
 pub mod setup;
 
 use crate::config::{AppConfig, ThemePreset};
+use crate::playback::PlaybackMode;
 
 pub use hud::{HUD_BAR_HEIGHT, draw_overlay_hud};
 pub use setup::{
@@ -24,6 +25,12 @@ pub enum UiAction {
   PasteFromClipboard,
   ApplyScriptEdit { text: String, save_to_disk: bool },
   UpdateConfig(AppConfig),
+  SetPlaybackMode(PlaybackMode),
+  ToggleMicMute,
+  RefreshAudioDevices,
+  DownloadModel(String),
+  VerifyModel(String),
+  RemoveModel(String),
 }
 
 /// Read-only runtime snapshot passed to [`draw_overlay_hud`].
@@ -36,6 +43,10 @@ pub struct HudSnapshot {
   pub overlay_visible: bool,
   pub setup_open: bool,
   pub theme: ThemePreset,
+  pub playback_mode: PlaybackMode,
+  pub mic_muted: bool,
+  pub voice_speaking: bool,
+  pub voice_ready: bool,
 }
 
 #[cfg(test)]
@@ -43,7 +54,7 @@ mod tests {
   use std::path::PathBuf;
 
   use crate::config::{AppConfig, ShellMode, ThemePreset};
-  use crate::playback::PlaybackState;
+  use crate::playback::{PlaybackMode, PlaybackState};
   use crate::wayland::{OutputInfo, WaylandApp};
 
   use super::hud::draw_overlay_hud;
@@ -107,6 +118,10 @@ mod tests {
       overlay_visible: true,
       setup_open: false,
       theme: ThemePreset::DarkTranslucent,
+      playback_mode: PlaybackMode::ManualWpm,
+      mic_muted: false,
+      voice_speaking: false,
+      voice_ready: false,
     };
     let (out_a, actions_a) = run_hud_frame(&ctx, &interactive, Vec::new());
     assert!(actions_a.is_empty());
@@ -189,6 +204,10 @@ mod tests {
       overlay_visible: true,
       setup_open: true,
       theme: ThemePreset::ChromaGreen,
+      playback_mode: PlaybackMode::ManualWpm,
+      mic_muted: false,
+      voice_speaking: false,
+      voice_ready: false,
     };
     let (out_b, actions_b) = run_hud_frame(&ctx, &click_through, Vec::new());
     assert!(actions_b.is_empty());
@@ -417,6 +436,10 @@ mod tests {
         overlay_visible: true,
         setup_open,
         theme: ThemePreset::DarkTranslucent,
+        playback_mode: PlaybackMode::ManualWpm,
+        mic_muted: false,
+        voice_speaking: false,
+        voice_ready: false,
       };
       let (out, _) = run_hud_frame(ctx, &snapshot, Vec::new());
       let (text_items, _) = collect_shapes_info(out);
@@ -456,5 +479,382 @@ mod tests {
     let ctx = egui::Context::default();
     assert_eq!(click_setup(&ctx, false), vec![UiAction::OpenSetup]);
     assert_eq!(click_setup(&ctx, true), vec![UiAction::CloseSetup]);
+  }
+
+  #[test]
+  fn draw_overlay_hud_renders_voice_toggle_mic_mute_and_speaking_indicator_within_44px() {
+    use crate::playback::PlaybackMode;
+
+    let ctx = egui::Context::default();
+    let manual_snap = HudSnapshot {
+      is_playing: false,
+      is_countdown: false,
+      wpm: 140,
+      click_through: false,
+      overlay_visible: true,
+      setup_open: false,
+      theme: ThemePreset::DarkTranslucent,
+      playback_mode: PlaybackMode::ManualWpm,
+      mic_muted: false,
+      voice_speaking: false,
+      voice_ready: false,
+    };
+    let (out_m, _) = run_hud_frame(&ctx, &manual_snap, Vec::new());
+    let (items_m, rect_m) = collect_shapes_info(out_m);
+    assert!(
+      rect_m.max.y <= 44.0,
+      "HUD bar height {} must stay <= 44px",
+      rect_m.max.y
+    );
+    let mode_center = items_m
+      .iter()
+      .find(|(t, _)| t == "Manual")
+      .map(|(_, r)| r.center())
+      .expect("Manual mode toggle button must exist");
+    let (p_out, _) = run_hud_frame(
+      &ctx,
+      &manual_snap,
+      vec![
+        egui::Event::PointerMoved(mode_center),
+        egui::Event::PointerButton {
+          pos: mode_center,
+          button: egui::PointerButton::Primary,
+          pressed: true,
+          modifiers: egui::Modifiers::NONE,
+        },
+      ],
+    );
+    p_out.drop_without_applying_deltas();
+    let (r_out, mode_actions) = run_hud_frame(
+      &ctx,
+      &manual_snap,
+      vec![egui::Event::PointerButton {
+        pos: mode_center,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+      }],
+    );
+    r_out.drop_without_applying_deltas();
+    assert_eq!(
+      mode_actions,
+      vec![UiAction::SetPlaybackMode(PlaybackMode::VoiceSync)]
+    );
+
+    let voice_snap = HudSnapshot {
+      is_playing: true,
+      is_countdown: false,
+      wpm: 162,
+      click_through: false,
+      overlay_visible: true,
+      setup_open: false,
+      theme: ThemePreset::DarkTranslucent,
+      playback_mode: PlaybackMode::VoiceSync,
+      mic_muted: false,
+      voice_speaking: true,
+      voice_ready: true,
+    };
+    let (out_v, _) = run_hud_frame(&ctx, &voice_snap, Vec::new());
+    let (items_v, rect_v) = collect_shapes_info(out_v);
+    assert!(
+      rect_v.max.y <= 44.0,
+      "HUD bar height {} in VoiceSync must stay <= 44px",
+      rect_v.max.y
+    );
+    let texts_v: String = items_v
+      .iter()
+      .map(|(t, _)| t.as_str())
+      .collect::<Vec<_>>()
+      .join(" | ");
+    assert!(
+      texts_v.contains("Voice"),
+      "expected Voice toggle: {texts_v}"
+    );
+    assert!(texts_v.contains("Mic"), "expected Mic button: {texts_v}");
+
+    let mic_center = items_v
+      .iter()
+      .find(|(t, _)| t == "Mic")
+      .map(|(_, r)| r.center())
+      .expect("Mic button rect must exist");
+    let (pm_out, _) = run_hud_frame(
+      &ctx,
+      &voice_snap,
+      vec![
+        egui::Event::PointerMoved(mic_center),
+        egui::Event::PointerButton {
+          pos: mic_center,
+          button: egui::PointerButton::Primary,
+          pressed: true,
+          modifiers: egui::Modifiers::NONE,
+        },
+      ],
+    );
+    pm_out.drop_without_applying_deltas();
+    let (rm_out, mic_actions) = run_hud_frame(
+      &ctx,
+      &voice_snap,
+      vec![egui::Event::PointerButton {
+        pos: mic_center,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+      }],
+    );
+    rm_out.drop_without_applying_deltas();
+    assert_eq!(mic_actions, vec![UiAction::ToggleMicMute]);
+
+    // Muted state displays "Muted" and clicking "Voice" returns to ManualWpm.
+    let muted_snap = HudSnapshot {
+      mic_muted: true,
+      voice_speaking: false,
+      ..voice_snap
+    };
+    let (out_muted, _) = run_hud_frame(&ctx, &muted_snap, Vec::new());
+    let (items_muted, rect_muted) = collect_shapes_info(out_muted);
+    assert!(rect_muted.max.y <= 44.0);
+    let voice_center = items_muted
+      .iter()
+      .find(|(t, _)| t == "Voice")
+      .map(|(_, r)| r.center())
+      .expect("Voice button rect must exist");
+    assert!(
+      items_muted.iter().any(|(t, _)| t == "Muted"),
+      "expected Muted label when mic_muted=true"
+    );
+    let (pv_out, _) = run_hud_frame(
+      &ctx,
+      &muted_snap,
+      vec![
+        egui::Event::PointerMoved(voice_center),
+        egui::Event::PointerButton {
+          pos: voice_center,
+          button: egui::PointerButton::Primary,
+          pressed: true,
+          modifiers: egui::Modifiers::NONE,
+        },
+      ],
+    );
+    pv_out.drop_without_applying_deltas();
+    let (rv_out, voice_actions) = run_hud_frame(
+      &ctx,
+      &muted_snap,
+      vec![egui::Event::PointerButton {
+        pos: voice_center,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+      }],
+    );
+    rv_out.drop_without_applying_deltas();
+    assert_eq!(
+      voice_actions,
+      vec![UiAction::SetPlaybackMode(PlaybackMode::ManualWpm)]
+    );
+  }
+
+  #[test]
+  fn draw_setup_ui_renders_audio_vu_and_model_manager_controls() {
+    use std::collections::HashSet;
+
+    use crate::audio::{AudioDeviceInfo, VuLevels};
+    use crate::config::SpeechLanguage;
+    use crate::playback::PlaybackMode;
+    use crate::speech::{DownloadProgress, DownloadStage};
+
+    let ctx = egui::Context::default();
+    let mut state = SetupUiState::from_app(
+      &AppConfig::default(),
+      "# Episode\n\nTesting voice sync setup.".to_string(),
+      None,
+    );
+    state.playback_mode = PlaybackMode::ManualWpm;
+    state.audio_sources = vec![
+      AudioDeviceInfo {
+        node_name: "alsa_input.usb-mic".to_string(),
+        description: "USB Studio Microphone".to_string(),
+        is_default: true,
+      },
+      AudioDeviceInfo {
+        node_name: "alsa_input.built-in".to_string(),
+        description: "Built-in Audio".to_string(),
+        is_default: false,
+      },
+    ];
+    state.vu_levels = VuLevels {
+      rms: 0.14,
+      peak: 0.42,
+    };
+    state.installed_models = HashSet::from(["silero-vad".to_string()]);
+    state.active_download = Some(DownloadProgress {
+      model_id: "zipformer-en-int8".to_string(),
+      downloaded_bytes: 35 * 1024 * 1024,
+      total_bytes: Some(70 * 1024 * 1024),
+      stage: DownloadStage::Downloading,
+    });
+    state.voice_status = Some("Voice Sync requires downloading 'zipformer-en-int8'.".to_string());
+
+    let mut actions = Vec::new();
+    let input = egui::RawInput {
+      screen_rect: Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(640.0, 1400.0),
+      )),
+      ..Default::default()
+    };
+    let output = ctx.run_pass(input.clone(), |egui_ctx| {
+      actions = draw_setup_ui(egui_ctx, &mut state, &[]);
+    });
+    assert!(actions.is_empty());
+
+    let (text_items, _) = collect_shapes_info(output);
+    let texts: String = text_items
+      .iter()
+      .map(|(t, _)| t.as_str())
+      .collect::<Vec<_>>()
+      .join(" | ");
+    assert!(
+      texts.contains("Audio (PipeWire)"),
+      "expected Audio section in: {texts}"
+    );
+    assert!(
+      texts.contains("Microphone"),
+      "expected Microphone selector in: {texts}"
+    );
+    assert!(
+      texts.contains("Refresh"),
+      "expected Refresh button in: {texts}"
+    );
+    assert!(
+      texts.contains("Voice Sync & ASR Models"),
+      "expected Voice Sync section in: {texts}"
+    );
+    assert!(
+      texts.contains("ASR Language"),
+      "expected ASR Language selector in: {texts}"
+    );
+    assert!(
+      texts.contains("Silero VAD"),
+      "expected silero-vad in model list: {texts}"
+    );
+    assert!(
+      texts.contains("Streaming Zipformer English"),
+      "expected English Zipformer in model list: {texts}"
+    );
+    assert!(
+      texts.contains("35.0 / 70.0 MB"),
+      "expected download MB readout in: {texts}"
+    );
+
+    // Clicking Refresh emits UiAction::RefreshAudioDevices.
+    let refresh_center = text_items
+      .iter()
+      .find(|(t, _)| t == "Refresh")
+      .map(|(_, rect)| rect.center())
+      .expect("Refresh button rect must exist");
+    ctx
+      .run_pass(
+        egui::RawInput {
+          events: vec![
+            egui::Event::PointerMoved(refresh_center),
+            egui::Event::PointerButton {
+              pos: refresh_center,
+              button: egui::PointerButton::Primary,
+              pressed: true,
+              modifiers: egui::Modifiers::NONE,
+            },
+          ],
+          ..input.clone()
+        },
+        |egui_ctx| {
+          actions = draw_setup_ui(egui_ctx, &mut state, &[]);
+        },
+      )
+      .drop_without_applying_deltas();
+    ctx
+      .run_pass(
+        egui::RawInput {
+          events: vec![egui::Event::PointerButton {
+            pos: refresh_center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+          }],
+          ..input.clone()
+        },
+        |egui_ctx| {
+          actions = draw_setup_ui(egui_ctx, &mut state, &[]);
+        },
+      )
+      .drop_without_applying_deltas();
+    assert_eq!(actions, vec![UiAction::RefreshAudioDevices]);
+
+    // When no download is active, clicking the banner "Download Model" emits DownloadModel for missing active model.
+    state.active_download = None;
+    let out_idle = ctx.run_pass(input.clone(), |egui_ctx| {
+      actions = draw_setup_ui(egui_ctx, &mut state, &[]);
+    });
+    let (idle_items, _) = collect_shapes_info(out_idle);
+    let dl_center = idle_items
+      .iter()
+      .find(|(t, _)| t == "Download Model")
+      .map(|(_, r)| r.center())
+      .expect("Download Model banner button must exist when active model is missing");
+    ctx
+      .run_pass(
+        egui::RawInput {
+          events: vec![
+            egui::Event::PointerMoved(dl_center),
+            egui::Event::PointerButton {
+              pos: dl_center,
+              button: egui::PointerButton::Primary,
+              pressed: true,
+              modifiers: egui::Modifiers::NONE,
+            },
+          ],
+          ..input.clone()
+        },
+        |egui_ctx| {
+          actions = draw_setup_ui(egui_ctx, &mut state, &[]);
+        },
+      )
+      .drop_without_applying_deltas();
+    ctx
+      .run_pass(
+        egui::RawInput {
+          events: vec![egui::Event::PointerButton {
+            pos: dl_center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+          }],
+          ..input
+        },
+        |egui_ctx| {
+          actions = draw_setup_ui(egui_ctx, &mut state, &[]);
+        },
+      )
+      .drop_without_applying_deltas();
+    assert_eq!(
+      actions,
+      vec![UiAction::DownloadModel("zipformer-en-int8".to_string())]
+    );
+
+    // Audio & Speech config diffs trigger UpdateConfig.
+    let base = AppConfig::default();
+    let mut audio_changed = base.clone();
+    audio_changed.audio.muted = true;
+    assert!(super::setup::config_meaningfully_changed(
+      &base,
+      &audio_changed
+    ));
+
+    let mut speech_changed = base.clone();
+    speech_changed.speech.language = SpeechLanguage::Spanish;
+    speech_changed.speech.asr_threads = 4;
+    assert!(super::setup::config_meaningfully_changed(
+      &base,
+      &speech_changed
+    ));
   }
 }

@@ -204,11 +204,12 @@ fn main() -> ExitCode {
     shell_mode = ?config.shell_mode,
     manual_wpm = config.playback.manual_wpm,
     open_setup = args.setup,
+    start_voice = args.voice,
     has_script = initial_script.is_some(),
     "starting kprompter Wayland session"
   );
 
-  if let Err(err) = WaylandApp::run(config, initial_script, args.setup) {
+  if let Err(err) = WaylandApp::run_with_options(config, initial_script, args.setup, args.voice) {
     eprintln!("kprompter: {err}");
     return ExitCode::FAILURE;
   }

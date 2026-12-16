@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::PathBuf;
 
@@ -7,8 +8,10 @@ use wl_clipboard_rs::copy::{
 };
 use wl_clipboard_rs::paste::{ClipboardType, MimeType as PasteMimeType, Seat, get_contents};
 
-use crate::config::{AppConfig, ShellMode, ThemePreset};
-use crate::playback::{MAX_WPM, MIN_WPM};
+use crate::audio::{AudioDeviceInfo, VuLevels};
+use crate::config::{AppConfig, ShellMode, SpeechLanguage, ThemePreset};
+use crate::playback::{MAX_WPM, MIN_WPM, PlaybackMode};
+use crate::speech::{DownloadProgress, DownloadStage, ModelKind, ModelManager};
 use crate::ui::UiAction;
 use crate::wayland::OutputInfo;
 
@@ -20,6 +23,12 @@ pub struct SetupUiState {
   pub script_dirty: bool,
   pub draft_config: AppConfig,
   pub status_message: Option<String>,
+  pub playback_mode: PlaybackMode,
+  pub audio_sources: Vec<AudioDeviceInfo>,
+  pub vu_levels: VuLevels,
+  pub installed_models: HashSet<String>,
+  pub active_download: Option<DownloadProgress>,
+  pub voice_status: Option<String>,
 }
 
 impl SetupUiState {
@@ -31,6 +40,12 @@ impl SetupUiState {
       script_dirty: false,
       draft_config: config.clone(),
       status_message: None,
+      playback_mode: PlaybackMode::ManualWpm,
+      audio_sources: Vec::new(),
+      vu_levels: VuLevels::default(),
+      installed_models: HashSet::new(),
+      active_download: None,
+      voice_status: None,
     }
   }
 }
@@ -271,6 +286,12 @@ pub fn draw_setup_ui(
               "Show Progress & ETA",
             );
           });
+
+          ui.add_space(6.0);
+          draw_audio_section(ui, state, &mut actions);
+
+          ui.add_space(6.0);
+          draw_voice_sync_section(ui, state, &mut actions);
         });
     });
   });
@@ -284,7 +305,322 @@ pub fn draw_setup_ui(
   actions
 }
 
-fn config_meaningfully_changed(a: &AppConfig, b: &AppConfig) -> bool {
+fn draw_audio_section(ui: &mut egui::Ui, state: &mut SetupUiState, actions: &mut Vec<UiAction>) {
+  ui.group(|ui| {
+    ui.label(egui::RichText::new("Audio (PipeWire)").strong());
+
+    let selected_mic = match state.draft_config.audio.source_node.as_deref() {
+      None => "Default (System)".to_string(),
+      Some(node) => state
+        .audio_sources
+        .iter()
+        .find(|dev| dev.node_name == node)
+        .map(|dev| dev.description.clone())
+        .unwrap_or_else(|| node.to_string()),
+    };
+
+    ui.horizontal(|ui| {
+      egui::ComboBox::from_label("Microphone")
+        .selected_text(selected_mic)
+        .show_ui(ui, |ui| {
+          ui.selectable_value(
+            &mut state.draft_config.audio.source_node,
+            None,
+            "Default (System)",
+          );
+          for dev in &state.audio_sources {
+            let label = if dev.is_default {
+              format!("{} (Default)", dev.description)
+            } else {
+              dev.description.clone()
+            };
+            ui.selectable_value(
+              &mut state.draft_config.audio.source_node,
+              Some(dev.node_name.clone()),
+              label,
+            );
+          }
+        });
+      if ui.button("Refresh").clicked() {
+        actions.push(UiAction::RefreshAudioDevices);
+      }
+    });
+
+    ui.checkbox(&mut state.draft_config.audio.muted, "Mute Microphone");
+
+    ui.horizontal(|ui| {
+      ui.label("Input Level:");
+      draw_vu_meter(ui, state.vu_levels, state.draft_config.audio.muted);
+    });
+  });
+}
+
+fn draw_vu_meter(ui: &mut egui::Ui, levels: VuLevels, muted: bool) {
+  let width = ui.available_width().max(120.0);
+  let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::hover());
+  let painter = ui.painter();
+
+  painter.rect_filled(
+    rect,
+    egui::CornerRadius::same(4),
+    egui::Color32::from_rgb(24, 28, 36),
+  );
+  painter.rect_stroke(
+    rect,
+    egui::CornerRadius::same(4),
+    egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 68, 82)),
+    egui::StrokeKind::Inside,
+  );
+
+  if muted {
+    return;
+  }
+
+  let rms_norm = amplitude_to_meter(levels.rms);
+  let peak_norm = amplitude_to_meter(levels.peak);
+  let inner = rect.shrink(2.0);
+  if inner.width() <= 0.0 || inner.height() <= 0.0 {
+    return;
+  }
+
+  let segments = [
+    (0.0_f32, 0.65_f32, egui::Color32::from_rgb(34, 197, 94)),
+    (0.65_f32, 0.85_f32, egui::Color32::from_rgb(250, 204, 21)),
+    (0.85_f32, 1.0_f32, egui::Color32::from_rgb(239, 68, 68)),
+  ];
+  for (start, end, color) in segments {
+    if rms_norm <= start {
+      break;
+    }
+    let seg_end = rms_norm.min(end);
+    let x0 = inner.min.x + inner.width() * start;
+    let x1 = inner.min.x + inner.width() * seg_end;
+    if x1 > x0 {
+      let seg_rect =
+        egui::Rect::from_min_max(egui::pos2(x0, inner.min.y), egui::pos2(x1, inner.max.y));
+      painter.rect_filled(seg_rect, egui::CornerRadius::same(2), color);
+    }
+  }
+
+  if peak_norm > 0.01 {
+    let peak_x = (inner.min.x + inner.width() * peak_norm).clamp(inner.min.x, inner.max.x - 1.5);
+    let peak_rect = egui::Rect::from_min_max(
+      egui::pos2(peak_x, inner.min.y),
+      egui::pos2((peak_x + 2.0).min(inner.max.x), inner.max.y),
+    );
+    let peak_color = if peak_norm >= 0.85 {
+      egui::Color32::from_rgb(248, 113, 113)
+    } else if peak_norm >= 0.65 {
+      egui::Color32::from_rgb(253, 224, 71)
+    } else {
+      egui::Color32::from_rgb(134, 239, 172)
+    };
+    painter.rect_filled(peak_rect, egui::CornerRadius::ZERO, peak_color);
+  }
+}
+
+fn amplitude_to_meter(amp: f32) -> f32 {
+  if !amp.is_finite() || amp <= 1e-4 {
+    return 0.0;
+  }
+  let db = 20.0 * amp.clamp(1e-4, 1.0).log10();
+  ((db + 54.0) / 54.0).clamp(0.0, 1.0)
+}
+
+fn draw_voice_sync_section(
+  ui: &mut egui::Ui,
+  state: &mut SetupUiState,
+  actions: &mut Vec<UiAction>,
+) {
+  ui.group(|ui| {
+    ui.label(egui::RichText::new("Voice Sync & ASR Models").strong());
+
+    let mut mode = state.playback_mode;
+    ui.horizontal(|ui| {
+      ui.label("Playback Mode:");
+      ui.radio_value(&mut mode, PlaybackMode::ManualWpm, "Manual WPM");
+      ui.radio_value(&mut mode, PlaybackMode::VoiceSync, "Voice Sync");
+    });
+    if mode != state.playback_mode {
+      actions.push(UiAction::SetPlaybackMode(mode));
+    }
+
+    if let Some(status) = &state.voice_status {
+      egui::Frame::NONE
+        .fill(egui::Color32::from_rgba_unmultiplied(245, 158, 11, 28))
+        .stroke(egui::Stroke::new(
+          1.0,
+          egui::Color32::from_rgb(245, 158, 11),
+        ))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+          ui.horizontal_wrapped(|ui| {
+            ui.colored_label(egui::Color32::from_rgb(253, 224, 71), status);
+            let vad_missing = !state.installed_models.contains("silero-vad");
+            let asr_missing = !state
+              .installed_models
+              .contains(&state.draft_config.speech.active_model);
+            if (vad_missing || asr_missing)
+              && state.active_download.is_none()
+              && ui.button("Download Model").clicked()
+            {
+              if vad_missing {
+                actions.push(UiAction::DownloadModel("silero-vad".to_string()));
+              }
+              if asr_missing {
+                actions.push(UiAction::DownloadModel(
+                  state.draft_config.speech.active_model.clone(),
+                ));
+              }
+            }
+          });
+        });
+    }
+
+    egui::ComboBox::from_label("ASR Language")
+      .selected_text(speech_language_label(state.draft_config.speech.language))
+      .show_ui(ui, |ui| {
+        for lang in [
+          SpeechLanguage::English,
+          SpeechLanguage::Spanish,
+          SpeechLanguage::Multilingual,
+        ] {
+          ui.selectable_value(
+            &mut state.draft_config.speech.language,
+            lang,
+            speech_language_label(lang),
+          );
+        }
+      });
+
+    let active_display = ModelManager::find_spec(&state.draft_config.speech.active_model)
+      .map(|s| s.display_name)
+      .unwrap_or(state.draft_config.speech.active_model.as_str());
+    egui::ComboBox::from_label("Active ASR Model")
+      .selected_text(active_display)
+      .show_ui(ui, |ui| {
+        for spec in ModelManager::registry()
+          .iter()
+          .filter(|s| s.kind == ModelKind::StreamingAsr)
+        {
+          ui.selectable_value(
+            &mut state.draft_config.speech.active_model,
+            spec.id.to_string(),
+            spec.display_name,
+          );
+        }
+      });
+
+    ui.horizontal(|ui| {
+      ui.label("CPU Threads:");
+      for threads in 1_u8..=4 {
+        ui.selectable_value(
+          &mut state.draft_config.speech.asr_threads,
+          threads,
+          threads.to_string(),
+        );
+      }
+    });
+
+    ui.add(
+      egui::Slider::new(&mut state.draft_config.speech.vad_silence_ms, 100..=500)
+        .step_by(25.0)
+        .text("VAD Silence Pause (ms)"),
+    );
+    ui.checkbox(
+      &mut state.draft_config.speech.hotwords_enabled,
+      "Boost script proper nouns & acronyms (hotwords)",
+    );
+
+    if let Some(progress) = &state.active_download {
+      draw_download_progress_bar(ui, progress);
+    }
+
+    ui.separator();
+    ui.label(egui::RichText::new("Local Models (~/.local/share/kprompter/models)").small());
+
+    let downloading_any = state.active_download.is_some();
+    for spec in ModelManager::registry() {
+      let installed = state.installed_models.contains(spec.id);
+      let is_active =
+        spec.kind == ModelKind::StreamingAsr && state.draft_config.speech.active_model == spec.id;
+      ui.push_id(spec.id, |ui| {
+        ui.horizontal_wrapped(|ui| {
+          let kind_tag = match spec.kind {
+            ModelKind::Vad => "VAD",
+            ModelKind::StreamingAsr => speech_language_label(spec.language),
+          };
+          ui.label(
+            egui::RichText::new(format!(
+              "{} ({kind_tag}, ~{} MB)",
+              spec.display_name, spec.approx_size_mb
+            ))
+            .strong(),
+          );
+          if is_active {
+            ui.colored_label(egui::Color32::from_rgb(130, 210, 255), "[Active]");
+          }
+          if installed {
+            ui.colored_label(egui::Color32::from_rgb(74, 222, 128), "Installed");
+          } else {
+            ui.colored_label(egui::Color32::from_rgb(148, 163, 184), "Not installed");
+          }
+        });
+
+        ui.horizontal(|ui| {
+          if spec.kind == ModelKind::StreamingAsr && !is_active && ui.button("Set Active").clicked()
+          {
+            state.draft_config.speech.active_model = spec.id.to_string();
+          }
+          if installed {
+            if ui.button("Verify").clicked() {
+              actions.push(UiAction::VerifyModel(spec.id.to_string()));
+            }
+            if ui.button("Remove").clicked() {
+              actions.push(UiAction::RemoveModel(spec.id.to_string()));
+            }
+          } else if ui
+            .add_enabled(!downloading_any, egui::Button::new("Download"))
+            .clicked()
+          {
+            actions.push(UiAction::DownloadModel(spec.id.to_string()));
+          }
+        });
+      });
+    }
+  });
+}
+
+fn draw_download_progress_bar(ui: &mut egui::Ui, progress: &DownloadProgress) {
+  let dl_mb = progress.downloaded_bytes as f64 / (1024.0 * 1024.0);
+  let stage_label = match progress.stage {
+    DownloadStage::Downloading => "Downloading",
+    DownloadStage::Verifying => "Verifying SHA-256",
+    DownloadStage::Extracting => "Extracting",
+    DownloadStage::Completed => "Completed",
+  };
+  let (frac, mb_text) = match progress.total_bytes {
+    Some(total) if total > 0 => {
+      let total_mb = total as f64 / (1024.0 * 1024.0);
+      let f = (progress.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0);
+      (f, format!("{dl_mb:.1} / {total_mb:.1} MB"))
+    }
+    _ => (0.0, format!("{dl_mb:.1} MB")),
+  };
+  ui.label(format!("{stage_label} {}… ({mb_text})", progress.model_id));
+  ui.add(egui::ProgressBar::new(frac).text(mb_text));
+}
+
+fn speech_language_label(lang: SpeechLanguage) -> &'static str {
+  match lang {
+    SpeechLanguage::English => "English",
+    SpeechLanguage::Spanish => "Spanish",
+    SpeechLanguage::Multilingual => "Multilingual",
+  }
+}
+
+pub(crate) fn config_meaningfully_changed(a: &AppConfig, b: &AppConfig) -> bool {
   const EPS: f32 = 1e-4;
   a.shell_mode != b.shell_mode
     || a.overlay_interactive_default != b.overlay_interactive_default
@@ -302,6 +638,8 @@ fn config_meaningfully_changed(a: &AppConfig, b: &AppConfig) -> bool {
     || (a.font.line_height - b.font.line_height).abs() > EPS
     || (a.font.padding_x - b.font.padding_x).abs() > EPS
     || a.playback != b.playback
+    || a.audio != b.audio
+    || a.speech != b.speech
 }
 
 fn theme_label(preset: ThemePreset) -> &'static str {

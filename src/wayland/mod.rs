@@ -3,10 +3,13 @@ pub mod fractional_scale;
 pub mod input_region;
 
 use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use calloop::channel::{self, Sender};
@@ -56,8 +59,9 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_toplevel;
 
+use crate::audio::{AudioCaptureHandle, AudioConsumer, AudioDeviceInfo, VuLevels, VuMeterAtomic};
 use crate::config::{AppConfig, OverlayGeometry, ShellMode};
-use crate::playback::{PlaybackController, PlaybackState};
+use crate::playback::{PlaybackController, PlaybackMode, PlaybackState};
 use crate::render::egui_bridge::{
   EguiSurfaceBridge, PreparedEguiFrame, egui_cursor_to_sctk, sctk_button_to_egui,
   sctk_modifiers_to_egui, sctk_scroll_to_egui,
@@ -66,7 +70,11 @@ use crate::render::overlay::{OverlayFrameParams, OverlayRenderer};
 use crate::render::{
   ConfiguredSurface, RawDisplayHandle, RawWindowHandle, RenderError, WgpuContext,
 };
-use crate::script::{ScriptDocument, ScriptWatcher, parse_markdown, reanchor_cursor};
+use crate::script::{ScriptDocument, ScriptWatcher, parse_markdown_with_language, reanchor_cursor};
+use crate::speech::{
+  DownloadProgress, DownloadStage, ModelManager, SharedCursorState, SpeechCommand,
+  SpeechWorkerHandle,
+};
 use crate::tray::{TrayHandle, TrayStateSnapshot};
 use crate::ui::{
   HudSnapshot, SetupUiState, UiAction, copy_clipboard_text, draw_overlay_hud, draw_setup_ui,
@@ -90,6 +98,8 @@ const SPRING_SETTLE_DURATION: Duration = Duration::from_millis(750);
 const OCCLUDED_FRAME_TIMEOUT: Duration = Duration::from_millis(60);
 const LAYER_CLOSED_GRACE_PERIOD: Duration = Duration::from_millis(150);
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
+const AUDIO_RING_CAPACITY: usize = 32_000;
+const DOWNLOAD_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Summary metadata for a connected Wayland `wl_output` used for monitor pinning and Setup UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,6 +309,16 @@ enum UiAsyncEvent {
   FileDialogResult(Result<Option<PathBuf>, String>),
   ClipboardScriptPaste(Result<String, String>),
   ClipboardEguiPaste(Result<String, String>),
+  AudioSourcesRefreshed(Vec<AudioDeviceInfo>),
+  ModelDownloadProgress(DownloadProgress),
+  ModelDownloadFinished {
+    model_id: String,
+    result: Result<PathBuf, String>,
+  },
+  ModelVerifyFinished {
+    model_id: String,
+    result: Result<bool, String>,
+  },
 }
 
 /// On-demand `xdg_toplevel` Setup/Settings window owning its Wayland surface, GPU swapchain, and `egui` bridge.
@@ -431,6 +451,21 @@ pub struct WaylandApp {
   config_save_after: Option<Instant>,
   last_tick: Instant,
   spring_settling_until: Option<Instant>,
+  // Voice pipeline handles ordered strictly so speech worker stops before audio capture drops.
+  speech_worker: Option<SpeechWorkerHandle>,
+  audio_capture: Option<AudioCaptureHandle>,
+  audio_consumer: Option<AudioConsumer>,
+  shared_cursor: Arc<SharedCursorState>,
+  last_cursor_seq: u64,
+  mic_muted: Arc<AtomicBool>,
+  vu_meter: Arc<VuMeterAtomic>,
+  models_dir: PathBuf,
+  installed_models: HashSet<String>,
+  audio_sources: Vec<AudioDeviceInfo>,
+  active_download: Option<DownloadProgress>,
+  download_queue: VecDeque<String>,
+  voice_status: Option<String>,
+  last_status_message: Option<String>,
   wayland: Option<WaylandRuntime>,
   #[cfg(test)]
   test_font_system: Option<glyphon::FontSystem>,
@@ -446,6 +481,16 @@ impl WaylandApp {
     config: AppConfig,
     initial_script: Option<(String, Option<PathBuf>)>,
     open_setup: bool,
+  ) -> Result<(), AppError> {
+    Self::run_with_options(config, initial_script, open_setup, false)
+  }
+
+  /// Connects to the Wayland compositor and runs the event loop with startup `--voice` support.
+  pub fn run_with_options(
+    config: AppConfig,
+    initial_script: Option<(String, Option<PathBuf>)>,
+    open_setup: bool,
+    start_voice: bool,
   ) -> Result<(), AppError> {
     let conn = Connection::connect_to_env()?;
     let (globals, mut event_queue) = registry_queue_init(&conn)?;
@@ -505,7 +550,7 @@ impl WaylandApp {
 
     let (script_doc, script_path, raw_script_text) = match initial_script {
       Some((text, path)) => (
-        parse_markdown(&text, config.blockquotes_are_cues),
+        parse_markdown_with_language(&text, config.blockquotes_are_cues, config.speech.language),
         path,
         text,
       ),
@@ -518,6 +563,11 @@ impl WaylandApp {
       config.playback.countdown_seconds,
     );
     let input_region = InputRegionState::new(!config.overlay_interactive_default);
+    let models_dir = AppConfig::models_dir();
+    let installed_models = scan_installed_models(&models_dir);
+    let mic_muted = Arc::new(AtomicBool::new(config.audio.muted));
+    let vu_meter = Arc::new(VuMeterAtomic::new());
+    let shared_cursor = Arc::new(SharedCursorState::new());
 
     let runtime = WaylandRuntime {
       overlay_gpu: None,
@@ -597,6 +647,20 @@ impl WaylandApp {
       config_save_after: None,
       last_tick: Instant::now(),
       spring_settling_until: None,
+      speech_worker: None,
+      audio_capture: None,
+      audio_consumer: None,
+      shared_cursor,
+      last_cursor_seq: 0,
+      mic_muted,
+      vu_meter,
+      models_dir,
+      installed_models,
+      audio_sources: Vec::new(),
+      active_download: None,
+      download_queue: VecDeque::new(),
+      voice_status: None,
+      last_status_message: None,
       wayland: Some(runtime),
       #[cfg(test)]
       test_font_system: None,
@@ -626,6 +690,9 @@ impl WaylandApp {
     }
     if app.setup_open {
       app.open_setup_window();
+    }
+    if start_voice {
+      app.apply_voice_startup_flag(true);
     }
 
     let initial_tray_snapshot = app.tray_snapshot();
@@ -658,6 +725,7 @@ impl WaylandApp {
       app.post_dispatch();
     }
 
+    app.shutdown_voice_pipeline();
     if let Some(rt) = &mut app.wayland {
       rt.tray = None;
     }
@@ -810,11 +878,37 @@ impl WaylandApp {
     }
   }
 
+  /// Returns the latest status message shown in Setup (works even in headless tests).
+  pub fn status_message(&self) -> Option<&str> {
+    if let Some(rt) = &self.wayland
+      && let Some(setup) = &rt.setup_window
+      && let Some(msg) = &setup.state.status_message
+    {
+      return Some(msg.as_str());
+    }
+    self.last_status_message.as_deref()
+  }
+
+  /// Returns the active Voice Sync status/warning banner message, if any.
+  pub fn voice_status(&self) -> Option<&str> {
+    self.voice_status.as_deref()
+  }
+
+  /// Applies the CLI `--voice` startup flag, falling back cleanly to `ManualWpm` if unavailable.
+  pub fn apply_voice_startup_flag(&mut self, start_voice: bool) {
+    if start_voice {
+      self.set_playback_mode(PlaybackMode::VoiceSync);
+    }
+  }
+
   /// Executes a [`UiAction`] emitted by the hover HUD, Setup window, shortcuts, or system tray.
   pub fn handle_ui_action(&mut self, action: UiAction) {
     match action {
       UiAction::TogglePlayPause => {
         self.playback.toggle_play_pause();
+        if self.playback.state() == PlaybackState::Playing {
+          self.notify_speech_manual_jump(self.playback.current_token_idx());
+        }
         self.last_tick = Instant::now();
         self.needs_redraw = true;
         self.ensure_playback_timer();
@@ -822,6 +916,7 @@ impl WaylandApp {
       UiAction::Reset { with_countdown } => {
         self.pending_reanchor_token = None;
         self.playback.reset_to_top(with_countdown);
+        self.notify_speech_reset();
         self.last_tick = Instant::now();
         self.spring_settling_until = None;
         self.needs_redraw = true;
@@ -849,6 +944,7 @@ impl WaylandApp {
       UiAction::Quit => {
         self.overlay_visible = false;
         self.exit = true;
+        self.shutdown_voice_pipeline();
         self.close_setup_window();
         self.destroy_overlay_surface();
         self.flush_config_if_dirty();
@@ -879,6 +975,24 @@ impl WaylandApp {
       }
       UiAction::UpdateConfig(new_cfg) => {
         self.apply_updated_config(new_cfg);
+      }
+      UiAction::SetPlaybackMode(mode) => {
+        self.set_playback_mode(mode);
+      }
+      UiAction::ToggleMicMute => {
+        self.toggle_mic_mute();
+      }
+      UiAction::RefreshAudioDevices => {
+        self.refresh_audio_sources_async();
+      }
+      UiAction::DownloadModel(model_id) => {
+        self.enqueue_model_download(model_id);
+      }
+      UiAction::VerifyModel(model_id) => {
+        self.verify_model(model_id);
+      }
+      UiAction::RemoveModel(model_id) => {
+        self.remove_model(model_id);
       }
     }
     self.sync_tray();
@@ -943,10 +1057,15 @@ impl WaylandApp {
   /// Replaces the active script from raw Markdown text and optional backing file path.
   pub fn load_script_text(&mut self, text: String, path: Option<PathBuf>) {
     self.raw_script_text = text.clone();
-    self.script_doc = parse_markdown(&text, self.config.blockquotes_are_cues);
+    self.script_doc = parse_markdown_with_language(
+      &text,
+      self.config.blockquotes_are_cues,
+      self.config.speech.language,
+    );
     self.script_path = path.clone();
     self.pending_reanchor_token = None;
     self.playback.reset_to_top(false);
+    self.notify_speech_update_script(0);
     self.spring_settling_until = None;
     self.needs_relayout = true;
     self.needs_redraw = true;
@@ -1007,7 +1126,11 @@ impl WaylandApp {
   }
 
   fn replace_script_preserving_anchor(&mut self, text: String) {
-    let mut new_doc = parse_markdown(&text, self.config.blockquotes_are_cues);
+    let mut new_doc = parse_markdown_with_language(
+      &text,
+      self.config.blockquotes_are_cues,
+      self.config.speech.language,
+    );
     let old_cursor = self
       .pending_reanchor_token
       .unwrap_or_else(|| self.playback.current_token_idx());
@@ -1018,6 +1141,7 @@ impl WaylandApp {
 
     self.raw_script_text = text;
     self.script_doc = new_doc;
+    self.notify_speech_update_script(new_cursor);
 
     if let Some(new_height) = laid_out_height {
       self.content_height = new_height;
@@ -1073,6 +1197,13 @@ impl WaylandApp {
     let cues_changed = new_cfg.blockquotes_are_cues != self.config.blockquotes_are_cues;
     let font_changed = new_cfg.font != self.config.font;
     let theme_changed = new_cfg.theme != self.config.theme;
+    let audio_source_changed = new_cfg.audio.source_node != self.config.audio.source_node;
+    let audio_muted_changed = new_cfg.audio.muted != self.config.audio.muted;
+    let speech_language_changed = new_cfg.speech.language != self.config.speech.language;
+    let speech_engine_changed = new_cfg.speech.active_model != self.config.speech.active_model
+      || new_cfg.speech.asr_threads != self.config.speech.asr_threads
+      || new_cfg.speech.vad_silence_ms != self.config.speech.vad_silence_ms
+      || new_cfg.speech.hotwords_enabled != self.config.speech.hotwords_enabled;
 
     self.playback.set_manual_wpm(new_cfg.playback.manual_wpm);
     self.playback.set_countdown(
@@ -1084,10 +1215,65 @@ impl WaylandApp {
     self.config_dirty = true;
     self.needs_redraw = true;
 
-    if cues_changed {
+    if audio_muted_changed {
+      self
+        .mic_muted
+        .store(self.config.audio.muted, Ordering::Relaxed);
+      if let Some(cap) = &self.audio_capture {
+        cap.set_muted(self.config.audio.muted);
+      }
+    }
+
+    if cues_changed || speech_language_changed {
       self.replace_script_preserving_anchor(self.raw_script_text.clone());
     } else if font_changed || theme_changed {
       self.needs_relayout = true;
+    }
+
+    let mut worker_restarted = false;
+    if audio_source_changed && (self.audio_capture.is_some() || self.setup_open) {
+      if self.playback.mode() == PlaybackMode::VoiceSync {
+        self.speech_worker = None;
+        if let Err(err) = self.restart_audio_capture() {
+          self.fallback_to_manual_wpm(format!(
+            "Audio source switch failed ({err}). Switched to Manual WPM."
+          ));
+        } else if let Err(err) = self.spawn_speech_worker_from_current_capture() {
+          self.fallback_to_manual_wpm(err);
+        } else {
+          worker_restarted = true;
+        }
+      } else if let Err(err) = self.restart_audio_capture() {
+        self.voice_status = Some(format!("PipeWire audio unavailable ({err})."));
+        self.set_setup_status(format!("Audio source switch failed: {err}"));
+      } else {
+        self.voice_status = None;
+      }
+    }
+    if speech_engine_changed && !worker_restarted {
+      if self.playback.mode() == PlaybackMode::VoiceSync {
+        self.speech_worker = None;
+        if (self.audio_capture.is_none() || self.audio_consumer.is_none())
+          && let Err(err) = self.restart_audio_capture()
+        {
+          self.fallback_to_manual_wpm(format!(
+            "Voice Sync unavailable ({err}). Switched to Manual WPM."
+          ));
+        }
+        if self.audio_consumer.is_some()
+          && let Err(err) = self.spawn_speech_worker_from_current_capture()
+        {
+          self.fallback_to_manual_wpm(err);
+        }
+      } else {
+        let mgr = ModelManager::new(self.models_dir.clone());
+        if mgr
+          .resolve_voice_sync_paths(&self.config.speech.active_model)
+          .is_ok()
+        {
+          self.voice_status = None;
+        }
+      }
     }
 
     if shell_changed {
@@ -1097,6 +1283,7 @@ impl WaylandApp {
     }
 
     self.sync_setup_draft_config();
+    self.sync_setup_voice_state();
     self.schedule_debounced_config_save(Instant::now());
   }
 
@@ -1105,6 +1292,25 @@ impl WaylandApp {
       && let Some(setup) = &mut rt.setup_window
     {
       setup.state.draft_config = self.config.clone();
+      setup.needs_redraw = true;
+    }
+  }
+
+  fn sync_setup_voice_state(&mut self) {
+    let vu = self.vu_meter.load();
+    let mode = self.playback.mode();
+    if let Some(rt) = &mut self.wayland
+      && let Some(setup) = &mut rt.setup_window
+    {
+      setup.state.playback_mode = mode;
+      setup.state.audio_sources = self.audio_sources.clone();
+      setup.state.vu_levels = vu;
+      setup.state.installed_models = self.installed_models.clone();
+      setup.state.active_download = self.active_download.clone();
+      setup.state.voice_status = self.voice_status.clone();
+      if let Some(msg) = &self.last_status_message {
+        setup.state.status_message = Some(msg.clone());
+      }
       setup.needs_redraw = true;
     }
   }
@@ -1150,15 +1356,383 @@ impl WaylandApp {
       UiAsyncEvent::ClipboardEguiPaste(Err(err)) => {
         tracing::debug!("clipboard paste into Setup editor skipped: {err}");
       }
+      UiAsyncEvent::AudioSourcesRefreshed(sources) => {
+        self.audio_sources = sources;
+        self.sync_setup_voice_state();
+      }
+      UiAsyncEvent::ModelDownloadProgress(progress) => {
+        self.active_download = Some(progress);
+        self.sync_setup_voice_state();
+      }
+      UiAsyncEvent::ModelDownloadFinished { model_id, result } => {
+        self.active_download = None;
+        self.refresh_installed_models();
+        match result {
+          Ok(_) => {
+            let mgr = ModelManager::new(self.models_dir.clone());
+            if mgr
+              .resolve_voice_sync_paths(&self.config.speech.active_model)
+              .is_ok()
+            {
+              self.voice_status = None;
+              self.set_setup_status(format!("Installed '{model_id}' — Voice Sync ready"));
+            } else {
+              self.set_setup_status(format!(
+                "Installed '{model_id}'. Silero VAD + active ASR model are both required for Voice Sync."
+              ));
+            }
+          }
+          Err(err) => {
+            self.download_queue.clear();
+            let msg = format!("Failed to download '{model_id}': {err}");
+            self.voice_status = Some(msg.clone());
+            self.set_setup_status(msg);
+          }
+        }
+        self.needs_redraw = true;
+        self.sync_setup_voice_state();
+        self.start_next_download_if_idle();
+      }
+      UiAsyncEvent::ModelVerifyFinished { model_id, result } => {
+        self.refresh_installed_models();
+        let msg = match result {
+          Ok(true) => format!("Model '{model_id}' verified OK"),
+          Ok(false) => format!("Model '{model_id}' failed SHA-256 verification"),
+          Err(err) => format!("Failed to verify '{model_id}': {err}"),
+        };
+        self.set_setup_status(msg);
+        self.sync_setup_voice_state();
+      }
     }
   }
 
-  fn set_setup_status(&mut self, msg: String) {
+  fn set_status_message(&mut self, msg: String) {
+    self.last_status_message = Some(msg.clone());
     if let Some(rt) = &mut self.wayland
       && let Some(setup) = &mut rt.setup_window
     {
       setup.state.status_message = Some(msg);
       setup.needs_redraw = true;
+    }
+  }
+
+  fn set_setup_status(&mut self, msg: String) {
+    self.set_status_message(msg);
+  }
+
+  fn refresh_installed_models(&mut self) {
+    self.installed_models = scan_installed_models(&self.models_dir);
+  }
+
+  fn voice_ready(&self) -> bool {
+    self.playback.mode() == PlaybackMode::VoiceSync
+      || (self.installed_models.contains("silero-vad")
+        && self
+          .installed_models
+          .contains(&self.config.speech.active_model))
+  }
+
+  fn notify_speech_manual_jump(&mut self, token_idx: usize) {
+    self.last_cursor_seq = self.shared_cursor.load_with_seq().0;
+    if let Some(worker) = &self.speech_worker {
+      worker.send(SpeechCommand::ManualJump { token_idx });
+    }
+  }
+
+  fn notify_speech_reset(&mut self) {
+    self.last_cursor_seq = self.shared_cursor.load_with_seq().0;
+    if let Some(worker) = &self.speech_worker {
+      worker.send(SpeechCommand::Reset);
+    }
+  }
+
+  fn notify_speech_update_script(&mut self, anchor_token_idx: usize) {
+    self.last_cursor_seq = self.shared_cursor.load_with_seq().0;
+    if let Some(worker) = &self.speech_worker {
+      worker.send(SpeechCommand::UpdateScript {
+        doc: self.script_doc.clone(),
+        anchor_token_idx,
+      });
+    }
+  }
+
+  fn ensure_audio_capture(&mut self) -> Result<(), String> {
+    if self.audio_capture.is_some() {
+      return Ok(());
+    }
+    match AudioCaptureHandle::start(
+      self.config.audio.source_node.clone(),
+      Arc::clone(&self.mic_muted),
+      Arc::clone(&self.vu_meter),
+      AUDIO_RING_CAPACITY,
+    ) {
+      Ok((handle, consumer)) => {
+        self.audio_capture = Some(handle);
+        self.audio_consumer = Some(consumer);
+        Ok(())
+      }
+      Err(err) => Err(err.to_string()),
+    }
+  }
+
+  fn stop_audio_capture(&mut self) {
+    self.speech_worker = None;
+    self.audio_capture = None;
+    self.audio_consumer = None;
+    self.vu_meter.store(0.0, 0.0);
+  }
+
+  fn restart_audio_capture(&mut self) -> Result<(), String> {
+    self.stop_audio_capture();
+    self.ensure_audio_capture()
+  }
+
+  fn shutdown_voice_pipeline(&mut self) {
+    self.speech_worker = None;
+    self.audio_capture = None;
+    self.audio_consumer = None;
+    self.vu_meter.store(0.0, 0.0);
+  }
+
+  fn spawn_speech_worker_from_current_capture(&mut self) -> Result<(), String> {
+    self.refresh_installed_models();
+    let mgr = ModelManager::new(self.models_dir.clone());
+    let paths = mgr
+      .resolve_voice_sync_paths(&self.config.speech.active_model)
+      .map_err(|err| {
+        format!("Voice Sync unavailable ({err}). Download required models to enable Voice Sync.")
+      })?;
+
+    let mut consumer = self
+      .audio_consumer
+      .take()
+      .ok_or_else(|| "Audio capture consumer unavailable".to_string())?;
+    {
+      use ringbuf::traits::Consumer as _;
+      let mut sink = [0.0_f32; 512];
+      while consumer.pop_slice(&mut sink) > 0 {}
+    }
+
+    let worker = SpeechWorkerHandle::spawn_sherpa(
+      consumer,
+      &paths,
+      &self.config.speech,
+      self.script_doc.clone(),
+      self.playback.current_token_idx(),
+      Arc::clone(&self.shared_cursor),
+    )
+    .map_err(|err| format!("Voice Sync engine failed ({err}). Switched to Manual WPM."))?;
+
+    self.speech_worker = Some(worker);
+    self.last_cursor_seq = self.shared_cursor.load_with_seq().0;
+    Ok(())
+  }
+
+  fn set_playback_mode(&mut self, mode: PlaybackMode) {
+    match mode {
+      PlaybackMode::ManualWpm => {
+        self.speech_worker = None;
+        self.playback.set_mode(PlaybackMode::ManualWpm);
+        self.voice_status = None;
+        if !self.setup_open {
+          self.stop_audio_capture();
+        }
+        self.needs_redraw = true;
+        self.sync_setup_voice_state();
+      }
+      PlaybackMode::VoiceSync => {
+        if self.playback.mode() == PlaybackMode::VoiceSync
+          && self.speech_worker.is_some()
+          && self.audio_capture.is_some()
+        {
+          return;
+        }
+        self.refresh_installed_models();
+        let mgr = ModelManager::new(self.models_dir.clone());
+        if let Err(err) = mgr.resolve_voice_sync_paths(&self.config.speech.active_model) {
+          self.fallback_to_manual_wpm(format!(
+            "Voice Sync unavailable ({err}). Download required models to enable Voice Sync."
+          ));
+          return;
+        }
+        if (self.audio_capture.is_none() || self.audio_consumer.is_none())
+          && let Err(err) = self.restart_audio_capture()
+        {
+          self.fallback_to_manual_wpm(format!(
+            "Voice Sync unavailable ({err}). Switched to Manual WPM."
+          ));
+          return;
+        }
+        if let Err(err) = self.spawn_speech_worker_from_current_capture() {
+          self.fallback_to_manual_wpm(err);
+          return;
+        }
+        self.playback.set_mode(PlaybackMode::VoiceSync);
+        self.voice_status = None;
+        self.set_status_message("Voice Sync active".to_string());
+        self.needs_redraw = true;
+        self.ensure_playback_timer();
+        self.sync_setup_voice_state();
+      }
+    }
+  }
+
+  fn fallback_to_manual_wpm(&mut self, reason: String) {
+    self.speech_worker = None;
+    self.playback.set_mode(PlaybackMode::ManualWpm);
+    if !self.setup_open {
+      self.stop_audio_capture();
+    }
+    tracing::warn!("{reason}");
+    self.voice_status = Some(reason.clone());
+    self.set_status_message(reason);
+    self.needs_redraw = true;
+    self.sync_setup_voice_state();
+  }
+
+  fn toggle_mic_mute(&mut self) {
+    let next = !self.config.audio.muted;
+    self.config.audio.muted = next;
+    self.mic_muted.store(next, Ordering::Relaxed);
+    if let Some(cap) = &self.audio_capture {
+      cap.set_muted(next);
+    }
+    self.schedule_debounced_config_save(Instant::now());
+    self.sync_setup_draft_config();
+    self.sync_setup_voice_state();
+    self.needs_redraw = true;
+  }
+
+  fn refresh_audio_sources_async(&mut self) {
+    let Some(rt) = &self.wayland else {
+      return;
+    };
+    let tx = rt.async_tx.clone();
+    std::thread::spawn(move || {
+      let sources = AudioCaptureHandle::list_audio_sources();
+      let _ = tx.send(UiAsyncEvent::AudioSourcesRefreshed(sources));
+    });
+  }
+
+  fn enqueue_model_download(&mut self, model_id: String) {
+    if ModelManager::find_spec(&model_id).is_none() {
+      self.set_setup_status(format!("Unknown model '{model_id}'"));
+      return;
+    }
+    if self
+      .active_download
+      .as_ref()
+      .is_some_and(|d| d.model_id == model_id)
+      || self.download_queue.iter().any(|q| q == &model_id)
+    {
+      return;
+    }
+    self.download_queue.push_back(model_id);
+    self.start_next_download_if_idle();
+  }
+
+  fn start_next_download_if_idle(&mut self) {
+    if self.active_download.is_some() {
+      return;
+    }
+    let Some(next_id) = self.download_queue.pop_front() else {
+      return;
+    };
+    self.active_download = Some(DownloadProgress {
+      model_id: next_id.clone(),
+      downloaded_bytes: 0,
+      total_bytes: None,
+      stage: DownloadStage::Downloading,
+    });
+    self.set_setup_status(format!("Downloading '{next_id}'…"));
+    self.sync_setup_voice_state();
+
+    let Some(rt) = &self.wayland else {
+      return;
+    };
+    let tx = rt.async_tx.clone();
+    let models_dir = self.models_dir.clone();
+    let _ = std::thread::Builder::new()
+      .name("kprompter-model-dl".to_string())
+      .spawn(move || {
+        let mgr = ModelManager::new(models_dir);
+        let mut last_stage: Option<DownloadStage> = None;
+        let mut last_sent = Instant::now() - DOWNLOAD_PROGRESS_MIN_INTERVAL;
+        let res = mgr.download_model(&next_id, |progress| {
+          let stage_changed = last_stage != Some(progress.stage);
+          let now = Instant::now();
+          if stage_changed
+            || now.saturating_duration_since(last_sent) >= DOWNLOAD_PROGRESS_MIN_INTERVAL
+          {
+            last_stage = Some(progress.stage);
+            last_sent = now;
+            let _ = tx.send(UiAsyncEvent::ModelDownloadProgress(progress));
+          }
+        });
+        let _ = tx.send(UiAsyncEvent::ModelDownloadFinished {
+          model_id: next_id,
+          result: res.map_err(|err| err.to_string()),
+        });
+      });
+  }
+
+  fn verify_model(&mut self, model_id: String) {
+    let models_dir = self.models_dir.clone();
+    if let Some(rt) = &self.wayland {
+      let tx = rt.async_tx.clone();
+      self.set_setup_status(format!("Verifying '{model_id}'…"));
+      std::thread::spawn(move || {
+        let mgr = ModelManager::new(models_dir);
+        let res = mgr
+          .verify_installed(&model_id)
+          .map_err(|err| err.to_string());
+        let _ = tx.send(UiAsyncEvent::ModelVerifyFinished {
+          model_id,
+          result: res,
+        });
+      });
+    } else {
+      let mgr = ModelManager::new(models_dir);
+      let msg = match mgr.verify_installed(&model_id) {
+        Ok(true) => format!("Model '{model_id}' verified OK"),
+        Ok(false) => format!("Model '{model_id}' failed SHA-256 verification"),
+        Err(err) => format!("Failed to verify '{model_id}': {err}"),
+      };
+      self.set_setup_status(msg);
+    }
+  }
+
+  fn remove_model(&mut self, model_id: String) {
+    if self
+      .active_download
+      .as_ref()
+      .is_some_and(|d| d.model_id == model_id)
+      || self.download_queue.iter().any(|q| q == &model_id)
+    {
+      self.set_setup_status(format!(
+        "Cannot remove '{model_id}' while download is in progress"
+      ));
+      return;
+    }
+
+    let affects_active = model_id == "silero-vad" || model_id == self.config.speech.active_model;
+    if affects_active && self.playback.mode() == PlaybackMode::VoiceSync {
+      self.set_playback_mode(PlaybackMode::ManualWpm);
+    }
+
+    let mgr = ModelManager::new(self.models_dir.clone());
+    match mgr.remove_model(&model_id) {
+      Ok(()) => {
+        self.refresh_installed_models();
+        self.set_setup_status(format!("Removed model '{model_id}'"));
+        self.needs_redraw = true;
+        self.sync_setup_voice_state();
+      }
+      Err(err) => {
+        self.refresh_installed_models();
+        self.set_setup_status(format!("Failed to remove '{model_id}': {err}"));
+        self.sync_setup_voice_state();
+      }
     }
   }
 
@@ -1254,6 +1828,8 @@ impl WaylandApp {
     let input_region = InputRegionState::new(!config.overlay_interactive_default);
     let logical_w = config.geometry.width.max(DragResizeController::MIN_WIDTH);
     let logical_h = config.geometry.height.max(DragResizeController::MIN_HEIGHT);
+    let mic_muted = Arc::new(AtomicBool::new(config.audio.muted));
+    let models_dir = AppConfig::models_dir();
     Self {
       config,
       playback,
@@ -1280,6 +1856,20 @@ impl WaylandApp {
       config_save_after: None,
       last_tick: Instant::now(),
       spring_settling_until: None,
+      speech_worker: None,
+      audio_capture: None,
+      audio_consumer: None,
+      shared_cursor: Arc::new(SharedCursorState::new()),
+      last_cursor_seq: 0,
+      mic_muted,
+      vu_meter: Arc::new(VuMeterAtomic::new()),
+      models_dir,
+      installed_models: HashSet::new(),
+      audio_sources: Vec::new(),
+      active_download: None,
+      download_queue: VecDeque::new(),
+      voice_status: None,
+      last_status_message: None,
       wayland: None,
       #[cfg(test)]
       test_font_system: None,
@@ -1288,6 +1878,12 @@ impl WaylandApp {
       #[cfg(test)]
       test_xdg_shell_available: None,
     }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn set_models_dir_for_test(&mut self, dir: PathBuf) {
+    self.models_dir = dir;
+    self.refresh_installed_models();
   }
 
   #[cfg(test)]
@@ -1645,87 +2241,138 @@ impl WaylandApp {
       return;
     }
 
-    let Some(rt) = &mut self.wayland else {
-      return;
-    };
-    if let Some(setup) = &mut rt.setup_window {
-      setup.needs_redraw = true;
+    if self.wayland.is_none() {
       return;
     }
-    let xdg_shell = rt.xdg_shell.as_ref().expect("xdg_shell checked present");
-
-    rt.surface_serial = rt.surface_serial.wrapping_add(1);
-    let scale_tag = rt.surface_serial;
-    let surface = rt.compositor.create_surface(&rt.qh);
-
-    let viewport = rt
-      .viewporter
+    if self
+      .wayland
       .as_ref()
-      .and_then(|vp| vp.get().ok())
-      .map(|vp| OwnedViewport(vp.get_viewport(&surface, &rt.qh, ())));
-
-    let fractional_scale = rt
-      .fractional_scale_manager
-      .as_ref()
-      .and_then(|fsm| fsm.get().ok())
-      .map(|fsm| {
-        OwnedFractionalScale(fsm.get_fractional_scale(&surface, &rt.qh, SurfaceScaleTag(scale_tag)))
-      });
-
-    let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &rt.qh);
-    window.set_app_id(APP_ID);
-    window.set_title(SETUP_TITLE);
-    window.set_min_size(Some((SETUP_MIN_WIDTH, SETUP_MIN_HEIGHT)));
-    window.set_window_geometry(0, 0, SETUP_DEFAULT_WIDTH, SETUP_DEFAULT_HEIGHT);
-
-    let scale = FractionalScale::default();
-    let (phys_w, phys_h) = scale.logical_to_physical(SETUP_DEFAULT_WIDTH, SETUP_DEFAULT_HEIGHT);
-    let raw_display = wayland_display_handle(&rt.conn);
-    let raw_window = wayland_window_handle(window.wl_surface());
-    let gpu_surface = match rt
-      .wgpu
-      .create_surface(raw_display, raw_window, phys_w, phys_h)
+      .is_some_and(|rt| rt.setup_window.is_some())
     {
-      Ok(surface) => surface,
-      Err(err) => {
-        tracing::error!("failed to create wgpu surface for Setup window: {err}");
-        self.setup_open = false;
-        return;
+      if let Some(rt) = &mut self.wayland
+        && let Some(setup) = &mut rt.setup_window
+      {
+        setup.needs_redraw = true;
       }
-    };
+      return;
+    }
 
-    let mut bridge = EguiSurfaceBridge::new(&rt.wgpu, gpu_surface.format());
-    bridge.set_modifiers(rt.egui_modifiers);
-    window.commit();
+    self.refresh_installed_models();
+    self.refresh_audio_sources_async();
+    if self.audio_capture.is_none()
+      && let Err(err) = self.ensure_audio_capture()
+    {
+      tracing::warn!("PipeWire audio capture unavailable for Setup VU meter: {err}");
+      if self.voice_status.is_none() {
+        self.voice_status = Some(format!(
+          "PipeWire audio unavailable ({err}). Manual WPM remains active."
+        ));
+      }
+    }
 
-    rt.setup_window = Some(SetupWindow {
-      gpu_surface: Some(gpu_surface),
-      bridge,
-      viewport,
-      fractional_scale,
-      window,
-      scale,
-      scale_tag,
-      logical_size: (SETUP_DEFAULT_WIDTH, SETUP_DEFAULT_HEIGHT),
-      configured: false,
-      frame_pending: false,
-      frame_callback_queued: false,
-      needs_redraw: true,
-      keyboard_focus: false,
-      pointer_inside: false,
-      last_render_at: Instant::now(),
-      render_retry_after: None,
-      state: SetupUiState::from_app(
+    let created = {
+      let Some(rt) = &mut self.wayland else {
+        return;
+      };
+      let xdg_shell = rt.xdg_shell.as_ref().expect("xdg_shell checked present");
+
+      rt.surface_serial = rt.surface_serial.wrapping_add(1);
+      let scale_tag = rt.surface_serial;
+      let surface = rt.compositor.create_surface(&rt.qh);
+
+      let viewport = rt
+        .viewporter
+        .as_ref()
+        .and_then(|vp| vp.get().ok())
+        .map(|vp| OwnedViewport(vp.get_viewport(&surface, &rt.qh, ())));
+
+      let fractional_scale = rt
+        .fractional_scale_manager
+        .as_ref()
+        .and_then(|fsm| fsm.get().ok())
+        .map(|fsm| {
+          OwnedFractionalScale(fsm.get_fractional_scale(
+            &surface,
+            &rt.qh,
+            SurfaceScaleTag(scale_tag),
+          ))
+        });
+
+      let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &rt.qh);
+      window.set_app_id(APP_ID);
+      window.set_title(SETUP_TITLE);
+      window.set_min_size(Some((SETUP_MIN_WIDTH, SETUP_MIN_HEIGHT)));
+      window.set_window_geometry(0, 0, SETUP_DEFAULT_WIDTH, SETUP_DEFAULT_HEIGHT);
+
+      let scale = FractionalScale::default();
+      let (phys_w, phys_h) = scale.logical_to_physical(SETUP_DEFAULT_WIDTH, SETUP_DEFAULT_HEIGHT);
+      let raw_display = wayland_display_handle(&rt.conn);
+      let raw_window = wayland_window_handle(window.wl_surface());
+      let gpu_surface = match rt
+        .wgpu
+        .create_surface(raw_display, raw_window, phys_w, phys_h)
+      {
+        Ok(surface) => surface,
+        Err(err) => {
+          tracing::error!("failed to create wgpu surface for Setup window: {err}");
+          self.setup_open = false;
+          if self.playback.mode() == PlaybackMode::ManualWpm {
+            self.stop_audio_capture();
+          }
+          return;
+        }
+      };
+
+      let mut bridge = EguiSurfaceBridge::new(&rt.wgpu, gpu_surface.format());
+      bridge.set_modifiers(rt.egui_modifiers);
+      window.commit();
+
+      let mut ui_state = SetupUiState::from_app(
         &self.config,
         self.raw_script_text.clone(),
         self.script_path.clone(),
-      ),
-    });
+      );
+      ui_state.playback_mode = self.playback.mode();
+      ui_state.audio_sources = self.audio_sources.clone();
+      ui_state.vu_levels = self.vu_meter.load();
+      ui_state.installed_models = self.installed_models.clone();
+      ui_state.active_download = self.active_download.clone();
+      ui_state.voice_status = self.voice_status.clone();
+      ui_state.status_message = self.last_status_message.clone();
+
+      rt.setup_window = Some(SetupWindow {
+        gpu_surface: Some(gpu_surface),
+        bridge,
+        viewport,
+        fractional_scale,
+        window,
+        scale,
+        scale_tag,
+        logical_size: (SETUP_DEFAULT_WIDTH, SETUP_DEFAULT_HEIGHT),
+        configured: false,
+        frame_pending: false,
+        frame_callback_queued: false,
+        needs_redraw: true,
+        keyboard_focus: false,
+        pointer_inside: false,
+        last_render_at: Instant::now(),
+        render_retry_after: None,
+        state: ui_state,
+      });
+      true
+    };
+
+    if created {
+      self.ensure_playback_timer();
+    }
   }
 
   fn close_setup_window(&mut self) {
     self.setup_open = false;
     self.needs_redraw = true;
+    if self.playback.mode() == PlaybackMode::ManualWpm {
+      self.stop_audio_capture();
+    }
     if let Some(rt) = &mut self.wayland {
       // Setting `setup_window = None` drops `ConfiguredSurface` + `EguiSurfaceBridge` before `Window`.
       rt.setup_window = None;
@@ -1863,8 +2510,9 @@ impl WaylandApp {
     }
   }
 
-  fn ensure_playback_timer(&mut self) {
-    let needs_timer = self.is_animating()
+  fn needs_event_timer(&self) -> bool {
+    self.is_animating()
+      || (self.setup_open && self.audio_capture.is_some())
       || self.wayland.as_ref().is_some_and(|rt| {
         rt.render_retry_after.is_some()
           || rt.resize_awaiting_configure
@@ -1872,8 +2520,11 @@ impl WaylandApp {
             .setup_window
             .as_ref()
             .is_some_and(|s| s.render_retry_after.is_some())
-      });
-    if !needs_timer {
+      })
+  }
+
+  fn ensure_playback_timer(&mut self) {
+    if !self.needs_event_timer() {
       return;
     }
     let Some(rt) = &mut self.wayland else {
@@ -1903,17 +2554,39 @@ impl WaylandApp {
     });
   }
 
+  fn poll_and_tick_playback(&mut self, dt: f32) -> f32 {
+    if self.playback.mode() == PlaybackMode::VoiceSync
+      && self.playback.state() == PlaybackState::Playing
+    {
+      let (seq, cursor) = self.shared_cursor.load_with_seq();
+      if seq != self.last_cursor_seq {
+        self.last_cursor_seq = seq;
+        let reading_line_y = self.reading_line_y();
+        self.playback.apply_voice_cursor(
+          cursor,
+          &self.script_doc.tokens,
+          reading_line_y,
+          self.content_height,
+        );
+        self.mark_spring_settling();
+      }
+    }
+    let was_countdown = matches!(self.playback.state(), PlaybackState::Countdown { .. });
+    let reading_line_y = self.reading_line_y();
+    let scroll_y = self.playback.tick(
+      dt,
+      &self.script_doc.tokens,
+      reading_line_y,
+      self.content_height,
+    );
+    if was_countdown && self.playback.state() == PlaybackState::Playing {
+      self.notify_speech_manual_jump(self.playback.current_token_idx());
+    }
+    scroll_y
+  }
+
   fn on_playback_timer(&mut self) -> TimeoutAction {
-    let needs_timer = self.is_animating()
-      || self.wayland.as_ref().is_some_and(|rt| {
-        rt.render_retry_after.is_some()
-          || rt.resize_awaiting_configure
-          || rt
-            .setup_window
-            .as_ref()
-            .is_some_and(|s| s.render_retry_after.is_some())
-      });
-    if !needs_timer {
+    if !self.needs_event_timer() {
       if let Some(rt) = &mut self.wayland {
         rt.playback_timer_armed = false;
       }
@@ -1921,6 +2594,22 @@ impl WaylandApp {
     }
 
     let now = Instant::now();
+    if self.setup_open
+      && self.audio_capture.is_some()
+      && let Some(rt) = &mut self.wayland
+      && let Some(setup) = &mut rt.setup_window
+    {
+      let levels = self.vu_meter.load();
+      let prev = setup.state.vu_levels;
+      let changed = (levels.rms - prev.rms).abs() > 1e-4
+        || (levels.peak - prev.peak).abs() > 1e-4
+        || (levels == VuLevels::default() && prev != VuLevels::default());
+      if changed {
+        setup.state.vu_levels = levels;
+        setup.needs_redraw = true;
+      }
+    }
+
     let (configured, visible, frame_pending, frame_stale, retry_ready) = match &self.wayland {
       Some(rt) => (
         rt.configured,
@@ -1943,27 +2632,22 @@ impl WaylandApp {
       self.playback.state(),
       PlaybackState::Playing | PlaybackState::Countdown { .. }
     ) {
-      // Keep advancing WPM / countdown progression cleanly even while occluded.
+      // Keep advancing WPM / countdown / voice-sync progression cleanly even while occluded.
       let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
       self.last_tick = now;
-      let reading_line_y = self.reading_line_y();
-      self.playback.tick(
-        dt,
-        &self.script_doc.tokens,
-        reading_line_y,
-        self.content_height,
-      );
+      self.poll_and_tick_playback(dt);
     }
 
-    let setup_retry_ready = self.wayland.as_ref().is_some_and(|rt| {
+    let setup_should_draw = self.wayland.as_ref().is_some_and(|rt| {
       rt.setup_window.as_ref().is_some_and(|s| {
-        s.configured
-          && s.render_retry_after.is_some_and(|t| now >= t)
-          && (!s.frame_pending
-            || now.saturating_duration_since(s.last_render_at) >= OCCLUDED_FRAME_TIMEOUT)
+        let retry_due = s.render_retry_after.is_some_and(|t| now >= t);
+        let ready = s.render_retry_after.is_none_or(|t| now >= t);
+        let not_blocked = !s.frame_pending
+          || now.saturating_duration_since(s.last_render_at) >= OCCLUDED_FRAME_TIMEOUT;
+        s.configured && not_blocked && (retry_due || (s.needs_redraw && ready))
       })
     });
-    if setup_retry_ready {
+    if setup_should_draw {
       self.render_setup_window();
     }
 
@@ -2071,14 +2755,8 @@ impl WaylandApp {
 
     self.relayout_if_needed();
 
-    let reading_line_y = self.reading_line_y();
     let prev_scroll = self.playback.scroll_y();
-    let scroll_y = self.playback.tick(
-      dt,
-      &self.script_doc.tokens,
-      reading_line_y,
-      self.content_height,
-    );
+    let scroll_y = self.poll_and_tick_playback(dt);
     if (scroll_y - prev_scroll).abs() <= 0.05
       && !matches!(
         self.playback.state(),
@@ -2096,6 +2774,15 @@ impl WaylandApp {
       .progress(&self.script_doc.tokens, self.content_height);
     let corner_pill =
       InputRegionState::corner_pill_rect(self.logical_size.0 as i32, self.logical_size.1 as i32);
+    let voice_active = self.playback.mode() == PlaybackMode::VoiceSync;
+    let voice_speaking = voice_active
+      && self.playback.state() == PlaybackState::Playing
+      && self.playback.is_voice_speaking();
+    let wpm_display = if voice_active {
+      self.playback.effective_wpm().round().clamp(40.0, 320.0) as u16
+    } else {
+      self.playback.manual_wpm()
+    };
     let params = OverlayFrameParams::from_config(
       &self.config,
       self.scale.scale_factor(),
@@ -2105,17 +2792,22 @@ impl WaylandApp {
       !self.script_doc.blocks.is_empty(),
       self.input_region.is_click_through(),
       corner_pill,
-    );
+    )
+    .with_voice_status(voice_active, voice_speaking);
 
     let show_hud = self.input_region.hud_visible();
     let hud_snapshot = HudSnapshot {
       is_playing: self.playback.state() == PlaybackState::Playing,
       is_countdown: matches!(self.playback.state(), PlaybackState::Countdown { .. }),
-      wpm: self.playback.manual_wpm(),
+      wpm: wpm_display,
       click_through: self.input_region.is_click_through(),
       overlay_visible: self.overlay_visible,
       setup_open: self.setup_open,
       theme: self.config.theme,
+      playback_mode: self.playback.mode(),
+      mic_muted: self.config.audio.muted,
+      voice_speaking,
+      voice_ready: self.voice_ready(),
     };
     let scale = self.scale.scale_factor();
 
@@ -2766,6 +3458,7 @@ impl WaylandApp {
             reading_line_y,
             self.content_height,
           );
+          self.notify_speech_manual_jump(self.playback.current_token_idx());
           self.mark_spring_settling();
           self.needs_redraw = true;
         }
@@ -2795,6 +3488,15 @@ impl WaylandApp {
       .expect("seat reported Pointer capability");
     PointerWrapper::Plain(ptr)
   }
+}
+
+fn scan_installed_models(models_dir: &Path) -> HashSet<String> {
+  let mgr = ModelManager::new(models_dir.to_path_buf());
+  ModelManager::registry()
+    .iter()
+    .filter(|spec| mgr.is_installed(spec.id))
+    .map(|spec| spec.id.to_string())
+    .collect()
 }
 
 fn resolve_output_logical_size(info: &smithay_client_toolkit::output::OutputInfo) -> (u32, u32) {
@@ -4502,5 +5204,70 @@ mod tests {
     assert_eq!(app.config_save_after, None);
     let loaded_quit = AppConfig::load_or_default(&cfg_path);
     assert!((loaded_quit.config.reading_line_ratio - 0.35).abs() < 1e-4);
+  }
+
+  #[test]
+  fn switching_to_voice_sync_when_models_missing_falls_back_cleanly_with_actionable_status() {
+    use crate::config::SpeechLanguage;
+    use crate::playback::PlaybackMode;
+
+    let unique = format!(
+      "kprompter-test-empty-models-{}-{:?}",
+      std::process::id(),
+      std::thread::current().id()
+    );
+    let empty_models = std::env::temp_dir().join(unique);
+    let _ = std::fs::remove_dir_all(&empty_models);
+
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    app.set_models_dir_for_test(empty_models.clone());
+
+    app.handle_ui_action(UiAction::SetPlaybackMode(PlaybackMode::VoiceSync));
+    assert_eq!(app.playback().mode(), PlaybackMode::ManualWpm);
+    assert!(app.speech_worker.is_none());
+    let status = app
+      .status_message()
+      .expect("missing models must populate actionable status_message");
+    assert!(
+      status.contains("Download") || status.contains("not installed"),
+      "expected actionable status message, got: {status}"
+    );
+    assert!(
+      app.voice_status().is_some(),
+      "voice_status banner must be set for Setup UI"
+    );
+
+    // `--voice` CLI startup override also falls back cleanly without panicking.
+    let mut voice_cli_app = WaylandApp::new_for_test(AppConfig::default());
+    voice_cli_app.set_models_dir_for_test(empty_models.clone());
+    voice_cli_app.apply_voice_startup_flag(true);
+    assert_eq!(voice_cli_app.playback().mode(), PlaybackMode::ManualWpm);
+    assert!(voice_cli_app.status_message().is_some());
+
+    // ToggleMicMute flips config.audio.muted and atomic flag.
+    assert!(!app.config().audio.muted);
+    app.handle_ui_action(UiAction::ToggleMicMute);
+    assert!(app.config().audio.muted);
+    assert!(app.mic_muted.load(std::sync::atomic::Ordering::Relaxed));
+
+    // Changing speech.language re-parses active script with language-aware spoken variants.
+    app.load_script_text("Son 15 cosas.".to_string(), None);
+    let mut es_cfg = app.config().clone();
+    es_cfg.speech.language = SpeechLanguage::Spanish;
+    app.handle_ui_action(UiAction::UpdateConfig(es_cfg));
+    assert_eq!(app.config().speech.language, SpeechLanguage::Spanish);
+    let num_tok = app
+      .script_doc
+      .tokens
+      .iter()
+      .find(|t| t.raw_text == "15")
+      .expect("numeric token must exist");
+    assert!(
+      num_tok.spoken_variants.iter().any(|v| v == "quince"),
+      "expected Spanish variant 'quince', got {:?}",
+      num_tok.spoken_variants
+    );
+
+    let _ = std::fs::remove_dir_all(&empty_models);
   }
 }

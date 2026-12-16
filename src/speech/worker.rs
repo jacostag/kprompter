@@ -91,8 +91,8 @@ impl SharedCursorState {
     self.seq.store(seq.wrapping_add(2), Ordering::Release);
   }
 
-  /// Loads a coherent [`CursorState`] snapshot without blocking on a mutex or allocating.
-  pub fn load(&self) -> CursorState {
+  /// Loads a coherent `(sequence, CursorState)` snapshot without blocking on a mutex or allocating.
+  pub fn load_with_seq(&self) -> (u64, CursorState) {
     loop {
       let s1 = self.seq.load(Ordering::Acquire);
       if s1 & 1 == 1 {
@@ -109,16 +109,24 @@ impl SharedCursorState {
       fence(Ordering::Acquire);
       let s2 = self.seq.load(Ordering::Relaxed);
       if s1 == s2 {
-        return CursorState {
-          target_word_index,
-          speaking_rate_wpm,
-          is_speaking,
-          confidence,
-          timestamp_ms,
-        };
+        return (
+          s1,
+          CursorState {
+            target_word_index,
+            speaking_rate_wpm,
+            is_speaking,
+            confidence,
+            timestamp_ms,
+          },
+        );
       }
       std::hint::spin_loop();
     }
+  }
+
+  /// Loads a coherent [`CursorState`] snapshot without blocking on a mutex or allocating.
+  pub fn load(&self) -> CursorState {
+    self.load_with_seq().1
   }
 }
 

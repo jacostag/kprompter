@@ -1,4 +1,5 @@
 use crate::config::ThemePreset;
+use crate::playback::PlaybackMode;
 use crate::ui::{HudSnapshot, UiAction};
 
 /// Maximum logical pixel height of the overlay hover control bar (aligned with `InputRegionState::HUD_HEIGHT`).
@@ -60,6 +61,53 @@ pub fn draw_overlay_hud(egui_ctx: &egui::Context, snapshot: &HudSnapshot) -> Vec
                 actions.push(UiAction::Reset {
                   with_countdown: true,
                 });
+              }
+
+              ui.separator();
+
+              let is_voice = snapshot.playback_mode == PlaybackMode::VoiceSync;
+              let mode_label = if is_voice { "Voice" } else { "Manual" };
+              let mode_tooltip = if is_voice {
+                "Voice Sync active — click for Manual WPM"
+              } else if snapshot.voice_ready {
+                "Manual WPM active — click for Voice Sync"
+              } else {
+                "Manual WPM active — click to set up Voice Sync"
+              };
+              if ui
+                .selectable_label(is_voice, mode_label)
+                .on_hover_text(mode_tooltip)
+                .clicked()
+              {
+                actions.push(UiAction::SetPlaybackMode(if is_voice {
+                  PlaybackMode::ManualWpm
+                } else {
+                  PlaybackMode::VoiceSync
+                }));
+              }
+
+              if is_voice {
+                let (dot_rect, _) =
+                  ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                let dot_color = if snapshot.mic_muted {
+                  egui::Color32::from_rgb(239, 68, 68)
+                } else if snapshot.voice_speaking {
+                  egui::Color32::from_rgb(52, 211, 153)
+                } else {
+                  egui::Color32::from_rgb(148, 163, 184)
+                };
+                ui.painter()
+                  .circle_filled(dot_rect.center(), 4.0, dot_color);
+              }
+
+              let mic_label = if snapshot.mic_muted { "Muted" } else { "Mic" };
+              let mic_resp = ui
+                .add_enabled_ui(is_voice, |ui| {
+                  ui.selectable_label(is_voice && snapshot.mic_muted, mic_label)
+                })
+                .inner;
+              if mic_resp.clicked() {
+                actions.push(UiAction::ToggleMicMute);
               }
 
               ui.separator();
