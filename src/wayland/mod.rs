@@ -63,13 +63,17 @@ use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
 
 use crate::audio::{AudioCaptureHandle, AudioConsumer, AudioDeviceInfo, VuLevels, VuMeterAtomic};
-use crate::config::{AppConfig, OverlayGeometry, ShellMode};
+use crate::config::{AppConfig, OverlayGeometry, ShellMode, WebcamMode};
+use crate::ipc::dbus_service::DbusControlHandle;
+use crate::ipc::global_shortcuts::GlobalShortcutsHandle;
+use crate::ipc::{AppStatusSnapshot, SharedAppStatus};
 use crate::playback::{PlaybackController, PlaybackMode, PlaybackState};
 use crate::render::egui_bridge::{
   EguiSurfaceBridge, PreparedEguiFrame, egui_cursor_to_sctk, sctk_button_to_egui,
   sctk_modifiers_to_egui, sctk_scroll_to_egui,
 };
 use crate::render::overlay::{OverlayFrameParams, OverlayRenderer};
+use crate::render::webcam::WebcamRenderer;
 use crate::render::{
   ConfiguredSurface, RawDisplayHandle, RawWindowHandle, RenderError, WgpuContext,
 };
@@ -83,6 +87,7 @@ use crate::ui::{
   HudSnapshot, SettingsTab, SetupUiState, UiAction, copy_clipboard_text, draw_overlay_hud,
   draw_setup_ui, file_uri_to_path, open_markdown_file_dialog, read_clipboard_text,
 };
+use crate::video::{VideoCaptureHandle, VideoDeviceInfo, VideoError, VideoFrameSlot};
 
 use blur::{KwinBlurState, should_enable_kwin_blur};
 use drag::{DragMode, DragResizeController};
@@ -324,6 +329,12 @@ enum UiAsyncEvent {
     model_id: String,
     result: Result<bool, String>,
   },
+  VideoDevicesRefreshed(Vec<VideoDeviceInfo>),
+  WebcamStartResult {
+    generation: u64,
+    slot: Arc<VideoFrameSlot>,
+    result: Result<VideoCaptureHandle, VideoError>,
+  },
 }
 
 /// On-demand `xdg_toplevel` Setup/Settings window owning its Wayland surface, GPU swapchain, and `egui` bridge.
@@ -368,6 +379,8 @@ struct WaylandRuntime {
   // GPU swapchain surface & renderers MUST drop before their underlying `wl_surface` (`shell`).
   overlay_gpu: Option<ConfiguredSurface>,
   overlay_renderer: Option<OverlayRenderer>,
+  webcam_renderer: Option<WebcamRenderer>,
+  webcam_renderer_format: Option<wgpu::TextureFormat>,
   overlay_hud: Option<RefCell<EguiSurfaceBridge>>,
   overlay_hud_format: Option<wgpu::TextureFormat>,
   // Protocol add-on objects MUST drop before their associated `wl_surface`.
@@ -388,6 +401,8 @@ struct WaylandRuntime {
   script_watcher: Option<ScriptWatcher>,
   tray: Option<TrayHandle>,
   last_tray_snapshot: Option<TrayStateSnapshot>,
+  dbus_control: Option<DbusControlHandle>,
+  global_shortcuts: Option<GlobalShortcutsHandle>,
   reload_tx: Sender<PathBuf>,
   action_tx: Sender<UiAction>,
   async_tx: Sender<UiAsyncEvent>,
@@ -476,6 +491,20 @@ pub struct WaylandApp {
   download_queue: VecDeque<String>,
   voice_status: Option<String>,
   last_status_message: Option<String>,
+  // Webcam capture pipeline & status.
+  video_frame_slot: Arc<VideoFrameSlot>,
+  video_capture: Option<VideoCaptureHandle>,
+  webcam_start_generation: u64,
+  webcam_start_in_flight: bool,
+  last_video_seq: u64,
+  last_active_webcam_mode: WebcamMode,
+  video_devices: Vec<VideoDeviceInfo>,
+  webcam_status: Option<String>,
+  webcam_remote_override: Option<String>,
+  // IPC & GlobalShortcuts state.
+  shared_status: Arc<SharedAppStatus>,
+  shortcuts_status: Option<String>,
+  dbus_available: bool,
   wayland: Option<WaylandRuntime>,
   #[cfg(test)]
   test_font_system: Option<glyphon::FontSystem>,
@@ -582,10 +611,19 @@ impl WaylandApp {
     let mic_muted = Arc::new(AtomicBool::new(config.audio.muted));
     let vu_meter = Arc::new(VuMeterAtomic::new());
     let shared_cursor = Arc::new(SharedCursorState::new());
+    let video_frame_slot = Arc::new(VideoFrameSlot::new());
+    let shared_status = Arc::new(SharedAppStatus::default());
+    let last_active_webcam_mode = if config.webcam.mode != WebcamMode::Off {
+      config.webcam.mode
+    } else {
+      WebcamMode::Underlay
+    };
 
     let runtime = WaylandRuntime {
       overlay_gpu: None,
       overlay_renderer: None,
+      webcam_renderer: None,
+      webcam_renderer_format: None,
       overlay_hud: None,
       overlay_hud_format: None,
       viewport: None,
@@ -599,6 +637,8 @@ impl WaylandApp {
       script_watcher: None,
       tray: None,
       last_tray_snapshot: None,
+      dbus_control: None,
+      global_shortcuts: None,
       reload_tx,
       action_tx,
       async_tx,
@@ -680,6 +720,18 @@ impl WaylandApp {
       download_queue: VecDeque::new(),
       voice_status: None,
       last_status_message: None,
+      video_frame_slot,
+      video_capture: None,
+      webcam_start_generation: 0,
+      webcam_start_in_flight: false,
+      last_video_seq: 0,
+      last_active_webcam_mode,
+      video_devices: Vec::new(),
+      webcam_status: None,
+      webcam_remote_override: None,
+      shared_status,
+      shortcuts_status: None,
+      dbus_available: false,
       wayland: Some(runtime),
       #[cfg(test)]
       test_font_system: None,
@@ -715,6 +767,27 @@ impl WaylandApp {
     if start_voice {
       app.apply_voice_startup_flag(true);
     }
+    if app.overlay_visible && app.config.webcam.mode != WebcamMode::Off {
+      app.start_webcam_capture();
+    }
+
+    if let Some(ipc_tx) = app.ui_action_sender() {
+      match DbusControlHandle::spawn(ipc_tx, Arc::clone(&app.shared_status)) {
+        Ok(handle) => {
+          app.dbus_available = true;
+          if let Some(rt) = &mut app.wayland {
+            rt.dbus_control = Some(handle);
+          }
+        }
+        Err(err) => {
+          tracing::warn!("D-Bus org.kprompter.Control unavailable; continuing without IPC: {err}");
+          app.dbus_available = false;
+        }
+      }
+    }
+    app.sync_global_shortcuts();
+    app.sync_setup_voice_state();
+    app.sync_shared_status();
 
     let initial_tray_snapshot = app.tray_snapshot();
     if let Some(tray_tx) = app.ui_action_sender() {
@@ -746,8 +819,11 @@ impl WaylandApp {
       app.post_dispatch();
     }
 
+    app.stop_webcam_pipeline();
     app.shutdown_voice_pipeline();
     if let Some(rt) = &mut app.wayland {
+      rt.global_shortcuts = None;
+      rt.dbus_control = None;
       rt.tray = None;
     }
 
@@ -811,7 +887,7 @@ impl WaylandApp {
     self.wayland.as_ref().map(|rt| rt.action_tx.clone())
   }
 
-  /// Returns a [`TrayStateSnapshot`] mirroring overlay visibility, playback, and click-through state.
+  /// Returns a [`TrayStateSnapshot`] mirroring overlay visibility, playback, click-through, and webcam state.
   pub fn tray_snapshot(&self) -> TrayStateSnapshot {
     TrayStateSnapshot {
       overlay_visible: self.overlay_visible,
@@ -820,7 +896,81 @@ impl WaylandApp {
         PlaybackState::Playing | PlaybackState::Countdown { .. }
       ),
       click_through: self.input_region.is_click_through(),
+      webcam_active: self.config.webcam.mode != WebcamMode::Off,
     }
+  }
+
+  /// Returns a point-in-time [`AppStatusSnapshot`] mirroring live runtime state for D-Bus IPC.
+  pub fn app_status_snapshot(&self) -> AppStatusSnapshot {
+    let wpm = if self.playback.mode() == PlaybackMode::VoiceSync {
+      self.playback.effective_wpm().round().clamp(40.0, 320.0) as u16
+    } else {
+      self.playback.manual_wpm()
+    };
+    AppStatusSnapshot {
+      overlay_visible: self.overlay_visible,
+      is_playing: matches!(
+        self.playback.state(),
+        PlaybackState::Playing | PlaybackState::Countdown { .. }
+      ),
+      playback_mode: self.playback.mode(),
+      wpm,
+      click_through: self.input_region.is_click_through(),
+      mic_muted: self.config.audio.muted,
+      webcam_mode: self.config.webcam.mode,
+      current_token_idx: self.playback.current_token_idx(),
+      script_path: self.script_path.clone(),
+    }
+  }
+
+  /// Returns the current speech epoch counter (incremented on resets and manual jumps).
+  pub fn speech_epoch(&self) -> u64 {
+    self.speech_epoch
+  }
+
+  /// Returns true when the scroll spring is still in its post-jump settling window.
+  pub fn is_spring_settling(&self) -> bool {
+    self
+      .spring_settling_until
+      .is_some_and(|deadline| Instant::now() < deadline)
+  }
+
+  /// Returns a shared reference to the parsed [`ScriptDocument`].
+  pub fn script_document(&self) -> &ScriptDocument {
+    &self.script_doc
+  }
+
+  /// Returns the backing script file path, if loaded from disk.
+  pub fn script_path(&self) -> Option<&Path> {
+    self.script_path.as_deref()
+  }
+
+  /// Returns true when any webcam pipeline resource (mode, capture thread, frame slot, or GPU renderer) is active.
+  pub fn webcam_active(&self) -> bool {
+    self.config.webcam.mode != WebcamMode::Off
+      || self.video_capture.is_some()
+      || self.webcam_start_in_flight
+      || self.video_frame_slot.latest_seq() != 0
+      || self.video_frame_slot.backing_capacity_bytes() != 0
+      || self
+        .wayland
+        .as_ref()
+        .is_some_and(|rt| rt.webcam_renderer.is_some())
+  }
+
+  /// Returns the active webcam status/warning banner message, if any.
+  pub fn webcam_status(&self) -> Option<&str> {
+    self.webcam_status.as_deref()
+  }
+
+  /// Returns a shared reference to the triple-buffered [`VideoFrameSlot`].
+  pub fn video_frame_slot(&self) -> &Arc<VideoFrameSlot> {
+    &self.video_frame_slot
+  }
+
+  /// Overrides the PipeWire remote name used for webcam capture (primarily for deterministic fallback testing).
+  pub fn set_webcam_remote_override(&mut self, remote: Option<String>) {
+    self.webcam_remote_override = remote;
   }
 
   /// Recreates the overlay surface on `mode` (`LayerShell` vs `XdgToplevel`) without losing script or scroll state.
@@ -897,6 +1047,8 @@ impl WaylandApp {
         } else {
           self.overlay_visible = false;
           self.exit = true;
+          self.stop_webcam_pipeline();
+          self.sync_shared_status();
         }
       }
       _ => {}
@@ -989,11 +1141,14 @@ impl WaylandApp {
       UiAction::Quit => {
         self.overlay_visible = false;
         self.exit = true;
+        self.stop_webcam_pipeline();
         self.shutdown_voice_pipeline();
         self.close_setup_window();
         self.destroy_overlay_surface();
         self.flush_config_if_dirty();
         if let Some(rt) = &mut self.wayland {
+          rt.global_shortcuts = None;
+          rt.dbus_control = None;
           rt.tray = None;
         }
       }
@@ -1039,15 +1194,31 @@ impl WaylandApp {
       UiAction::RemoveModel(model_id) => {
         self.remove_model(model_id);
       }
-      UiAction::ToggleWebcam
-      | UiAction::SetWebcamMode(_)
-      | UiAction::RefreshVideoDevices
-      | UiAction::JumpHeading(_)
-      | UiAction::LoadScriptFile(_)
-      | UiAction::ConfigureGlobalShortcuts => {
-        tracing::debug!("phase3 UiAction pending runtime wiring");
+      UiAction::ToggleWebcam => {
+        let next_mode = if self.config.webcam.mode == WebcamMode::Off {
+          self.last_active_webcam_mode
+        } else {
+          WebcamMode::Off
+        };
+        self.set_webcam_mode(next_mode);
+      }
+      UiAction::SetWebcamMode(mode) => {
+        self.set_webcam_mode(mode);
+      }
+      UiAction::RefreshVideoDevices => {
+        self.refresh_video_devices_async();
+      }
+      UiAction::JumpHeading(index) => {
+        self.jump_to_heading(index);
+      }
+      UiAction::LoadScriptFile(path) => {
+        self.load_script_from_path(path);
+      }
+      UiAction::ConfigureGlobalShortcuts => {
+        self.configure_global_shortcuts();
       }
     }
+    self.sync_shared_status();
     self.sync_tray();
   }
 
@@ -1086,8 +1257,12 @@ impl WaylandApp {
     if self.wayland.is_none() {
       if !visible {
         self.drag.end();
+        self.stop_webcam_pipeline();
         self.destroy_overlay_surface();
+      } else if self.config.webcam.mode != WebcamMode::Off {
+        self.start_webcam_capture();
       }
+      self.sync_shared_status();
       return;
     }
     if visible {
@@ -1097,11 +1272,15 @@ impl WaylandApp {
         if !self.has_tray && !self.setup_open {
           self.exit = true;
         }
+      } else if self.config.webcam.mode != WebcamMode::Off {
+        self.start_webcam_capture();
       }
     } else {
       self.drag.end();
+      self.stop_webcam_pipeline();
       self.destroy_overlay_surface();
     }
+    self.sync_shared_status();
     self.sync_tray();
   }
 
@@ -1268,6 +1447,13 @@ impl WaylandApp {
       || new_cfg.speech.asr_threads != self.config.speech.asr_threads
       || new_cfg.speech.vad_silence_ms != self.config.speech.vad_silence_ms
       || new_cfg.speech.hotwords_enabled != self.config.speech.hotwords_enabled;
+    let webcam_mode_changed = new_cfg.webcam.mode != self.config.webcam.mode;
+    let webcam_capture_params_changed = new_cfg.webcam.source_node
+      != self.config.webcam.source_node
+      || new_cfg.webcam.width != self.config.webcam.width
+      || new_cfg.webcam.height != self.config.webcam.height
+      || new_cfg.webcam.fps != self.config.webcam.fps;
+    let shortcuts_changed = new_cfg.shortcuts.enabled != self.config.shortcuts.enabled;
 
     self.playback.set_manual_wpm(new_cfg.playback.manual_wpm);
     self.playback.set_countdown(
@@ -1334,10 +1520,37 @@ impl WaylandApp {
     } else if output_changed {
       self.maybe_rebind_pinned_output();
     }
+
+    if self.config.webcam.mode != WebcamMode::Off {
+      self.last_active_webcam_mode = self.config.webcam.mode;
+    }
+    if self.config.webcam.mode == WebcamMode::Off {
+      if webcam_mode_changed
+        || self.video_capture.is_some()
+        || self.webcam_start_in_flight
+        || self.video_frame_slot.latest_seq() != 0
+      {
+        self.stop_webcam_pipeline();
+        self.webcam_status = None;
+      }
+    } else if ((webcam_mode_changed
+      && self.video_capture.is_none()
+      && !self.webcam_start_in_flight)
+      || webcam_capture_params_changed)
+      && (self.overlay_visible || self.wayland.is_none())
+    {
+      self.restart_webcam_capture();
+    }
+
+    if shortcuts_changed {
+      self.sync_global_shortcuts();
+    }
+
     self.sync_overlay_blur();
 
     self.sync_setup_draft_config();
     self.sync_setup_voice_state();
+    self.sync_shared_status();
     self.schedule_debounced_config_save(Instant::now());
   }
 
@@ -1362,6 +1575,10 @@ impl WaylandApp {
       setup.state.installed_models = self.installed_models.clone();
       setup.state.active_download = self.active_download.clone();
       setup.state.voice_status = self.voice_status.clone();
+      setup.state.video_devices = self.video_devices.clone();
+      setup.state.webcam_status = self.webcam_status.clone();
+      setup.state.shortcuts_status = self.shortcuts_status.clone();
+      setup.state.dbus_available = self.dbus_available;
       if let Some(msg) = &self.last_status_message {
         setup.state.status_message = Some(msg.clone());
       }
@@ -1371,17 +1588,9 @@ impl WaylandApp {
 
   fn handle_ui_async_event(&mut self, event: UiAsyncEvent) {
     match event {
-      UiAsyncEvent::FileDialogResult(Ok(Some(path))) => match std::fs::read_to_string(&path) {
-        Ok(text) => {
-          tracing::info!("opened script {}", path.display());
-          self.load_script_text(text, Some(path.clone()));
-          self.set_setup_status(format!("Loaded {}", path.display()));
-        }
-        Err(err) => {
-          tracing::warn!("failed to read chosen script {}: {err}", path.display());
-          self.set_setup_status(format!("Failed to read {}: {err}", path.display()));
-        }
-      },
+      UiAsyncEvent::FileDialogResult(Ok(Some(path))) => {
+        self.load_script_from_path(path);
+      }
       UiAsyncEvent::FileDialogResult(Ok(None)) => {}
       UiAsyncEvent::FileDialogResult(Err(err)) => {
         tracing::warn!("file chooser portal failed: {err}");
@@ -1457,6 +1666,43 @@ impl WaylandApp {
         self.set_setup_status(msg);
         self.sync_setup_voice_state();
       }
+      UiAsyncEvent::VideoDevicesRefreshed(devices) => {
+        self.video_devices = devices;
+        self.sync_setup_voice_state();
+      }
+      UiAsyncEvent::WebcamStartResult {
+        generation,
+        slot,
+        result,
+      } => {
+        if generation != self.webcam_start_generation
+          || self.config.webcam.mode == WebcamMode::Off
+          || !self.overlay_visible
+          || self.exit
+        {
+          // Stale portal/PipeWire start finished after user turned webcam Off, switched sources,
+          // hid the overlay, or exited — drop cleanly without touching the active slot.
+          drop(result);
+          return;
+        }
+        self.webcam_start_in_flight = false;
+        match result {
+          Ok(handle) => {
+            self.video_frame_slot = slot;
+            self.video_capture = Some(handle);
+            self.last_video_seq = 0;
+            self.webcam_status = None;
+            self.needs_redraw = true;
+            self.ensure_playback_timer();
+            self.sync_setup_voice_state();
+          }
+          Err(err) => {
+            self.handle_webcam_start_failure(err.to_string());
+          }
+        }
+        self.sync_shared_status();
+        self.sync_tray();
+      }
     }
   }
 
@@ -1472,6 +1718,238 @@ impl WaylandApp {
 
   fn set_setup_status(&mut self, msg: String) {
     self.set_status_message(msg);
+  }
+
+  fn sync_shared_status(&self) {
+    self.shared_status.update(self.app_status_snapshot());
+  }
+
+  fn jump_to_heading(&mut self, one_based_index: usize) {
+    let Some(raw_token_idx) = self.script_doc.heading_token_index(one_based_index) else {
+      tracing::debug!("ignoring out-of-range heading index {one_based_index}");
+      return;
+    };
+    if self.script_doc.tokens.is_empty() {
+      return;
+    }
+    let token_idx = raw_token_idx.min(self.script_doc.tokens.len() - 1);
+    let reading_line_y = self.reading_line_y();
+    self
+      .playback
+      .set_target_token(token_idx, &self.script_doc.tokens, reading_line_y);
+    self.pending_reanchor_token = self.needs_relayout.then_some(token_idx);
+    self.notify_speech_manual_jump(token_idx);
+    self.mark_spring_settling();
+    self.needs_redraw = true;
+  }
+
+  fn load_script_from_path(&mut self, path: PathBuf) {
+    match std::fs::read_to_string(&path) {
+      Ok(text) => {
+        tracing::info!("loaded script {}", path.display());
+        self.load_script_text(text, Some(path.clone()));
+        self.set_setup_status(format!("Loaded {}", path.display()));
+      }
+      Err(err) => {
+        tracing::warn!("failed to load script {}: {err}", path.display());
+        self.set_setup_status(format!("Failed to load {}: {err}", path.display()));
+      }
+    }
+  }
+
+  fn set_webcam_mode(&mut self, mode: WebcamMode) {
+    if mode != WebcamMode::Off {
+      self.last_active_webcam_mode = mode;
+    }
+    let prev_mode = self.config.webcam.mode;
+    self.config.webcam.mode = mode;
+    if prev_mode != mode {
+      self.schedule_debounced_config_save(Instant::now());
+      self.sync_setup_draft_config();
+    }
+
+    if mode == WebcamMode::Off {
+      self.stop_webcam_pipeline();
+      self.webcam_status = None;
+    } else if (self.overlay_visible || self.wayland.is_none())
+      && self.video_capture.is_none()
+      && !self.webcam_start_in_flight
+    {
+      self.start_webcam_capture();
+    }
+
+    self.sync_overlay_blur();
+    self.needs_redraw = true;
+    self.ensure_playback_timer();
+    self.sync_setup_voice_state();
+    self.sync_shared_status();
+    self.sync_tray();
+  }
+
+  fn start_webcam_capture(&mut self) {
+    if self.config.webcam.mode == WebcamMode::Off {
+      return;
+    }
+    self.webcam_start_generation = self.webcam_start_generation.wrapping_add(1);
+    let generation = self.webcam_start_generation;
+    let cfg = self.config.webcam.clone();
+    let remote = self.webcam_remote_override.clone();
+
+    if let Some(rt) = &self.wayland {
+      // Spawn portal/PipeWire acquisition on a helper thread so an interactive Camera portal prompt
+      // never blocks Wayland event loop dispatching or vsync rendering.
+      let slot = Arc::new(VideoFrameSlot::new());
+      let tx = rt.async_tx.clone();
+      self.webcam_start_in_flight = true;
+      self.webcam_status = Some("Starting webcam stream…".to_string());
+      self.sync_setup_voice_state();
+
+      match std::thread::Builder::new()
+        .name("kprompter-webcam-start".to_string())
+        .spawn(move || {
+          let result = VideoCaptureHandle::start_with_remote(&cfg, remote, Arc::clone(&slot));
+          let _ = tx.send(UiAsyncEvent::WebcamStartResult {
+            generation,
+            slot,
+            result,
+          });
+        }) {
+        Ok(_) => {
+          self.ensure_playback_timer();
+        }
+        Err(err) => {
+          self.webcam_start_in_flight = false;
+          self.handle_webcam_start_failure(err.to_string());
+        }
+      }
+    } else {
+      match VideoCaptureHandle::start_with_remote(&cfg, remote, Arc::clone(&self.video_frame_slot))
+      {
+        Ok(handle) => {
+          self.video_capture = Some(handle);
+          self.last_video_seq = 0;
+          self.webcam_status = None;
+        }
+        Err(err) => {
+          self.handle_webcam_start_failure(err.to_string());
+        }
+      }
+    }
+  }
+
+  fn restart_webcam_capture(&mut self) {
+    self.stop_webcam_pipeline();
+    if self.config.webcam.mode != WebcamMode::Off {
+      self.start_webcam_capture();
+    }
+  }
+
+  fn stop_webcam_pipeline(&mut self) {
+    self.webcam_start_generation = self.webcam_start_generation.wrapping_add(1);
+    self.webcam_start_in_flight = false;
+    self.video_capture = None;
+    self.video_frame_slot.clear();
+    self.last_video_seq = 0;
+    if let Some(rt) = &mut self.wayland {
+      rt.webcam_renderer = None;
+      rt.webcam_renderer_format = None;
+    }
+  }
+
+  fn handle_webcam_start_failure(&mut self, reason: String) {
+    let msg = format!(
+      "Webcam unavailable ({reason}). Switched to Off — check camera permissions or PipeWire."
+    );
+    tracing::warn!("{msg}");
+    self.config.webcam.mode = WebcamMode::Off;
+    self.stop_webcam_pipeline();
+    self.webcam_status = Some(msg.clone());
+    self.set_status_message(msg);
+    self.sync_overlay_blur();
+    self.sync_setup_draft_config();
+    self.sync_setup_voice_state();
+    self.sync_shared_status();
+    self.sync_tray();
+    self.needs_redraw = true;
+  }
+
+  fn refresh_video_devices_async(&mut self) {
+    let Some(rt) = &self.wayland else {
+      return;
+    };
+    let tx = rt.async_tx.clone();
+    let _ = std::thread::Builder::new()
+      .name("kprompter-video-enum".to_string())
+      .spawn(move || {
+        let devices = VideoCaptureHandle::list_video_sources();
+        let _ = tx.send(UiAsyncEvent::VideoDevicesRefreshed(devices));
+      });
+  }
+
+  fn sync_global_shortcuts(&mut self) {
+    if !self.config.shortcuts.enabled {
+      if let Some(rt) = &mut self.wayland {
+        rt.global_shortcuts = None;
+      }
+      self.shortcuts_status = Some("Disabled in configuration".to_string());
+      self.sync_setup_voice_state();
+      return;
+    }
+
+    let Some(rt) = &mut self.wayland else {
+      self.shortcuts_status = Some("Unavailable in headless mode".to_string());
+      return;
+    };
+    if rt.global_shortcuts.is_some() {
+      return;
+    }
+    let tx = rt.action_tx.clone();
+    match GlobalShortcutsHandle::spawn(tx) {
+      Ok(handle) => {
+        rt.global_shortcuts = Some(handle);
+        self.shortcuts_status = Some("Active (XDG GlobalShortcuts portal)".to_string());
+      }
+      Err(err) => {
+        tracing::info!("GlobalShortcuts portal unavailable; continuing without it: {err}");
+        self.shortcuts_status = Some(format!(
+          "Unavailable ({err}). Use `kprompter ctl` or compositor keybindings."
+        ));
+      }
+    }
+    self.sync_setup_voice_state();
+  }
+
+  fn configure_global_shortcuts(&mut self) {
+    if !self.config.shortcuts.enabled {
+      let msg =
+        "Global shortcuts are disabled — enable 'Enable Global Shortcuts' first.".to_string();
+      self.shortcuts_status = Some(msg.clone());
+      self.set_setup_status(msg);
+      self.sync_setup_voice_state();
+      return;
+    }
+
+    let has_handle = self
+      .wayland
+      .as_ref()
+      .is_some_and(|rt| rt.global_shortcuts.is_some());
+    if !has_handle && self.wayland.is_some() {
+      self.sync_global_shortcuts();
+    }
+
+    if let Some(rt) = &self.wayland
+      && let Some(handle) = &rt.global_shortcuts
+    {
+      handle.request_configure();
+      self.set_setup_status("Opened desktop GlobalShortcuts configuration dialog".to_string());
+    } else {
+      let msg =
+        "GlobalShortcuts portal is unavailable on this session; use `kprompter ctl` commands."
+          .to_string();
+      self.shortcuts_status = Some(msg.clone());
+      self.set_setup_status(msg);
+      self.sync_setup_voice_state();
+    }
   }
 
   fn refresh_installed_models(&mut self) {
@@ -2005,8 +2483,8 @@ impl WaylandApp {
     }
   }
 
-  #[cfg(test)]
-  pub(crate) fn new_for_test(config: AppConfig) -> Self {
+  /// Creates a headless [`WaylandApp`] instance without a compositor connection for testing or inspection.
+  pub fn new_headless(config: AppConfig) -> Self {
     let mut playback = PlaybackController::new(
       config.playback.manual_wpm,
       config.playback.countdown_enabled,
@@ -2018,6 +2496,11 @@ impl WaylandApp {
     let logical_h = config.geometry.height.max(DragResizeController::MIN_HEIGHT);
     let mic_muted = Arc::new(AtomicBool::new(config.audio.muted));
     let models_dir = AppConfig::models_dir();
+    let last_active_webcam_mode = if config.webcam.mode != WebcamMode::Off {
+      config.webcam.mode
+    } else {
+      WebcamMode::Underlay
+    };
     Self {
       config,
       playback,
@@ -2060,6 +2543,18 @@ impl WaylandApp {
       download_queue: VecDeque::new(),
       voice_status: None,
       last_status_message: None,
+      video_frame_slot: Arc::new(VideoFrameSlot::new()),
+      video_capture: None,
+      webcam_start_generation: 0,
+      webcam_start_in_flight: false,
+      last_video_seq: 0,
+      last_active_webcam_mode,
+      video_devices: Vec::new(),
+      webcam_status: None,
+      webcam_remote_override: None,
+      shared_status: Arc::new(SharedAppStatus::default()),
+      shortcuts_status: None,
+      dbus_available: false,
       wayland: None,
       #[cfg(test)]
       test_font_system: None,
@@ -2070,6 +2565,11 @@ impl WaylandApp {
       #[cfg(test)]
       test_open_setup_on_fallback: false,
     }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn new_for_test(config: AppConfig) -> Self {
+    Self::new_headless(config)
   }
 
   #[cfg(test)]
@@ -2142,6 +2642,12 @@ impl WaylandApp {
     self.logical_size.1 as f32 * self.config.reading_line_ratio.clamp(0.0, 1.0)
   }
 
+  fn has_new_video_frame(&self) -> bool {
+    self.overlay_visible
+      && self.config.webcam.mode != WebcamMode::Off
+      && self.video_frame_slot.latest_seq() != self.last_video_seq
+  }
+
   fn is_animating(&self) -> bool {
     if matches!(
       self.playback.state(),
@@ -2149,7 +2655,7 @@ impl WaylandApp {
     ) {
       return true;
     }
-    if self.drag.is_active() || self.playback.is_settling() {
+    if self.drag.is_active() || self.playback.is_settling() || self.has_new_video_frame() {
       return true;
     }
     self
@@ -2337,6 +2843,8 @@ impl WaylandApp {
 
     if adapter_switched {
       rt.overlay_renderer = None;
+      rt.webcam_renderer = None;
+      rt.webcam_renderer_format = None;
       rt.overlay_hud = None;
       rt.overlay_hud_format = None;
     }
@@ -2393,8 +2901,10 @@ impl WaylandApp {
     let Some(rt) = &mut self.wayland else {
       return;
     };
-    // Drop GPU swapchain surface & egui HUD bridge before destroying Wayland surface / viewport / scale.
+    // Drop GPU swapchain surface & renderers before destroying Wayland surface / viewport / scale.
     rt.overlay_gpu = None;
+    rt.webcam_renderer = None;
+    rt.webcam_renderer_format = None;
     rt.overlay_hud = None;
     rt.overlay_hud_format = None;
     if let Some(shell) = &rt.shell {
@@ -2462,6 +2972,7 @@ impl WaylandApp {
 
     self.refresh_installed_models();
     self.refresh_audio_sources_async();
+    self.refresh_video_devices_async();
     if self.audio_capture.is_none()
       && let Err(err) = self.ensure_audio_capture()
     {
@@ -2541,6 +3052,10 @@ impl WaylandApp {
       ui_state.installed_models = self.installed_models.clone();
       ui_state.active_download = self.active_download.clone();
       ui_state.voice_status = self.voice_status.clone();
+      ui_state.video_devices = self.video_devices.clone();
+      ui_state.webcam_status = self.webcam_status.clone();
+      ui_state.shortcuts_status = self.shortcuts_status.clone();
+      ui_state.dbus_available = self.dbus_available;
       ui_state.status_message = self.last_status_message.clone();
 
       rt.setup_window = Some(SetupWindow {
@@ -2742,6 +3257,9 @@ impl WaylandApp {
   fn needs_event_timer(&self) -> bool {
     self.is_animating()
       || (self.setup_open && self.audio_capture.is_some())
+      || (self.overlay_visible
+        && self.config.webcam.mode != WebcamMode::Off
+        && (self.video_capture.is_some() || self.webcam_start_in_flight))
       || self.wayland.as_ref().is_some_and(|rt| {
         rt.render_retry_after.is_some()
           || rt.resize_awaiting_configure
@@ -2857,7 +3375,12 @@ impl WaylandApp {
       rt.resize_awaiting_configure = false;
     }
 
-    if configured && visible && retry_ready && (!frame_pending || frame_stale) {
+    if configured
+      && visible
+      && retry_ready
+      && (!frame_pending || frame_stale)
+      && (self.needs_redraw || self.is_animating())
+    {
       self.needs_redraw = true;
       self.render_and_schedule(true);
     } else if matches!(
@@ -2931,6 +3454,7 @@ impl WaylandApp {
     self.poll_debounced_config_save(now);
     self.ensure_config_save_timer();
     self.ensure_playback_timer();
+    self.sync_shared_status();
     self.sync_tray();
   }
 
@@ -3014,6 +3538,7 @@ impl WaylandApp {
       mic_muted: self.config.audio.muted,
       voice_speaking,
       voice_ready: self.voice_ready(),
+      webcam_mode: self.config.webcam.mode,
     }
   }
 
@@ -3072,6 +3597,20 @@ impl WaylandApp {
       }
     }
 
+    if self.config.webcam.mode != WebcamMode::Off {
+      if rt.webcam_renderer.is_none() || rt.webcam_renderer_format != Some(surface_format) {
+        rt.webcam_renderer = Some(WebcamRenderer::new(&rt.wgpu, surface_format));
+        rt.webcam_renderer_format = Some(surface_format);
+      }
+      if let Some(webcam_renderer) = rt.webcam_renderer.as_mut() {
+        webcam_renderer.upload_if_changed(&rt.wgpu, &self.video_frame_slot);
+        self.last_video_seq = webcam_renderer.last_uploaded_seq();
+      }
+    } else {
+      rt.webcam_renderer = None;
+      rt.webcam_renderer_format = None;
+    }
+
     let (Some(shell), Some(gpu_surface), Some(renderer)) = (
       rt.shell.as_ref(),
       rt.overlay_gpu.as_ref(),
@@ -3100,11 +3639,16 @@ impl WaylandApp {
     let prepared_hud: RefCell<Option<PreparedEguiFrame>> = RefCell::new(None);
     let hud_actions: RefCell<Vec<UiAction>> = RefCell::new(Vec::new());
     let (phys_w, phys_h) = gpu_surface.size();
+    let webcam_arg = rt
+      .webcam_renderer
+      .as_ref()
+      .map(|wr| (wr, &self.config.webcam));
 
-    let render_res = renderer.render_frame(
+    let render_res = renderer.render_frame_with_webcam(
       &rt.wgpu,
       gpu_surface,
       params,
+      webcam_arg,
       |encoder| {
         let Some(hud_cell) = hud_opt else {
           return Vec::new();
@@ -4154,6 +4698,8 @@ impl WindowHandler for WaylandApp {
     } else {
       self.overlay_visible = false;
       self.exit = true;
+      self.stop_webcam_pipeline();
+      self.sync_shared_status();
     }
   }
 

@@ -57,6 +57,7 @@ pub struct HudSnapshot {
   pub mic_muted: bool,
   pub voice_speaking: bool,
   pub voice_ready: bool,
+  pub webcam_mode: WebcamMode,
 }
 
 #[cfg(test)]
@@ -132,6 +133,7 @@ mod tests {
       mic_muted: false,
       voice_speaking: false,
       voice_ready: false,
+      webcam_mode: crate::config::WebcamMode::Off,
     };
     let (out_a, actions_a) = run_hud_frame(&ctx, &interactive, Vec::new());
     assert!(actions_a.is_empty());
@@ -222,6 +224,7 @@ mod tests {
       mic_muted: false,
       voice_speaking: false,
       voice_ready: false,
+      webcam_mode: crate::config::WebcamMode::Off,
     };
     let (out_b, actions_b) = run_hud_frame(&ctx, &click_through, Vec::new());
     assert!(actions_b.is_empty());
@@ -474,6 +477,7 @@ mod tests {
         mic_muted: false,
         voice_speaking: false,
         voice_ready: false,
+        webcam_mode: crate::config::WebcamMode::Off,
       };
       let (out, _) = run_hud_frame(ctx, &snapshot, Vec::new());
       let (text_items, _) = collect_shapes_info(out);
@@ -532,6 +536,7 @@ mod tests {
       mic_muted: false,
       voice_speaking: false,
       voice_ready: false,
+      webcam_mode: crate::config::WebcamMode::Off,
     };
     let (out_m, _) = run_hud_frame(&ctx, &manual_snap, Vec::new());
     let (items_m, rect_m) = collect_shapes_info(out_m);
@@ -587,6 +592,7 @@ mod tests {
       mic_muted: false,
       voice_speaking: true,
       voice_ready: true,
+      webcam_mode: crate::config::WebcamMode::Off,
     };
     let (out_v, _) = run_hud_frame(&ctx, &voice_snap, Vec::new());
     let (items_v, rect_v) = collect_shapes_info(out_v);

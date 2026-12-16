@@ -17,6 +17,7 @@ pub struct TrayStateSnapshot {
   pub overlay_visible: bool,
   pub is_playing: bool,
   pub click_through: bool,
+  pub webcam_active: bool,
 }
 
 /// Resolved tray menu labels and toggle states derived from [`TrayStateSnapshot`].
@@ -26,6 +27,8 @@ pub struct TrayMenuLabels {
   pub toggle_play_pause: &'static str,
   pub click_through_label: &'static str,
   pub click_through_checked: bool,
+  pub webcam_label: &'static str,
+  pub webcam_checked: bool,
   pub open_setup: &'static str,
   pub quit: &'static str,
 }
@@ -123,6 +126,15 @@ impl ksni::Tray for KprompterTray {
         checked: labels.click_through_checked,
         activate: Box::new(|tray: &mut Self| {
           let _ = tray.tx.send(UiAction::ToggleClickThrough);
+        }),
+        ..Default::default()
+      }
+      .into(),
+      CheckmarkItem {
+        label: labels.webcam_label.to_string(),
+        checked: labels.webcam_checked,
+        activate: Box::new(|tray: &mut Self| {
+          let _ = tray.tx.send(UiAction::ToggleWebcam);
         }),
         ..Default::default()
       }
@@ -312,6 +324,8 @@ pub fn build_tray_menu_labels(snapshot: &TrayStateSnapshot) -> TrayMenuLabels {
     toggle_play_pause: if snapshot.is_playing { "Pause" } else { "Play" },
     click_through_label: "Click-Through Mode",
     click_through_checked: snapshot.click_through,
+    webcam_label: "Toggle Webcam",
+    webcam_checked: snapshot.webcam_active,
     open_setup: "Open Settings…",
     quit: "Quit",
   }
@@ -419,12 +433,15 @@ mod tests {
       overlay_visible: true,
       is_playing: false,
       click_through: false,
+      webcam_active: false,
     };
     let labels_a = build_tray_menu_labels(&visible_paused);
     assert_eq!(labels_a.toggle_overlay, "Hide Overlay");
     assert_eq!(labels_a.toggle_play_pause, "Play");
     assert_eq!(labels_a.click_through_label, "Click-Through Mode");
     assert!(!labels_a.click_through_checked);
+    assert_eq!(labels_a.webcam_label, "Toggle Webcam");
+    assert!(!labels_a.webcam_checked);
     assert_eq!(labels_a.open_setup, "Open Settings…");
     assert_eq!(labels_a.quit, "Quit");
 
@@ -432,12 +449,15 @@ mod tests {
       overlay_visible: false,
       is_playing: true,
       click_through: true,
+      webcam_active: true,
     };
     let labels_b = build_tray_menu_labels(&hidden_playing_ct);
     assert_eq!(labels_b.toggle_overlay, "Show Overlay");
     assert_eq!(labels_b.toggle_play_pause, "Pause");
     assert_eq!(labels_b.click_through_label, "Click-Through Mode");
     assert!(labels_b.click_through_checked);
+    assert_eq!(labels_b.webcam_label, "Toggle Webcam");
+    assert!(labels_b.webcam_checked);
     assert_eq!(labels_b.open_setup, "Open Settings…");
     assert_eq!(labels_b.quit, "Quit");
   }
@@ -484,6 +504,7 @@ mod tests {
         overlay_visible: true,
         is_playing: false,
         click_through: false,
+        webcam_active: false,
       }
     );
 
@@ -494,6 +515,7 @@ mod tests {
         overlay_visible: true,
         is_playing: true,
         click_through: false,
+        webcam_active: false,
       }
     );
 
@@ -504,6 +526,7 @@ mod tests {
         overlay_visible: true,
         is_playing: true,
         click_through: true,
+        webcam_active: false,
       }
     );
 
@@ -524,6 +547,7 @@ mod tests {
         overlay_visible: false,
         is_playing: true,
         click_through: true,
+        webcam_active: false,
       }
     );
 
@@ -572,6 +596,7 @@ mod tests {
         overlay_visible: true,
         is_playing: false,
         click_through: false,
+        webcam_active: false,
       },
     };
 
@@ -586,7 +611,7 @@ mod tests {
     assert_eq!(rx.try_recv().ok(), Some(UiAction::ToggleOverlayVisible));
 
     let menu = tray.menu();
-    assert_eq!(menu.len(), 7);
+    assert_eq!(menu.len(), 8);
 
     match &menu[0] {
       MenuItem::Standard(item) => {
@@ -610,21 +635,29 @@ mod tests {
       }
       other => panic!("expected CheckmarkItem at index 2, got {other:?}"),
     }
-    assert!(matches!(menu[3], MenuItem::Separator));
-    match &menu[4] {
+    match &menu[3] {
+      MenuItem::Checkmark(item) => {
+        assert_eq!(item.label, "Toggle Webcam");
+        assert!(!item.checked);
+        (item.activate)(&mut tray);
+      }
+      other => panic!("expected CheckmarkItem at index 3, got {other:?}"),
+    }
+    assert!(matches!(menu[4], MenuItem::Separator));
+    match &menu[5] {
       MenuItem::Standard(item) => {
         assert_eq!(item.label, "Open Settings…");
         (item.activate)(&mut tray);
       }
-      other => panic!("expected StandardItem at index 4, got {other:?}"),
+      other => panic!("expected StandardItem at index 5, got {other:?}"),
     }
-    assert!(matches!(menu[5], MenuItem::Separator));
-    match &menu[6] {
+    assert!(matches!(menu[6], MenuItem::Separator));
+    match &menu[7] {
       MenuItem::Standard(item) => {
         assert_eq!(item.label, "Quit");
         (item.activate)(&mut tray);
       }
-      other => panic!("expected StandardItem at index 6, got {other:?}"),
+      other => panic!("expected StandardItem at index 7, got {other:?}"),
     }
 
     let dispatched: Vec<UiAction> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
@@ -634,6 +667,7 @@ mod tests {
         UiAction::ToggleOverlayVisible,
         UiAction::TogglePlayPause,
         UiAction::ToggleClickThrough,
+        UiAction::ToggleWebcam,
         UiAction::OpenSetup,
         UiAction::Quit,
       ]
@@ -643,6 +677,7 @@ mod tests {
       overlay_visible: false,
       is_playing: true,
       click_through: true,
+      webcam_active: true,
     };
     assert_eq!(tray.tool_tip().description, "Overlay hidden");
     let updated_menu = tray.menu();
@@ -655,6 +690,10 @@ mod tests {
       other => panic!("expected StandardItem, got {other:?}"),
     }
     match &updated_menu[2] {
+      MenuItem::Checkmark(item) => assert!(item.checked),
+      other => panic!("expected CheckmarkItem, got {other:?}"),
+    }
+    match &updated_menu[3] {
       MenuItem::Checkmark(item) => assert!(item.checked),
       other => panic!("expected CheckmarkItem, got {other:?}"),
     }
@@ -680,21 +719,25 @@ mod tests {
       overlay_visible: true,
       is_playing: false,
       click_through: false,
+      webcam_active: false,
     };
     let s2 = TrayStateSnapshot {
       overlay_visible: true,
       is_playing: true,
       click_through: false,
+      webcam_active: true,
     };
     let s3 = TrayStateSnapshot {
       overlay_visible: true,
       is_playing: true,
       click_through: true,
+      webcam_active: true,
     };
     let s4 = TrayStateSnapshot {
       overlay_visible: false,
       is_playing: false,
       click_through: true,
+      webcam_active: false,
     };
 
     worker.enqueue(s1);

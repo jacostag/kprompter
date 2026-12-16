@@ -182,7 +182,12 @@ fn triple_buffer_nv12_compacts_strided_rows_is_tear_free_and_releases_on_clear()
     assert_eq!(slot.backing_capacity_bytes(), stabilized_cap);
   }
 
-  // Concurrent reader/writer test: verify zero tearing across all slots while reader holds frames.
+  // Concurrent reader/writer test: seed a uniform frame first so the reader never observes
+  // the pre-concurrent strided test pattern before the writer thread executes its first write.
+  let seed_y = vec![0u8; y_stride * height as usize];
+  let seed_uv = vec![17u8; uv_stride * uv_rows];
+  assert!(slot.write_nv12(width, height, &seed_y, y_stride, &seed_uv, uv_stride));
+
   let writer_slot = Arc::clone(&slot);
   let stop_flag = Arc::new(AtomicBool::new(false));
   let reader_stop = Arc::clone(&stop_flag);

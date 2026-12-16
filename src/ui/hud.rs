@@ -1,4 +1,4 @@
-use crate::config::ThemePreset;
+use crate::config::{ThemePreset, WebcamMode};
 use crate::playback::PlaybackMode;
 use crate::ui::{HudSnapshot, UiAction};
 
@@ -129,6 +129,20 @@ pub fn draw_overlay_hud(egui_ctx: &egui::Context, snapshot: &HudSnapshot) -> Vec
               }
 
               ui.separator();
+
+              let cam_active = snapshot.webcam_mode != WebcamMode::Off;
+              let cam_tooltip = match snapshot.webcam_mode {
+                WebcamMode::Off => "Webcam Off — click to enable webcam",
+                WebcamMode::Underlay => "Webcam Underlay active — click to turn off",
+                WebcamMode::Pip => "Webcam PiP active — click to turn off",
+              };
+              if ui
+                .selectable_label(cam_active, "Cam")
+                .on_hover_text(cam_tooltip)
+                .clicked()
+              {
+                actions.push(UiAction::ToggleWebcam);
+              }
 
               let ct_label = if snapshot.click_through {
                 "Click-Through (On)"

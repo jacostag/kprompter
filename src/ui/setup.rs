@@ -9,10 +9,11 @@ use wl_clipboard_rs::copy::{
 use wl_clipboard_rs::paste::{ClipboardType, MimeType as PasteMimeType, Seat, get_contents};
 
 use crate::audio::{AudioDeviceInfo, VuLevels};
-use crate::config::{AppConfig, ShellMode, SpeechLanguage, ThemePreset};
+use crate::config::{AppConfig, PipCorner, ShellMode, SpeechLanguage, ThemePreset, WebcamMode};
 use crate::playback::{MAX_WPM, MIN_WPM, PlaybackMode};
 use crate::speech::{DownloadProgress, DownloadStage, ModelKind, ModelManager};
 use crate::ui::UiAction;
+use crate::video::VideoDeviceInfo;
 use crate::wayland::OutputInfo;
 
 /// Active tab inside the on-demand `Kprompter Settings` window.
@@ -38,6 +39,10 @@ pub struct SetupUiState {
   pub installed_models: HashSet<String>,
   pub active_download: Option<DownloadProgress>,
   pub voice_status: Option<String>,
+  pub video_devices: Vec<VideoDeviceInfo>,
+  pub webcam_status: Option<String>,
+  pub shortcuts_status: Option<String>,
+  pub dbus_available: bool,
 }
 
 impl SetupUiState {
@@ -56,6 +61,10 @@ impl SetupUiState {
       installed_models: HashSet::new(),
       active_download: None,
       voice_status: None,
+      video_devices: Vec::new(),
+      webcam_status: None,
+      shortcuts_status: None,
+      dbus_available: false,
     }
   }
 }
@@ -304,6 +313,25 @@ fn draw_configuration_tab(
           ui.checkbox(&mut state.draft_config.mirror_horizontal, "Mirror H");
           ui.checkbox(&mut state.draft_config.mirror_vertical, "Mirror V");
         });
+
+        ui.checkbox(
+          &mut state.draft_config.frosted_blur,
+          "Frosted Blur (KDE Plasma)",
+        );
+        let blur_effective = matches!(
+          state.draft_config.theme,
+          ThemePreset::DarkTranslucent | ThemePreset::Light
+        ) && state.draft_config.background_opacity < 0.99
+          && state.draft_config.webcam.mode != WebcamMode::Underlay;
+        if state.draft_config.frosted_blur && !blur_effective {
+          ui.label(
+            egui::RichText::new(
+              "Note: KWin blur pauses automatically for Chroma/opaque themes or Webcam Underlay.",
+            )
+            .small()
+            .weak(),
+          );
+        }
       });
 
       ui.add_space(6.0);
@@ -341,6 +369,12 @@ fn draw_configuration_tab(
 
       ui.add_space(6.0);
       draw_voice_sync_section(ui, state, actions);
+
+      ui.add_space(6.0);
+      draw_webcam_section(ui, state, actions);
+
+      ui.add_space(6.0);
+      draw_shortcuts_ipc_section(ui, state, actions);
     });
 }
 
@@ -682,6 +716,205 @@ fn speech_language_label(lang: SpeechLanguage) -> &'static str {
     SpeechLanguage::Spanish => "Spanish",
     SpeechLanguage::Multilingual => "Multilingual",
   }
+}
+
+fn draw_webcam_section(ui: &mut egui::Ui, state: &mut SetupUiState, actions: &mut Vec<UiAction>) {
+  ui.group(|ui| {
+    ui.push_id("kprompter_webcam_section", |ui| {
+      ui.label(egui::RichText::new("Webcam (OBS-Safe PipeWire)").strong());
+
+      ui.horizontal(|ui| {
+        ui.label("Mode:");
+        ui.radio_value(&mut state.draft_config.webcam.mode, WebcamMode::Off, "Off");
+        ui.radio_value(
+          &mut state.draft_config.webcam.mode,
+          WebcamMode::Underlay,
+          "Underlay",
+        );
+        ui.radio_value(&mut state.draft_config.webcam.mode, WebcamMode::Pip, "PiP");
+      });
+
+      if let Some(status) = &state.webcam_status {
+        egui::Frame::NONE
+          .fill(egui::Color32::from_rgba_unmultiplied(245, 158, 11, 28))
+          .stroke(egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgb(245, 158, 11),
+          ))
+          .corner_radius(egui::CornerRadius::same(6))
+          .inner_margin(egui::Margin::symmetric(8, 6))
+          .show(ui, |ui| {
+            ui.colored_label(egui::Color32::from_rgb(253, 224, 71), status);
+          });
+      }
+
+      let selected_cam = match state.draft_config.webcam.source_node.as_deref() {
+        None => "Default (Portal / System)".to_string(),
+        Some(node) => state
+          .video_devices
+          .iter()
+          .find(|dev| dev.node_name == node)
+          .map(|dev| dev.description.clone())
+          .unwrap_or_else(|| node.to_string()),
+      };
+
+      ui.horizontal(|ui| {
+        egui::ComboBox::from_label("Camera")
+          .selected_text(selected_cam)
+          .show_ui(ui, |ui| {
+            ui.selectable_value(
+              &mut state.draft_config.webcam.source_node,
+              None,
+              "Default (Portal / System)",
+            );
+            for dev in &state.video_devices {
+              let label = if dev.is_default {
+                format!("{} (Default)", dev.description)
+              } else {
+                dev.description.clone()
+              };
+              ui.selectable_value(
+                &mut state.draft_config.webcam.source_node,
+                Some(dev.node_name.clone()),
+                label,
+              );
+            }
+          });
+        if ui.button("Refresh Cameras").clicked() {
+          actions.push(UiAction::RefreshVideoDevices);
+        }
+      });
+
+      let current_res = (
+        state.draft_config.webcam.width,
+        state.draft_config.webcam.height,
+        state.draft_config.webcam.fps,
+      );
+      let res_presets: &[(u32, u32, u32, &str)] = &[
+        (1280, 720, 30, "1280×720 @ 30 fps (720p30)"),
+        (1280, 720, 60, "1280×720 @ 60 fps (720p60)"),
+        (1920, 1080, 30, "1920×1080 @ 30 fps (1080p30)"),
+        (640, 480, 30, "640×480 @ 30 fps (480p30)"),
+      ];
+      let current_res_label = res_presets
+        .iter()
+        .find(|&&(w, h, fps, _)| (w, h, fps) == current_res)
+        .map(|&(_, _, _, label)| label.to_string())
+        .unwrap_or_else(|| {
+          format!(
+            "{}×{} @ {} fps",
+            current_res.0, current_res.1, current_res.2
+          )
+        });
+      egui::ComboBox::from_label("Resolution")
+        .selected_text(current_res_label)
+        .show_ui(ui, |ui| {
+          for &(w, h, fps, label) in res_presets {
+            let selected = current_res == (w, h, fps);
+            if ui.selectable_label(selected, label).clicked() {
+              state.draft_config.webcam.width = w;
+              state.draft_config.webcam.height = h;
+              state.draft_config.webcam.fps = fps;
+            }
+          }
+        });
+
+      ui.checkbox(
+        &mut state.draft_config.webcam.mirror_self_view,
+        "Mirror Self-View (Horizontal)",
+      );
+
+      ui.add(
+        egui::Slider::new(&mut state.draft_config.webcam.dim_opacity, 0.0..=0.9)
+          .step_by(0.05)
+          .text("Underlay Dim"),
+      );
+      ui.add(
+        egui::Slider::new(&mut state.draft_config.webcam.blur_strength, 0.0..=1.0)
+          .step_by(0.05)
+          .text("Underlay Blur"),
+      );
+
+      egui::ComboBox::from_label("PiP Corner")
+        .selected_text(pip_corner_label(state.draft_config.webcam.pip_corner))
+        .show_ui(ui, |ui| {
+          for corner in [
+            PipCorner::TopLeft,
+            PipCorner::TopRight,
+            PipCorner::BottomLeft,
+            PipCorner::BottomRight,
+          ] {
+            ui.selectable_value(
+              &mut state.draft_config.webcam.pip_corner,
+              corner,
+              pip_corner_label(corner),
+            );
+          }
+        });
+      ui.add(
+        egui::Slider::new(&mut state.draft_config.webcam.pip_scale, 0.16..=0.60)
+          .step_by(0.02)
+          .text("PiP Scale"),
+      );
+    });
+  });
+}
+
+fn pip_corner_label(corner: PipCorner) -> &'static str {
+  match corner {
+    PipCorner::TopLeft => "Top Left",
+    PipCorner::TopRight => "Top Right",
+    PipCorner::BottomLeft => "Bottom Left",
+    PipCorner::BottomRight => "Bottom Right",
+  }
+}
+
+fn draw_shortcuts_ipc_section(
+  ui: &mut egui::Ui,
+  state: &mut SetupUiState,
+  actions: &mut Vec<UiAction>,
+) {
+  ui.group(|ui| {
+    ui.push_id("kprompter_shortcuts_ipc_section", |ui| {
+      ui.label(egui::RichText::new("Global Shortcuts & IPC").strong());
+
+      ui.checkbox(
+        &mut state.draft_config.shortcuts.enabled,
+        "Enable Global Shortcuts (XDG Portal)",
+      );
+
+      ui.horizontal(|ui| {
+        if ui.button("Configure Shortcuts…").clicked() {
+          actions.push(UiAction::ConfigureGlobalShortcuts);
+        }
+      });
+
+      let shortcuts_text =
+        state
+          .shortcuts_status
+          .as_deref()
+          .unwrap_or(if state.draft_config.shortcuts.enabled {
+            "GlobalShortcuts: Ready"
+          } else {
+            "GlobalShortcuts: Disabled in configuration"
+          });
+      ui.label(egui::RichText::new(shortcuts_text).small());
+
+      let dbus_text = if state.dbus_available {
+        "D-Bus IPC: Active (org.kprompter.Control)"
+      } else {
+        "D-Bus IPC: Unavailable (org.kprompter.Control)"
+      };
+      ui.label(egui::RichText::new(dbus_text).small());
+      ui.label(
+        egui::RichText::new(
+          "CLI: kprompter ctl <play|pause|toggle-play|reset|toggle-webcam|status>",
+        )
+        .small()
+        .weak(),
+      );
+    });
+  });
 }
 
 pub(crate) fn config_meaningfully_changed(a: &AppConfig, b: &AppConfig) -> bool {

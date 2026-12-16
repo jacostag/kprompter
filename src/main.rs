@@ -224,6 +224,7 @@ fn main() -> ExitCode {
     manual_wpm = config.playback.manual_wpm,
     open_setup = args.setup,
     start_voice = args.voice,
+    webcam_mode = ?config.webcam.mode,
     has_script = initial_script.is_some(),
     "starting kprompter Wayland session"
   );
