@@ -5,13 +5,17 @@ use std::process::ExitCode;
 use clap::Parser as _;
 use kprompter::cli::{CliArgs, CliCommand, ModelsSubcommand, ScriptSource, read_stdin_script};
 use kprompter::config::AppConfig;
+use kprompter::ipc::dbus_service::run_ctl_command;
 use kprompter::speech::{DownloadStage, ModelError, ModelKind, ModelManager};
 use kprompter::wayland::WaylandApp;
 use tracing_subscriber::EnvFilter;
 
-fn init_tracing() {
-  let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-  let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+fn init_tracing(default_level: &str) {
+  let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+  let _ = tracing_subscriber::fmt()
+    .with_env_filter(filter)
+    .with_writer(std::io::stderr)
+    .try_init();
 }
 
 fn load_initial_script(source: ScriptSource) -> Result<Option<(String, Option<PathBuf>)>, String> {
@@ -175,9 +179,24 @@ fn run_models_subcommand(
 }
 
 fn main() -> ExitCode {
-  init_tracing();
-
   let args = CliArgs::parse();
+  let default_level = if matches!(args.command, Some(CliCommand::Ctl(_))) {
+    "warn"
+  } else {
+    "info"
+  };
+  init_tracing(default_level);
+
+  if let Some(CliCommand::Ctl(cmd)) = args.command {
+    return match run_ctl_command(cmd) {
+      Ok(()) => ExitCode::SUCCESS,
+      Err(err) => {
+        eprintln!("kprompter: {err}");
+        ExitCode::FAILURE
+      }
+    };
+  }
+
   let config_path = AppConfig::default_path();
   let load_result = AppConfig::load_or_default(&config_path);
   if let Some(warning) = &load_result.warning {
@@ -187,16 +206,9 @@ fn main() -> ExitCode {
   let mut config = load_result.config;
   args.apply_overrides(&mut config);
 
-  match args.command {
-    Some(CliCommand::Models(subcmd)) => {
-      let mgr = ModelManager::new(AppConfig::models_dir());
-      return run_models_subcommand(subcmd, &mgr, &config.speech.active_model);
-    }
-    Some(CliCommand::Ctl(_cmd)) => {
-      eprintln!("kprompter: `ctl` IPC is not yet wired in this build");
-      return ExitCode::FAILURE;
-    }
-    None => {}
+  if let Some(CliCommand::Models(subcmd)) = args.command {
+    let mgr = ModelManager::new(AppConfig::models_dir());
+    return run_models_subcommand(subcmd, &mgr, &config.speech.active_model);
   }
 
   let initial_script = match load_initial_script(args.script_source()) {

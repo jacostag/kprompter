@@ -16,6 +16,7 @@ pub use setup::{
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiAction {
   TogglePlayPause,
+  SetPlaying(bool),
   Reset { with_countdown: bool },
   StepScrollLines(i32),
   AdjustWpm(i16),
@@ -908,5 +909,33 @@ mod tests {
       &base,
       &shortcuts_changed
     ));
+  }
+
+  #[test]
+  fn set_playing_action_is_idempotent_across_paused_countdown_and_playing() {
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    assert_eq!(app.playback().state(), PlaybackState::Paused);
+
+    // Pause while already paused stays paused.
+    app.handle_ui_action(UiAction::SetPlaying(false));
+    assert_eq!(app.playback().state(), PlaybackState::Paused);
+
+    // Play from paused enters countdown (or playing when countdown is disabled).
+    app.handle_ui_action(UiAction::SetPlaying(true));
+    assert!(matches!(
+      app.playback().state(),
+      PlaybackState::Countdown { .. }
+    ));
+
+    // Play again while already active must NOT toggle back to paused.
+    app.handle_ui_action(UiAction::SetPlaying(true));
+    assert!(matches!(
+      app.playback().state(),
+      PlaybackState::Countdown { .. }
+    ));
+
+    // Pause transitions cleanly to paused.
+    app.handle_ui_action(UiAction::SetPlaying(false));
+    assert_eq!(app.playback().state(), PlaybackState::Paused);
   }
 }

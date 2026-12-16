@@ -931,13 +931,14 @@ impl WaylandApp {
     match action {
       UiAction::TogglePlayPause => {
         self.playback.toggle_play_pause_interactive();
-        self.sync_speech_worker_paused();
-        if self.playback.state() == PlaybackState::Playing {
-          self.notify_speech_manual_jump(self.playback.current_token_idx());
+        self.finish_play_pause_transition();
+      }
+      UiAction::SetPlaying(playing) => {
+        let is_active = self.playback.state() != PlaybackState::Paused;
+        if playing != is_active {
+          self.playback.toggle_play_pause_interactive();
+          self.finish_play_pause_transition();
         }
-        self.last_tick = Instant::now();
-        self.needs_redraw = true;
-        self.ensure_playback_timer();
       }
       UiAction::Reset { with_countdown } => {
         self.pending_reanchor_token = None;
@@ -1048,6 +1049,16 @@ impl WaylandApp {
       }
     }
     self.sync_tray();
+  }
+
+  fn finish_play_pause_transition(&mut self) {
+    self.sync_speech_worker_paused();
+    if self.playback.state() == PlaybackState::Playing {
+      self.notify_speech_manual_jump(self.playback.current_token_idx());
+    }
+    self.last_tick = Instant::now();
+    self.needs_redraw = true;
+    self.ensure_playback_timer();
   }
 
   /// Toggles click-through mode and updates `wl_region` + layer-shell keyboard interactivity.
