@@ -312,7 +312,7 @@ pub fn build_tray_menu_labels(snapshot: &TrayStateSnapshot) -> TrayMenuLabels {
     toggle_play_pause: if snapshot.is_playing { "Pause" } else { "Play" },
     click_through_label: "Click-Through Mode",
     click_through_checked: snapshot.click_through,
-    open_setup: "Open Setup…",
+    open_setup: "Open Settings…",
     quit: "Quit",
   }
 }
@@ -425,7 +425,7 @@ mod tests {
     assert_eq!(labels_a.toggle_play_pause, "Play");
     assert_eq!(labels_a.click_through_label, "Click-Through Mode");
     assert!(!labels_a.click_through_checked);
-    assert_eq!(labels_a.open_setup, "Open Setup…");
+    assert_eq!(labels_a.open_setup, "Open Settings…");
     assert_eq!(labels_a.quit, "Quit");
 
     let hidden_playing_ct = TrayStateSnapshot {
@@ -438,7 +438,7 @@ mod tests {
     assert_eq!(labels_b.toggle_play_pause, "Pause");
     assert_eq!(labels_b.click_through_label, "Click-Through Mode");
     assert!(labels_b.click_through_checked);
-    assert_eq!(labels_b.open_setup, "Open Setup…");
+    assert_eq!(labels_b.open_setup, "Open Settings…");
     assert_eq!(labels_b.quit, "Quit");
   }
 
@@ -613,7 +613,7 @@ mod tests {
     assert!(matches!(menu[3], MenuItem::Separator));
     match &menu[4] {
       MenuItem::Standard(item) => {
-        assert_eq!(item.label, "Open Setup…");
+        assert_eq!(item.label, "Open Settings…");
         (item.activate)(&mut tray);
       }
       other => panic!("expected StandardItem at index 4, got {other:?}"),

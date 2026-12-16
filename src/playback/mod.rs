@@ -54,7 +54,9 @@ pub struct PlaybackController {
   state: PlaybackState,
   manual_wpm: u16,
   countdown_enabled: bool,
+  countdown_after_pause: bool,
   countdown_seconds: u8,
+  paused_manually: bool,
   scroll_y: f32,
   target_y: f32,
   velocity: f32,
@@ -74,7 +76,9 @@ impl PlaybackController {
       state: PlaybackState::Paused,
       manual_wpm: manual_wpm.clamp(MIN_WPM, MAX_WPM),
       countdown_enabled,
+      countdown_after_pause: false,
       countdown_seconds,
+      paused_manually: false,
       scroll_y: 0.0,
       target_y: 0.0,
       velocity: 0.0,
@@ -155,6 +159,16 @@ impl PlaybackController {
     self.countdown_seconds = seconds;
   }
 
+  /// Controls whether resuming from a manual pause triggers the pre-roll countdown.
+  pub fn set_countdown_after_pause(&mut self, enabled: bool) {
+    self.countdown_after_pause = enabled;
+  }
+
+  /// Returns whether resuming from a manual pause triggers the pre-roll countdown.
+  pub fn countdown_after_pause(&self) -> bool {
+    self.countdown_after_pause
+  }
+
   /// Returns the index of the current token near the reading line.
   pub fn current_token_idx(&self) -> usize {
     self.current_token_idx
@@ -162,12 +176,51 @@ impl PlaybackController {
 
   /// Toggles between paused and playing states; an active countdown pauses.
   pub fn toggle_play_pause(&mut self) {
-    self.state = match self.state {
-      PlaybackState::Paused => PlaybackState::Playing,
-      PlaybackState::Countdown { .. } | PlaybackState::Playing => PlaybackState::Paused,
-    };
-    if self.state == PlaybackState::Paused {
-      self.voice_is_speaking = false;
+    match self.state {
+      PlaybackState::Paused => {
+        self.paused_manually = false;
+        self.state = PlaybackState::Playing;
+      }
+      PlaybackState::Playing => {
+        self.paused_manually = true;
+        self.voice_is_speaking = false;
+        self.state = PlaybackState::Paused;
+      }
+      PlaybackState::Countdown { .. } => {
+        self.voice_is_speaking = false;
+        self.state = PlaybackState::Paused;
+      }
+    }
+  }
+
+  /// Interactive Play/Pause toggle honoring start countdown and optional countdown-after-pause.
+  pub fn toggle_play_pause_interactive(&mut self) {
+    match self.state {
+      PlaybackState::Paused => {
+        let should_countdown = if self.paused_manually {
+          self.countdown_after_pause
+        } else {
+          self.countdown_enabled && self.countdown_seconds > 0
+        };
+        if should_countdown {
+          self.voice_is_speaking = false;
+          self.state = PlaybackState::Countdown {
+            remaining_secs: f32::from(self.countdown_seconds.max(1)),
+          };
+        } else {
+          self.paused_manually = false;
+          self.state = PlaybackState::Playing;
+        }
+      }
+      PlaybackState::Playing => {
+        self.paused_manually = true;
+        self.voice_is_speaking = false;
+        self.state = PlaybackState::Paused;
+      }
+      PlaybackState::Countdown { .. } => {
+        self.voice_is_speaking = false;
+        self.state = PlaybackState::Paused;
+      }
     }
   }
 
@@ -179,11 +232,13 @@ impl PlaybackController {
         remaining_secs: f32::from(self.countdown_seconds),
       };
     } else {
+      self.paused_manually = false;
       self.state = PlaybackState::Playing;
     }
   }
 
-  /// Resets scroll state to the top of the script and optionally starts a countdown.
+  /// Resets scroll state to the top of the script; restarting (`with_countdown = true`) always
+  /// displays the pre-roll countdown before playback resumes.
   pub fn reset_to_top(&mut self, with_countdown: bool) {
     self.scroll_y = 0.0;
     self.target_y = 0.0;
@@ -193,8 +248,11 @@ impl PlaybackController {
     self.voice_lead_px = 0.0;
     self.voice_is_speaking = false;
     self.last_voice_token_idx = None;
+    self.paused_manually = false;
     if with_countdown {
-      self.start_with_countdown();
+      self.state = PlaybackState::Countdown {
+        remaining_secs: f32::from(self.countdown_seconds.max(1)),
+      };
     } else {
       self.state = PlaybackState::Paused;
     }
@@ -322,6 +380,7 @@ impl PlaybackController {
     if let PlaybackState::Countdown { remaining_secs } = self.state {
       let next_remaining = remaining_secs - raw_dt;
       if next_remaining <= 0.0 {
+        self.paused_manually = false;
         self.state = PlaybackState::Playing;
       } else {
         self.state = PlaybackState::Countdown {

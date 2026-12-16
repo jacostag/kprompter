@@ -72,8 +72,10 @@ fn fs_scrim(in: FullscreenOut) -> @location(0) vec4<f32> {
   out = over_premul(u.border_rgba * border_band, out);
 
   let dy_line = abs(px.y - u.reading_line_y_px);
-  let line_alpha = (1.0 - smoothstep(0.5, 1.8, dy_line)) * mask;
-  let horiz_env = smoothstep(0.0, 0.04, in.uv.x) * (1.0 - smoothstep(0.96, 1.0, in.uv.x));
+  let line_core = 1.0 - smoothstep(1.25, 2.5, dy_line);
+  let line_glow = (1.0 - smoothstep(2.0, 6.0, dy_line)) * 0.25;
+  let line_alpha = min(1.0, line_core + line_glow) * mask;
+  let horiz_env = smoothstep(0.0, 0.02, in.uv.x) * (1.0 - smoothstep(0.98, 1.0, in.uv.x));
   out = over_premul(u.reading_line_rgba * (line_alpha * horiz_env), out);
 
   if u.flags.x != 0u {

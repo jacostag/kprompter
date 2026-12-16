@@ -57,8 +57,8 @@ pub struct CliArgs {
   #[arg(value_name = "SCRIPT")]
   pub script: Option<String>,
 
-  /// Open the Setup / Settings window on launch
-  #[arg(long)]
+  /// Open the Settings window on launch
+  #[arg(long = "settings", alias = "setup")]
   pub setup: bool,
 
   /// Override the Wayland overlay shell mode (layer or toplevel)

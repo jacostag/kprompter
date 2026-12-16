@@ -137,9 +137,9 @@ During Markdown parsing + text shaping (triggered only on load, edit, live-reloa
 
 ### 5.3 Visual & Readability Features
 
-- **Reading Line / Eye-Line Marker:** Configurable vertical anchor (default: top 25–30% of viewport) aligned closely with the physical webcam lens.
+- **Reading Line / Eye-Line Marker:** High-visibility golden-yellow horizontal anchor with subtle glow at a configurable vertical position (default: top 25–30% of viewport) aligned closely with the physical webcam lens.
 - **Progress & Remaining Time Readout:** Subtle, unobtrusive corner indicator (e.g., `42% • ~2:15 left`) dynamically estimated from the speaker's rolling WPM (or configured manual WPM).
-- **Optional 3-2-1 Countdown:** Configurable pre-roll countdown overlay when starting or resetting a take.
+- **Large Red 3-2-1 Countdown:** Prominent centered red countdown overlay that always appears on take restart (`R` / `Home` / HUD `Reset`), optionally appears on initial start, and offers an opt-in setting to also count down when resuming after a manual pause.
 - **Edge Fade Masks:** GPU shader alpha-fade at the top and bottom 10% of the text viewport so lines appear/disappear gracefully.
 - **Color Themes:** High-contrast dark translucent default (`#000000` at 78% opacity, `#F5F5F5` text, `#FFD166` headings), light mode, chroma-key modes, and fully configurable font family/size/line-height/margins.
 - **Beam-Splitter Mirroring:** Optional horizontal and/or vertical text flip via a single projection matrix flip in the GPU vertex shader for physical glass teleprompters.
@@ -189,7 +189,7 @@ Rather than transcribing speech freely, the aligner solves a **constrained seque
 | **Stumble / Retake ("take 2")**        | Speaker restarts a sentence → Local Window fails >1.0s while ≥3 consecutive tokens match in Backward Retake Window → cursor smoothly rewinds to the restarted line and re-locks.    |
 | **Returning to script after ad-lib**   | As soon as 2–3 consecutive words match inside Local or Recovery Window, Aligner locks back onto the matched token and smoothly catches up.                                          |
 | **Skipping a paragraph**               | If Local Window fails for >1.5s while ≥3 consecutive tokens match in Forward Skip Window with high confidence, cursor smoothly fast-scrolls to the new section.                     |
-| **Manual Scroll / Jump**               | User scroll wheel or hotkey immediately updates `cursor_idx` to the token at the reading line and clears the ASR sliding tail buffer so old words don't pull the cursor back.       |
+| **Manual Scroll / Rewind / Jump**      | User scroll wheel, rewind/forward hotkeys (`Left`/`Right`, `PageUp`/`PageDown`), or HUD `<<` immediately updates `cursor_idx` to the reading line and clears the ASR tail buffer.    |
 
 ### 6.4 Smooth Scroll Kinematics (60–144Hz)
 
@@ -254,22 +254,24 @@ To avoid fragile unsafe `wgpu_hal` `DMA-BUF` / DRM-modifier interop across AMD/I
 
 ### 9.2 Application Modes
 
-1. **Setup / Settings Mode (On-Demand `xdg_toplevel` Window rendered via `egui-wgpu`):**
-   - Lazily created when opened and torn down on close to free UI resources.
-   - Script loader + quick-edit box + paste button.
-   - PipeWire mic selector + **live VU meter** (to verify input gain and prevent recording silence or the wrong source).
-   - ASR language/model selector & on-demand model downloader (with progress bar & SHA-256 verification).
-   - Target monitor (`wl_output`) selector, overlay shell mode (`wlr-layer-shell` vs `xdg_toplevel`), font/theme/opacity/margin/mirror/countdown controls, Manual WPM fallback speed, and Webcam settings (Phase 3).
+1. **Settings Window (On-Demand Two-Tab `xdg_toplevel` Window rendered via `egui-wgpu`):**
+   - Lazily created when opened (`S`, HUD `Settings`, Tray `Open Settings…`, or `--settings` / `--setup`) and torn down on close to free UI resources.
+   - **Tab 1 — Script (Main / Default):** Spacious Markdown quick-edit buffer, XDG FileChooser `.md` loader, one-click clipboard paste, Apply, and Save to File controls.
+   - **Tab 2 — Configuration:**
+     - Target monitor (`wl_output`) selector, overlay shell mode (`wlr-layer-shell` vs `xdg_toplevel`), font/theme/opacity/margin/mirror controls.
+     - Playback & Countdown controls (Manual WPM speed, countdown seconds, countdown on start, **countdown after manual pause**, progress/ETA toggle).
+     - PipeWire mic selector + **live VU meter** (to verify input gain and prevent recording silence or the wrong source).
+     - Voice Sync & ASR Models: clear **Silero VAD (`Active (Always On)`)** status alongside the ASR language/model selector & on-demand model downloader (with progress bar & SHA-256 verification), and Webcam settings (Phase 3).
 2. **Teleprompter Overlay Mode (`wlr-layer-shell` primary / `xdg_toplevel` fallback):**
    - Minimalist translucent HUD anchored near top-center of the pinned monitor (directly under the webcam), **interactive by default** (draggable/resizable/scrollable).
-   - Subtle floating control HUD (`egui-wgpu`) on hover (Play/Pause Sync, Voice vs. Manual WPM toggle, Mic Mute, Reset + Countdown, Toggle Webcam, Toggle Click-Through, Open Setup, Hide Overlay).
+   - Subtle floating control HUD (`egui-wgpu`) on hover (Play/Pause, Rewind `<<`, Reset + Countdown, Voice vs. Manual WPM toggle, Mic Mute, Speed +/-, Toggle Click-Through, Settings, Hide Overlay).
    - In Click-Through mode, a tiny persistent corner pill remains clickable/hoverable to re-open the HUD at any time.
 
 ### 9.3 Global Shortcuts, Tray & IPC (Wayland-Compliant)
 
 Because Wayland intentionally blocks applications from sniffing global keystrokes:
 
-- **Plasma 6 Tray Icon (`StatusNotifierItem` via `ksni`):** Quick menu for Show/Hide, Play/Pause, Toggle Click-Through, Open Setup, and Quit.
+- **Plasma 6 Tray Icon (`StatusNotifierItem` via `ksni`):** Quick menu for Show/Hide, Play/Pause, Toggle Click-Through, Open Settings, and Quit.
 - **`xdg-desktop-portal` GlobalShortcuts (`org.freedesktop.portal.GlobalShortcuts`):** Native Plasma 6 global hotkeys for Play/Pause, Reset, Speed +/-, Toggle Click-Through, and Toggle Overlay.
 - **D-Bus & CLI Control:** Expose `org.kprompter.Control` over session D-Bus + CLI subcommands (`kprompter ctl pause`, `toggle-clickthrough`, `reset`, `jump-heading 2`, `load /path/to/script.md`) so users on any compositor (Plasma custom shortcuts, Sway, Hyprland, Stream Deck / foot pedals) can bind controls reliably.
 

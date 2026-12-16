@@ -13,7 +13,7 @@ use crate::script::{BlockKind, ScriptDocument, StyleFlags, heading_scale};
 use crate::wayland::input_region::RectI32;
 
 /// Prompt displayed when no script content is currently loaded.
-pub const EMPTY_SCRIPT_PROMPT: &str = "Drop a .md file, paste from clipboard, or open Setup (S)";
+pub const EMPTY_SCRIPT_PROMPT: &str = "Drop a .md file, paste from clipboard, or open Settings (S)";
 
 const OVERLAY_WGSL: &str = include_str!("shaders/overlay.wgsl");
 const CORNER_RADIUS_LOGICAL_PX: f32 = 14.0;
@@ -58,7 +58,7 @@ pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
       cue_rgba: [0x7D, 0xD3, 0xFC, 0xEE],
       muted_rgba: [0xB8, 0xC0, 0xCC, 0xD8],
       countdown_rgba: [0xEF, 0x44, 0x44, 0xFF],
-      reading_line_rgba: premul([1.0, 0.8196, 0.40], 0.35),
+      reading_line_rgba: premul([1.0, 0.8196, 0.40], 0.78),
       corner_pill_rgba: premul([0.96, 0.96, 0.96], 0.55),
       border_rgba: premul([1.0, 1.0, 1.0], 0.14),
     },
@@ -69,7 +69,7 @@ pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
       cue_rgba: [0x03, 0x69, 0xA1, 0xFF],
       muted_rgba: [0x4B, 0x55, 0x63, 0xE0],
       countdown_rgba: [0xDC, 0x26, 0x26, 0xFF],
-      reading_line_rgba: premul([0.7059, 0.3255, 0.0353], 0.30),
+      reading_line_rgba: premul([0.8510, 0.4667, 0.0235], 0.72),
       corner_pill_rgba: premul([0.0667, 0.0941, 0.1529], 0.45),
       border_rgba: premul([0.0667, 0.0941, 0.1529], 0.16),
     },
@@ -80,7 +80,7 @@ pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
       cue_rgba: [0xBA, 0xE6, 0xFD, 0xFF],
       muted_rgba: [0xF1, 0xF5, 0xF9, 0xE6],
       countdown_rgba: [0xEF, 0x44, 0x44, 0xFF],
-      reading_line_rgba: premul([1.0, 1.0, 1.0], 0.35),
+      reading_line_rgba: premul([1.0, 0.85, 0.30], 0.78),
       corner_pill_rgba: premul([1.0, 1.0, 1.0], 0.50),
       border_rgba: premul([1.0, 1.0, 1.0], 0.18),
     },
@@ -91,7 +91,7 @@ pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
       cue_rgba: [0x99, 0xF6, 0xE4, 0xFF],
       muted_rgba: [0xE2, 0xE8, 0xF0, 0xE6],
       countdown_rgba: [0xEF, 0x44, 0x44, 0xFF],
-      reading_line_rgba: premul([1.0, 1.0, 1.0], 0.35),
+      reading_line_rgba: premul([1.0, 0.85, 0.30], 0.78),
       corner_pill_rgba: premul([1.0, 1.0, 1.0], 0.50),
       border_rgba: premul([1.0, 1.0, 1.0], 0.18),
     },
@@ -100,6 +100,16 @@ pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
 
 fn premul(rgb: [f32; 3], alpha: f32) -> [f32; 4] {
   [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha]
+}
+
+/// Computes the logical font size for the centered red countdown digit.
+pub(crate) fn countdown_font_size(logical_h: f32) -> f32 {
+  let safe_h = if logical_h.is_finite() {
+    logical_h.max(0.0)
+  } else {
+    260.0
+  };
+  (safe_h * 0.68).clamp(72.0, 220.0)
 }
 
 fn srgb_channel_to_linear(c: f32) -> f32 {
@@ -981,7 +991,7 @@ impl OverlayRenderer {
       let status_text = format_overlay_footer_status(&params);
       self.prepare_progress_text(wrap_w, palette.muted_rgba, &status_text);
     }
-    let countdown_size = (logical_h * 0.36).clamp(44.0, 96.0);
+    let countdown_size = countdown_font_size(logical_h);
     if let Some(digit) = countdown_digit {
       self.prepare_countdown_text(logical_w, countdown_size, palette.countdown_rgba, digit);
     }
@@ -1013,7 +1023,7 @@ impl OverlayRenderer {
       overlay_areas.push(TextArea {
         buffer: &self.countdown_buffer,
         left: 0.0,
-        top: (logical_h * 0.5 - countdown_size * 0.65).max(0.0) * scale,
+        top: ((logical_h - countdown_size * 1.1) * 0.5).max(0.0) * scale,
         scale,
         bounds: full_bounds,
         default_color: to_glyphon_color(palette.countdown_rgba),
@@ -1212,10 +1222,10 @@ impl OverlayRenderer {
     self.cached_countdown_key = Some(key);
     let attrs = Attrs::new()
       .family(Family::SansSerif)
-      .weight(Weight::BOLD)
+      .weight(Weight::EXTRA_BOLD)
       .color(to_glyphon_color(color));
     self.countdown_buffer.set_metrics_and_size(
-      Metrics::new(font_size, font_size * 1.15),
+      Metrics::new(font_size, font_size * 1.1),
       Some(logical_w.max(64.0)),
       None,
     );
@@ -1247,6 +1257,16 @@ mod tests {
     assert_eq!(palette.text_rgba, [0xF5, 0xF5, 0xF5, 0xFF]);
     assert_eq!(palette.heading_rgba, [0xFF, 0xD1, 0x66, 0xFF]);
     assert_eq!(palette.countdown_rgba, [0xEF, 0x44, 0x44, 0xFF]);
+    assert!(
+      palette.reading_line_rgba[3] >= 0.70,
+      "reading line should be clearly visible (alpha >= 0.70), got {}",
+      palette.reading_line_rgba[3]
+    );
+    assert!(
+      countdown_font_size(260.0) >= 150.0,
+      "countdown digit should be large and prominent, got {}",
+      countdown_font_size(260.0)
+    );
   }
 
   #[test]

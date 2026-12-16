@@ -70,6 +70,7 @@ impl Default for FontConfig {
 pub struct PlaybackConfig {
   pub manual_wpm: u16,
   pub countdown_enabled: bool,
+  pub countdown_after_pause: bool,
   pub countdown_seconds: u8,
   pub show_progress_eta: bool,
 }
@@ -79,6 +80,7 @@ impl Default for PlaybackConfig {
     Self {
       manual_wpm: 140,
       countdown_enabled: true,
+      countdown_after_pause: false,
       countdown_seconds: 3,
       show_progress_eta: true,
     }

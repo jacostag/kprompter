@@ -172,8 +172,48 @@ fn reset_to_top_clears_scroll_and_handles_countdown_settings() {
   ctrl.toggle_play_pause();
   assert_eq!(ctrl.state(), PlaybackState::Paused);
 
+  // Restart (`reset_to_top(true)`) always shows the red countdown even if `countdown_enabled` is false.
+  ctrl.set_countdown(false, 3);
+  ctrl.reset_to_top(true);
+  assert!(matches!(
+    ctrl.state(),
+    PlaybackState::Countdown { remaining_secs } if (remaining_secs - 3.0).abs() < f32::EPSILON
+  ));
+
+  // Explicit `start_with_countdown` still respects `countdown_enabled = false`.
   ctrl.set_countdown(false, 0);
   ctrl.start_with_countdown();
+  assert_eq!(ctrl.state(), PlaybackState::Playing);
+}
+
+#[test]
+fn countdown_after_manual_pause_respects_config_option() {
+  let tokens = sample_tokens(120);
+  let mut ctrl = PlaybackController::new(140, true, 3);
+  assert!(!ctrl.countdown_after_pause());
+
+  // Initial start from top enters countdown when countdown_enabled is true.
+  ctrl.toggle_play_pause_interactive();
+  assert!(matches!(ctrl.state(), PlaybackState::Countdown { .. }));
+  ctrl.tick(3.1, &tokens, 80.0, 1152.0);
+  assert_eq!(ctrl.state(), PlaybackState::Playing);
+
+  // Manual pause + resume with countdown_after_pause=false resumes immediately.
+  ctrl.toggle_play_pause_interactive();
+  assert_eq!(ctrl.state(), PlaybackState::Paused);
+  ctrl.toggle_play_pause_interactive();
+  assert_eq!(ctrl.state(), PlaybackState::Playing);
+
+  // Manual pause + resume with countdown_after_pause=true triggers countdown.
+  ctrl.set_countdown_after_pause(true);
+  ctrl.toggle_play_pause_interactive();
+  assert_eq!(ctrl.state(), PlaybackState::Paused);
+  ctrl.toggle_play_pause_interactive();
+  assert!(matches!(
+    ctrl.state(),
+    PlaybackState::Countdown { remaining_secs } if (remaining_secs - 3.0).abs() < f32::EPSILON
+  ));
+  ctrl.tick(3.1, &tokens, 80.0, 1152.0);
   assert_eq!(ctrl.state(), PlaybackState::Playing);
 }
 

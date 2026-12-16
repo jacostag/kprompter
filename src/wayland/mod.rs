@@ -77,8 +77,8 @@ use crate::speech::{
 };
 use crate::tray::{TrayHandle, TrayStateSnapshot};
 use crate::ui::{
-  HudSnapshot, SetupUiState, UiAction, copy_clipboard_text, draw_overlay_hud, draw_setup_ui,
-  file_uri_to_path, open_markdown_file_dialog, read_clipboard_text,
+  HudSnapshot, SettingsTab, SetupUiState, UiAction, copy_clipboard_text, draw_overlay_hud,
+  draw_setup_ui, file_uri_to_path, open_markdown_file_dialog, read_clipboard_text,
 };
 
 use drag::{DragMode, DragResizeController};
@@ -87,7 +87,7 @@ use input_region::{InputRegionState, RectI32};
 
 const APP_ID: &str = "org.kprompter.Kprompter";
 const APP_TITLE: &str = "Kprompter";
-const SETUP_TITLE: &str = "Kprompter Setup";
+const SETUP_TITLE: &str = "Kprompter Settings";
 const SETUP_DEFAULT_WIDTH: u32 = 640;
 const SETUP_DEFAULT_HEIGHT: u32 = 720;
 const SETUP_MIN_WIDTH: u32 = 460;
@@ -563,11 +563,12 @@ impl WaylandApp {
       None => (ScriptDocument::default(), None, String::new()),
     };
 
-    let playback = PlaybackController::new(
+    let mut playback = PlaybackController::new(
       config.playback.manual_wpm,
       config.playback.countdown_enabled,
       config.playback.countdown_seconds,
     );
+    playback.set_countdown_after_pause(config.playback.countdown_after_pause);
     let input_region = InputRegionState::new(!config.overlay_interactive_default);
     let models_dir = AppConfig::models_dir();
     let installed_models = scan_installed_models(&models_dir);
@@ -858,12 +859,16 @@ impl WaylandApp {
     true
   }
 
-  /// Dispatches an overlay keyboard shortcut (`Space`, `Up`/`Down`, `R`/`Home`, `C`, `S`, `Escape`).
+  /// Dispatches an overlay keyboard shortcut (`Space`, `Up`/`Down`, `Left`/`Right`, `PageUp`/`PageDown`, `R`/`Home`, `C`, `S`, `Escape`).
   pub fn handle_key_shortcut(&mut self, keysym: Keysym) {
     match keysym {
       Keysym::space => self.handle_ui_action(UiAction::TogglePlayPause),
       Keysym::Up => self.handle_ui_action(UiAction::AdjustWpm(10)),
       Keysym::Down => self.handle_ui_action(UiAction::AdjustWpm(-10)),
+      Keysym::Left => self.handle_ui_action(UiAction::StepScrollLines(-3)),
+      Keysym::Right => self.handle_ui_action(UiAction::StepScrollLines(3)),
+      Keysym::Page_Up => self.handle_ui_action(UiAction::StepScrollLines(-6)),
+      Keysym::Page_Down => self.handle_ui_action(UiAction::StepScrollLines(6)),
       Keysym::r | Keysym::R | Keysym::Home => {
         self.handle_ui_action(UiAction::Reset {
           with_countdown: true,
@@ -916,7 +921,7 @@ impl WaylandApp {
   pub fn handle_ui_action(&mut self, action: UiAction) {
     match action {
       UiAction::TogglePlayPause => {
-        self.playback.toggle_play_pause();
+        self.playback.toggle_play_pause_interactive();
         self.sync_speech_worker_paused();
         if self.playback.state() == PlaybackState::Playing {
           self.notify_speech_manual_jump(self.playback.current_token_idx());
@@ -934,6 +939,23 @@ impl WaylandApp {
         self.spring_settling_until = None;
         self.needs_redraw = true;
         self.ensure_playback_timer();
+      }
+      UiAction::StepScrollLines(lines) => {
+        if lines != 0 {
+          self.pending_reanchor_token = None;
+          let line_h = (self.config.font.base_size_px * self.config.font.line_height).max(24.0);
+          let dy_px = lines as f32 * line_h;
+          let reading_line_y = self.reading_line_y();
+          self.playback.manual_scroll_delta(
+            dy_px,
+            &self.script_doc.tokens,
+            reading_line_y,
+            self.content_height,
+          );
+          self.notify_speech_manual_jump(self.playback.current_token_idx());
+          self.mark_spring_settling();
+          self.needs_redraw = true;
+        }
       }
       UiAction::AdjustWpm(delta) => {
         self.playback.adjust_wpm(delta);
@@ -1224,6 +1246,9 @@ impl WaylandApp {
       new_cfg.playback.countdown_enabled,
       new_cfg.playback.countdown_seconds,
     );
+    self
+      .playback
+      .set_countdown_after_pause(new_cfg.playback.countdown_after_pause);
 
     self.config = new_cfg;
     self.config_dirty = true;
@@ -1634,6 +1659,12 @@ impl WaylandApp {
     self.set_status_message(reason);
     if self.should_open_setup_on_voice_fallback(open_setup) {
       self.open_setup_window();
+      if let Some(rt) = &mut self.wayland
+        && let Some(setup) = &mut rt.setup_window
+      {
+        setup.state.active_tab = SettingsTab::Configuration;
+        setup.needs_redraw = true;
+      }
     }
     if !self.setup_open {
       self.stop_audio_capture();
@@ -1947,11 +1978,12 @@ impl WaylandApp {
 
   #[cfg(test)]
   pub(crate) fn new_for_test(config: AppConfig) -> Self {
-    let playback = PlaybackController::new(
+    let mut playback = PlaybackController::new(
       config.playback.manual_wpm,
       config.playback.countdown_enabled,
       config.playback.countdown_seconds,
     );
+    playback.set_countdown_after_pause(config.playback.countdown_after_pause);
     let input_region = InputRegionState::new(!config.overlay_interactive_default);
     let logical_w = config.geometry.width.max(DragResizeController::MIN_WIDTH);
     let logical_h = config.geometry.height.max(DragResizeController::MIN_HEIGHT);
@@ -4805,9 +4837,34 @@ mod tests {
     assert!(!app.should_exit());
 
     app.handle_key_shortcut(Keysym::space);
-    assert_eq!(app.playback().state(), PlaybackState::Playing);
+    assert!(matches!(
+      app.playback().state(),
+      PlaybackState::Countdown { .. }
+    ));
     app.handle_key_shortcut(Keysym::space);
     assert_eq!(app.playback().state(), PlaybackState::Paused);
+
+    // Rewind/forward shortcuts (Left/Right/PageUp/PageDown) adjust scroll target and bump speech epoch.
+    app.content_height = 1200.0;
+    let epoch_before = app.speech_epoch;
+    app.handle_key_shortcut(Keysym::Page_Down);
+    assert!(app.speech_epoch > epoch_before);
+    assert!(app.playback.is_settling());
+    for _ in 0..120 {
+      app.poll_and_tick_playback(1.0 / 60.0);
+    }
+    let after_fwd = app.playback.scroll_y();
+    assert!(after_fwd > 100.0);
+
+    app.handle_key_shortcut(Keysym::Left);
+    for _ in 0..120 {
+      app.poll_and_tick_playback(1.0 / 60.0);
+    }
+    assert!(
+      app.playback.scroll_y() < after_fwd - 50.0,
+      "Left shortcut should rewind scroll (before={after_fwd}, after={})",
+      app.playback.scroll_y()
+    );
 
     app.handle_key_shortcut(Keysym::Up);
     assert_eq!(app.playback().manual_wpm(), 150);

@@ -24,6 +24,7 @@ fn defaults_match_openspec_values() {
   assert!((cfg.font.line_height - 1.45).abs() < 1e-4);
   assert!((cfg.font.padding_x - 32.0).abs() < 1e-4);
   assert!(cfg.playback.countdown_enabled);
+  assert!(!cfg.playback.countdown_after_pause);
   assert!(cfg.playback.show_progress_eta);
 }
 
@@ -49,7 +50,7 @@ fn toml_roundtrip_preserves_all_fields() {
   let dir = std::env::temp_dir().join(format!("kprompter_cfg_test_{}", std::process::id()));
   let _ = std::fs::remove_dir_all(&dir);
   let path = dir.join("config.toml");
-  let cfg = AppConfig {
+  let mut cfg = AppConfig {
     shell_mode: ShellMode::XdgToplevel,
     pinned_output: Some("HDMI-A-1".into()),
     geometry: OverlayGeometry {
@@ -60,6 +61,7 @@ fn toml_roundtrip_preserves_all_fields() {
     },
     ..Default::default()
   };
+  cfg.playback.countdown_after_pause = true;
   cfg.save(&path).unwrap();
   let loaded = AppConfig::load_or_default(&path);
   assert!(loaded.warning.is_none());
@@ -107,6 +109,9 @@ fn cli_parses_flags_and_script_sources() {
   assert!(file.setup);
   assert_eq!(file.shell, Some(ShellMode::XdgToplevel));
   assert_eq!(file.wpm, Some(175));
+
+  let settings = CliArgs::try_parse_from(["kprompter", "--settings"]).unwrap();
+  assert!(settings.setup);
 
   let stdin = CliArgs::try_parse_from(["kprompter", "-", "--shell", "layer"]).unwrap();
   assert_eq!(stdin.script_source(), ScriptSource::Stdin);

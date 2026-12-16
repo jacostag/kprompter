@@ -15,9 +15,18 @@ use crate::speech::{DownloadProgress, DownloadStage, ModelKind, ModelManager};
 use crate::ui::UiAction;
 use crate::wayland::OutputInfo;
 
-/// Mutable UI state for the on-demand `Kprompter Setup` window.
+/// Active tab inside the on-demand `Kprompter Settings` window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+  #[default]
+  Script,
+  Configuration,
+}
+
+/// Mutable UI state for the on-demand `Kprompter Settings` window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetupUiState {
+  pub active_tab: SettingsTab,
   pub script_text: String,
   pub script_path: Option<PathBuf>,
   pub script_dirty: bool,
@@ -35,6 +44,7 @@ impl SetupUiState {
   /// Builds an initial [`SetupUiState`] snapshot from active runtime configuration and script buffer.
   pub fn from_app(config: &AppConfig, script_text: String, script_path: Option<PathBuf>) -> Self {
     Self {
+      active_tab: SettingsTab::Script,
       script_text,
       script_path,
       script_dirty: false,
@@ -50,7 +60,7 @@ impl SetupUiState {
   }
 }
 
-/// Draws the on-demand `Kprompter Setup` window contents and returns emitted [`UiAction`]s.
+/// Draws the on-demand `Kprompter Settings` window contents and returns emitted [`UiAction`]s.
 pub fn draw_setup_ui(
   egui_ctx: &egui::Context,
   state: &mut SetupUiState,
@@ -64,7 +74,7 @@ pub fn draw_setup_ui(
   egui_ctx.root_ui(|ui| {
     egui::CentralPanel::default().show(ui, |ui| {
       ui.horizontal(|ui| {
-        ui.heading("Kprompter Setup");
+        ui.heading("Kprompter Settings");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
           if ui.button("Quit").clicked() {
             actions.push(UiAction::Quit);
@@ -82,217 +92,21 @@ pub fn draw_setup_ui(
         ui.colored_label(egui::Color32::from_rgb(130, 210, 255), status);
       }
 
+      ui.add_space(4.0);
+      ui.horizontal(|ui| {
+        ui.selectable_value(&mut state.active_tab, SettingsTab::Script, "Script");
+        ui.selectable_value(
+          &mut state.active_tab,
+          SettingsTab::Configuration,
+          "Configuration",
+        );
+      });
       ui.separator();
 
-      egui::ScrollArea::vertical()
-        .id_salt("kprompter_setup_scroll")
-        .show(ui, |ui| {
-          ui.group(|ui| {
-            ui.label(egui::RichText::new("Script").strong());
-            let path_label = state
-              .script_path
-              .as_ref()
-              .map(|p| p.display().to_string())
-              .unwrap_or_else(|| "Buffer (no backing file)".to_string());
-            ui.horizontal_wrapped(|ui| {
-              ui.label(format!("Source: {path_label}"));
-              if state.script_dirty {
-                ui.colored_label(egui::Color32::from_rgb(255, 209, 102), "(unsaved)");
-              }
-            });
-
-            ui.horizontal(|ui| {
-              if ui.button("Open .md…").clicked() {
-                actions.push(UiAction::OpenFileDialog);
-              }
-              if ui.button("Paste from Clipboard").clicked() {
-                actions.push(UiAction::PasteFromClipboard);
-              }
-              if ui.button("Apply").clicked() {
-                state.script_dirty = false;
-                actions.push(UiAction::ApplyScriptEdit {
-                  text: state.script_text.clone(),
-                  save_to_disk: false,
-                });
-              }
-              let can_save = state.script_path.is_some();
-              if ui
-                .add_enabled(can_save, egui::Button::new("Save to File"))
-                .clicked()
-              {
-                state.script_dirty = false;
-                actions.push(UiAction::ApplyScriptEdit {
-                  text: state.script_text.clone(),
-                  save_to_disk: true,
-                });
-              }
-            });
-
-            let edit_resp = ui.add(
-              egui::TextEdit::multiline(&mut state.script_text)
-                .desired_width(f32::INFINITY)
-                .desired_rows(7),
-            );
-            if edit_resp.changed() {
-              state.script_dirty = true;
-            }
-          });
-
-          ui.add_space(6.0);
-
-          ui.group(|ui| {
-            ui.label(egui::RichText::new("Overlay Window & Monitor").strong());
-
-            let selected_monitor = state
-              .draft_config
-              .pinned_output
-              .as_deref()
-              .unwrap_or("Auto (Primary)");
-            egui::ComboBox::from_label("Monitor")
-              .selected_text(selected_monitor)
-              .show_ui(ui, |ui| {
-                ui.selectable_value(
-                  &mut state.draft_config.pinned_output,
-                  None,
-                  "Auto (Primary)",
-                );
-                for output in outputs {
-                  let label = if output.description.is_empty() {
-                    format!(
-                      "{} ({}×{})",
-                      output.name, output.logical_size.0, output.logical_size.1
-                    )
-                  } else {
-                    format!(
-                      "{} — {} ({}×{})",
-                      output.name, output.description, output.logical_size.0, output.logical_size.1
-                    )
-                  };
-                  ui.selectable_value(
-                    &mut state.draft_config.pinned_output,
-                    Some(output.name.clone()),
-                    label,
-                  );
-                }
-              });
-
-            ui.horizontal(|ui| {
-              ui.label("Shell Mode:");
-              ui.radio_value(
-                &mut state.draft_config.shell_mode,
-                ShellMode::LayerShell,
-                "Layer Shell (wlr-layer-shell)",
-              );
-              ui.radio_value(
-                &mut state.draft_config.shell_mode,
-                ShellMode::XdgToplevel,
-                "Floating Window (xdg_toplevel)",
-              );
-            });
-
-            ui.horizontal(|ui| {
-              ui.checkbox(
-                &mut state.draft_config.overlay_interactive_default,
-                "Start interactive on launch",
-              );
-              if ui.button("Toggle Click-Through").clicked() {
-                actions.push(UiAction::ToggleClickThrough);
-              }
-            });
-          });
-
-          ui.add_space(6.0);
-
-          ui.group(|ui| {
-            ui.label(egui::RichText::new("Appearance & Typography").strong());
-
-            egui::ComboBox::from_label("Theme")
-              .selected_text(theme_label(state.draft_config.theme))
-              .show_ui(ui, |ui| {
-                for preset in [
-                  ThemePreset::DarkTranslucent,
-                  ThemePreset::Light,
-                  ThemePreset::ChromaGreen,
-                  ThemePreset::ChromaBlue,
-                ] {
-                  ui.selectable_value(&mut state.draft_config.theme, preset, theme_label(preset));
-                }
-              });
-
-            ui.horizontal(|ui| {
-              ui.label("Font Family:");
-              ui.text_edit_singleline(&mut state.draft_config.font.family);
-            });
-
-            ui.add(
-              egui::Slider::new(&mut state.draft_config.font.base_size_px, 16.0..=96.0)
-                .step_by(1.0)
-                .text("Font Size (px)"),
-            );
-            ui.add(
-              egui::Slider::new(&mut state.draft_config.font.line_height, 1.0..=2.5)
-                .step_by(0.05)
-                .text("Line Height"),
-            );
-            ui.add(
-              egui::Slider::new(&mut state.draft_config.font.padding_x, 0.0..=120.0)
-                .step_by(2.0)
-                .text("Horizontal Padding (px)"),
-            );
-            ui.add(
-              egui::Slider::new(&mut state.draft_config.background_opacity, 0.1..=1.0)
-                .step_by(0.02)
-                .text("Background Opacity"),
-            );
-            ui.add(
-              egui::Slider::new(&mut state.draft_config.reading_line_ratio, 0.1..=0.8)
-                .step_by(0.02)
-                .text("Reading Line"),
-            );
-
-            ui.horizontal_wrapped(|ui| {
-              ui.checkbox(
-                &mut state.draft_config.blockquotes_are_cues,
-                "Blockquotes as cues",
-              );
-              ui.checkbox(&mut state.draft_config.mirror_horizontal, "Mirror H");
-              ui.checkbox(&mut state.draft_config.mirror_vertical, "Mirror V");
-            });
-          });
-
-          ui.add_space(6.0);
-
-          ui.group(|ui| {
-            ui.label(egui::RichText::new("Playback & Countdown").strong());
-
-            ui.add(
-              egui::Slider::new(
-                &mut state.draft_config.playback.manual_wpm,
-                MIN_WPM..=MAX_WPM,
-              )
-              .text("Manual Speed (WPM)"),
-            );
-            ui.checkbox(
-              &mut state.draft_config.playback.countdown_enabled,
-              "Enable Countdown",
-            );
-            ui.add_enabled(
-              state.draft_config.playback.countdown_enabled,
-              egui::Slider::new(&mut state.draft_config.playback.countdown_seconds, 1..=10)
-                .text("Countdown Seconds"),
-            );
-            ui.checkbox(
-              &mut state.draft_config.playback.show_progress_eta,
-              "Show Progress & ETA",
-            );
-          });
-
-          ui.add_space(6.0);
-          draw_audio_section(ui, state, &mut actions);
-
-          ui.add_space(6.0);
-          draw_voice_sync_section(ui, state, &mut actions);
-        });
+      match state.active_tab {
+        SettingsTab::Script => draw_script_tab(ui, state, &mut actions),
+        SettingsTab::Configuration => draw_configuration_tab(ui, state, outputs, &mut actions),
+      }
     });
   });
 
@@ -303,6 +117,231 @@ pub fn draw_setup_ui(
   }
 
   actions
+}
+
+fn draw_script_tab(ui: &mut egui::Ui, state: &mut SetupUiState, actions: &mut Vec<UiAction>) {
+  let path_label = state
+    .script_path
+    .as_ref()
+    .map(|p| p.display().to_string())
+    .unwrap_or_else(|| "Buffer (no backing file)".to_string());
+  ui.horizontal_wrapped(|ui| {
+    ui.label(format!("Source: {path_label}"));
+    if state.script_dirty {
+      ui.colored_label(egui::Color32::from_rgb(255, 209, 102), "(unsaved)");
+    }
+  });
+
+  ui.add_space(4.0);
+  ui.horizontal(|ui| {
+    if ui.button("Open .md…").clicked() {
+      actions.push(UiAction::OpenFileDialog);
+    }
+    if ui.button("Paste from Clipboard").clicked() {
+      actions.push(UiAction::PasteFromClipboard);
+    }
+    if ui.button("Apply").clicked() {
+      state.script_dirty = false;
+      actions.push(UiAction::ApplyScriptEdit {
+        text: state.script_text.clone(),
+        save_to_disk: false,
+      });
+    }
+    let can_save = state.script_path.is_some();
+    if ui
+      .add_enabled(can_save, egui::Button::new("Save to File"))
+      .clicked()
+    {
+      state.script_dirty = false;
+      actions.push(UiAction::ApplyScriptEdit {
+        text: state.script_text.clone(),
+        save_to_disk: true,
+      });
+    }
+  });
+
+  ui.add_space(6.0);
+  let editor_height = ui.available_height().max(200.0);
+  egui::ScrollArea::vertical()
+    .id_salt("kprompter_settings_script_scroll")
+    .show(ui, |ui| {
+      let edit_resp = ui.add_sized(
+        egui::vec2(ui.available_width(), editor_height),
+        egui::TextEdit::multiline(&mut state.script_text)
+          .desired_width(f32::INFINITY)
+          .desired_rows(20),
+      );
+      if edit_resp.changed() {
+        state.script_dirty = true;
+      }
+    });
+}
+
+fn draw_configuration_tab(
+  ui: &mut egui::Ui,
+  state: &mut SetupUiState,
+  outputs: &[OutputInfo],
+  actions: &mut Vec<UiAction>,
+) {
+  egui::ScrollArea::vertical()
+    .id_salt("kprompter_settings_config_scroll")
+    .show(ui, |ui| {
+      ui.group(|ui| {
+        ui.label(egui::RichText::new("Overlay Window & Monitor").strong());
+
+        let selected_monitor = state
+          .draft_config
+          .pinned_output
+          .as_deref()
+          .unwrap_or("Auto (Primary)");
+        egui::ComboBox::from_label("Monitor")
+          .selected_text(selected_monitor)
+          .show_ui(ui, |ui| {
+            ui.selectable_value(
+              &mut state.draft_config.pinned_output,
+              None,
+              "Auto (Primary)",
+            );
+            for output in outputs {
+              let label = if output.description.is_empty() {
+                format!(
+                  "{} ({}×{})",
+                  output.name, output.logical_size.0, output.logical_size.1
+                )
+              } else {
+                format!(
+                  "{} — {} ({}×{})",
+                  output.name, output.description, output.logical_size.0, output.logical_size.1
+                )
+              };
+              ui.selectable_value(
+                &mut state.draft_config.pinned_output,
+                Some(output.name.clone()),
+                label,
+              );
+            }
+          });
+
+        ui.horizontal(|ui| {
+          ui.label("Shell Mode:");
+          ui.radio_value(
+            &mut state.draft_config.shell_mode,
+            ShellMode::LayerShell,
+            "Layer Shell (wlr-layer-shell)",
+          );
+          ui.radio_value(
+            &mut state.draft_config.shell_mode,
+            ShellMode::XdgToplevel,
+            "Floating Window (xdg_toplevel)",
+          );
+        });
+
+        ui.horizontal(|ui| {
+          ui.checkbox(
+            &mut state.draft_config.overlay_interactive_default,
+            "Start interactive on launch",
+          );
+          if ui.button("Toggle Click-Through").clicked() {
+            actions.push(UiAction::ToggleClickThrough);
+          }
+        });
+      });
+
+      ui.add_space(6.0);
+
+      ui.group(|ui| {
+        ui.label(egui::RichText::new("Appearance & Typography").strong());
+
+        egui::ComboBox::from_label("Theme")
+          .selected_text(theme_label(state.draft_config.theme))
+          .show_ui(ui, |ui| {
+            for preset in [
+              ThemePreset::DarkTranslucent,
+              ThemePreset::Light,
+              ThemePreset::ChromaGreen,
+              ThemePreset::ChromaBlue,
+            ] {
+              ui.selectable_value(&mut state.draft_config.theme, preset, theme_label(preset));
+            }
+          });
+
+        ui.horizontal(|ui| {
+          ui.label("Font Family:");
+          ui.text_edit_singleline(&mut state.draft_config.font.family);
+        });
+
+        ui.add(
+          egui::Slider::new(&mut state.draft_config.font.base_size_px, 16.0..=96.0)
+            .step_by(1.0)
+            .text("Font Size (px)"),
+        );
+        ui.add(
+          egui::Slider::new(&mut state.draft_config.font.line_height, 1.0..=2.5)
+            .step_by(0.05)
+            .text("Line Height"),
+        );
+        ui.add(
+          egui::Slider::new(&mut state.draft_config.font.padding_x, 0.0..=120.0)
+            .step_by(2.0)
+            .text("Horizontal Padding (px)"),
+        );
+        ui.add(
+          egui::Slider::new(&mut state.draft_config.background_opacity, 0.1..=1.0)
+            .step_by(0.02)
+            .text("Background Opacity"),
+        );
+        ui.add(
+          egui::Slider::new(&mut state.draft_config.reading_line_ratio, 0.1..=0.8)
+            .step_by(0.02)
+            .text("Reading Line"),
+        );
+
+        ui.horizontal_wrapped(|ui| {
+          ui.checkbox(
+            &mut state.draft_config.blockquotes_are_cues,
+            "Blockquotes as cues",
+          );
+          ui.checkbox(&mut state.draft_config.mirror_horizontal, "Mirror H");
+          ui.checkbox(&mut state.draft_config.mirror_vertical, "Mirror V");
+        });
+      });
+
+      ui.add_space(6.0);
+
+      ui.group(|ui| {
+        ui.label(egui::RichText::new("Playback & Countdown").strong());
+
+        ui.add(
+          egui::Slider::new(
+            &mut state.draft_config.playback.manual_wpm,
+            MIN_WPM..=MAX_WPM,
+          )
+          .text("Manual Speed (WPM)"),
+        );
+        ui.checkbox(
+          &mut state.draft_config.playback.countdown_enabled,
+          "Countdown on start (restart always counts down)",
+        );
+        ui.checkbox(
+          &mut state.draft_config.playback.countdown_after_pause,
+          "Countdown after manual pause",
+        );
+        ui.add(
+          egui::Slider::new(&mut state.draft_config.playback.countdown_seconds, 1..=10)
+            .text("Countdown Seconds"),
+        );
+        ui.checkbox(
+          &mut state.draft_config.playback.show_progress_eta,
+          "Show Progress & ETA",
+        );
+      });
+
+      ui.add_space(6.0);
+      draw_audio_section(ui, state, actions);
+
+      ui.add_space(6.0);
+      draw_voice_sync_section(ui, state, actions);
+    });
 }
 
 fn draw_audio_section(ui: &mut egui::Ui, state: &mut SetupUiState, actions: &mut Vec<UiAction>) {
@@ -478,6 +517,23 @@ fn draw_voice_sync_section(
         });
     }
 
+    let vad_installed = state.installed_models.contains("silero-vad");
+    ui.horizontal_wrapped(|ui| {
+      ui.label("Voice Activity Detector (VAD):");
+      ui.label(egui::RichText::new("Silero VAD v5").strong());
+      if vad_installed {
+        ui.colored_label(
+          egui::Color32::from_rgb(74, 222, 128),
+          "[Active — Always On]",
+        );
+      } else {
+        ui.colored_label(
+          egui::Color32::from_rgb(253, 224, 71),
+          "[Required — Not installed]",
+        );
+      }
+    });
+
     egui::ComboBox::from_label("ASR Language")
       .selected_text(speech_language_label(state.draft_config.speech.language))
       .show_ui(ui, |ui| {
@@ -543,12 +599,13 @@ fn draw_voice_sync_section(
     let downloading_any = state.active_download.is_some();
     for spec in ModelManager::registry() {
       let installed = state.installed_models.contains(spec.id);
-      let is_active =
+      let is_vad_active = spec.kind == ModelKind::Vad && installed;
+      let is_asr_active =
         spec.kind == ModelKind::StreamingAsr && state.draft_config.speech.active_model == spec.id;
       ui.push_id(spec.id, |ui| {
         ui.horizontal_wrapped(|ui| {
           let kind_tag = match spec.kind {
-            ModelKind::Vad => "VAD",
+            ModelKind::Vad => "VAD — Required",
             ModelKind::StreamingAsr => speech_language_label(spec.language),
           };
           ui.label(
@@ -558,7 +615,12 @@ fn draw_voice_sync_section(
             ))
             .strong(),
           );
-          if is_active {
+          if is_vad_active {
+            ui.colored_label(
+              egui::Color32::from_rgb(130, 210, 255),
+              "[Active — Always On]",
+            );
+          } else if is_asr_active {
             ui.colored_label(egui::Color32::from_rgb(130, 210, 255), "[Active]");
           }
           if installed {
@@ -569,7 +631,9 @@ fn draw_voice_sync_section(
         });
 
         ui.horizontal(|ui| {
-          if spec.kind == ModelKind::StreamingAsr && !is_active && ui.button("Set Active").clicked()
+          if spec.kind == ModelKind::StreamingAsr
+            && !is_asr_active
+            && ui.button("Set Active").clicked()
           {
             state.draft_config.speech.active_model = spec.id.to_string();
           }

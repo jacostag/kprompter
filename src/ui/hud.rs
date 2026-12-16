@@ -57,6 +57,14 @@ pub fn draw_overlay_hud(egui_ctx: &egui::Context, snapshot: &HudSnapshot) -> Vec
                 actions.push(UiAction::TogglePlayPause);
               }
 
+              if ui
+                .button("<<")
+                .on_hover_text("Rewind 3 lines (Left / PageUp or scroll wheel)")
+                .clicked()
+              {
+                actions.push(UiAction::StepScrollLines(-3));
+              }
+
               if ui.button("Reset").clicked() {
                 actions.push(UiAction::Reset {
                   with_countdown: true,
@@ -134,7 +142,10 @@ pub fn draw_overlay_hud(egui_ctx: &egui::Context, snapshot: &HudSnapshot) -> Vec
                 actions.push(UiAction::ToggleClickThrough);
               }
 
-              if ui.selectable_label(snapshot.setup_open, "Setup").clicked() {
+              if ui
+                .selectable_label(snapshot.setup_open, "Settings")
+                .clicked()
+              {
                 actions.push(if snapshot.setup_open {
                   UiAction::CloseSetup
                 } else {

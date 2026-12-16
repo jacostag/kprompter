@@ -6,15 +6,16 @@ use crate::playback::PlaybackMode;
 
 pub use hud::{HUD_BAR_HEIGHT, draw_overlay_hud};
 pub use setup::{
-  SetupUiState, copy_clipboard_text, draw_setup_ui, file_uri_to_path, open_markdown_file_dialog,
-  read_clipboard_text,
+  SettingsTab, SetupUiState, copy_clipboard_text, draw_setup_ui, file_uri_to_path,
+  open_markdown_file_dialog, read_clipboard_text,
 };
 
-/// Semantic UI commands emitted by the overlay HUD, Setup window, and system tray.
+/// Semantic UI commands emitted by the overlay HUD, Settings window, and system tray.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiAction {
   TogglePlayPause,
   Reset { with_countdown: bool },
+  StepScrollLines(i32),
   AdjustWpm(i16),
   ToggleClickThrough,
   ToggleOverlayVisible,
@@ -136,6 +137,10 @@ mod tests {
       "expected Play button in: {texts_a}"
     );
     assert!(
+      texts_a.contains("<<"),
+      "expected rewind button in: {texts_a}"
+    );
+    assert!(
       texts_a.contains("Reset"),
       "expected Reset button in: {texts_a}"
     );
@@ -148,8 +153,8 @@ mod tests {
       "expected Click-Through button in: {texts_a}"
     );
     assert!(
-      texts_a.contains("Setup"),
-      "expected Setup button in: {texts_a}"
+      texts_a.contains("Settings"),
+      "expected Settings button in: {texts_a}"
     );
     assert!(
       texts_a.contains("Hide"),
@@ -256,7 +261,8 @@ mod tests {
       )),
       ..Default::default()
     };
-    let output = ctx.run_pass(input, |egui_ctx| {
+    assert_eq!(state.active_tab, super::SettingsTab::Script);
+    let output = ctx.run_pass(input.clone(), |egui_ctx| {
       actions = draw_setup_ui(egui_ctx, &mut state, &outputs);
     });
     assert!(actions.is_empty());
@@ -268,43 +274,19 @@ mod tests {
       .collect::<Vec<_>>()
       .join(" | ");
     assert!(
+      texts.contains("Kprompter Settings"),
+      "expected Settings heading in: {texts}"
+    );
+    assert!(
+      texts.contains("Script") && texts.contains("Configuration"),
+      "expected Script and Configuration tabs in: {texts}"
+    );
+    assert!(
       texts.contains("Hello"),
-      "expected script edit text in: {texts}"
-    );
-    assert!(
-      texts.contains("Layer Shell"),
-      "expected LayerShell radio in: {texts}"
-    );
-    assert!(
-      texts.contains("Floating Window"),
-      "expected XdgToplevel radio in: {texts}"
-    );
-    assert!(
-      texts.contains("Monitor"),
-      "expected Monitor dropdown in: {texts}"
-    );
-    assert!(
-      texts.contains("Font Size"),
-      "expected font size control in: {texts}"
-    );
-    assert!(
-      texts.contains("Background Opacity"),
-      "expected opacity control in: {texts}"
-    );
-    assert!(
-      texts.contains("Reading Line"),
-      "expected reading-line control in: {texts}"
-    );
-    assert!(
-      texts.contains("Countdown"),
-      "expected countdown control in: {texts}"
-    );
-    assert!(
-      texts.contains("Manual Speed"),
-      "expected WPM control in: {texts}"
+      "expected script edit text on main Script tab in: {texts}"
     );
 
-    // Clicking Apply emits ApplyScriptEdit with the current text buffer.
+    // Clicking Apply on the Script tab emits ApplyScriptEdit with the current text buffer.
     let apply_center = text_items
       .iter()
       .find(|(t, _)| t == "Apply")
@@ -313,10 +295,6 @@ mod tests {
     ctx
       .run_pass(
         egui::RawInput {
-          screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(640.0, 900.0),
-          )),
           events: vec![
             egui::Event::PointerMoved(apply_center),
             egui::Event::PointerButton {
@@ -326,7 +304,7 @@ mod tests {
               modifiers: egui::Modifiers::NONE,
             },
           ],
-          ..Default::default()
+          ..input.clone()
         },
         |egui_ctx| {
           actions = draw_setup_ui(egui_ctx, &mut state, &outputs);
@@ -336,17 +314,13 @@ mod tests {
     ctx
       .run_pass(
         egui::RawInput {
-          screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(640.0, 900.0),
-          )),
           events: vec![egui::Event::PointerButton {
             pos: apply_center,
             button: egui::PointerButton::Primary,
             pressed: false,
             modifiers: egui::Modifiers::NONE,
           }],
-          ..Default::default()
+          ..input.clone()
         },
         |egui_ctx| {
           actions = draw_setup_ui(egui_ctx, &mut state, &outputs);
@@ -360,6 +334,51 @@ mod tests {
         save_to_disk: false,
       }]
     );
+
+    // Switching to the Configuration tab renders window, typography, and countdown controls.
+    state.active_tab = super::SettingsTab::Configuration;
+    let cfg_output = ctx.run_pass(input, |egui_ctx| {
+      actions = draw_setup_ui(egui_ctx, &mut state, &outputs);
+    });
+    assert!(actions.is_empty());
+    let (cfg_items, _) = collect_shapes_info(cfg_output);
+    let cfg_texts: String = cfg_items
+      .iter()
+      .map(|(t, _)| t.as_str())
+      .collect::<Vec<_>>()
+      .join(" | ");
+    assert!(
+      cfg_texts.contains("Layer Shell"),
+      "expected LayerShell radio in: {cfg_texts}"
+    );
+    assert!(
+      cfg_texts.contains("Floating Window"),
+      "expected XdgToplevel radio in: {cfg_texts}"
+    );
+    assert!(
+      cfg_texts.contains("Monitor"),
+      "expected Monitor dropdown in: {cfg_texts}"
+    );
+    assert!(
+      cfg_texts.contains("Font Size"),
+      "expected font size control in: {cfg_texts}"
+    );
+    assert!(
+      cfg_texts.contains("Background Opacity"),
+      "expected opacity control in: {cfg_texts}"
+    );
+    assert!(
+      cfg_texts.contains("Reading Line"),
+      "expected reading-line control in: {cfg_texts}"
+    );
+    assert!(
+      cfg_texts.contains("Countdown after manual pause"),
+      "expected countdown-after-pause option in: {cfg_texts}"
+    );
+    assert!(
+      cfg_texts.contains("Manual Speed"),
+      "expected WPM control in: {cfg_texts}"
+    );
   }
 
   #[test]
@@ -367,7 +386,13 @@ mod tests {
     let mut app = WaylandApp::new_for_test(AppConfig::default());
 
     app.handle_ui_action(UiAction::TogglePlayPause);
-    assert_eq!(app.playback().state(), PlaybackState::Playing);
+    assert!(matches!(
+      app.playback().state(),
+      PlaybackState::Countdown { .. }
+    ));
+
+    app.handle_ui_action(UiAction::TogglePlayPause);
+    assert_eq!(app.playback().state(), PlaybackState::Paused);
 
     app.handle_ui_action(UiAction::AdjustWpm(20));
     assert_eq!(app.playback().manual_wpm(), 160);
@@ -445,9 +470,9 @@ mod tests {
       let (text_items, _) = collect_shapes_info(out);
       let setup_center = text_items
         .iter()
-        .find(|(t, _)| t == "Setup")
+        .find(|(t, _)| t == "Settings")
         .map(|(_, rect)| rect.center())
-        .expect("Setup button rect must exist");
+        .expect("Settings button rect must exist");
       let (press_out, _) = run_hud_frame(
         ctx,
         &snapshot,
@@ -668,6 +693,7 @@ mod tests {
       "# Episode\n\nTesting voice sync setup.".to_string(),
       None,
     );
+    state.active_tab = super::SettingsTab::Configuration;
     state.playback_mode = PlaybackMode::ManualWpm;
     state.audio_sources = vec![
       AudioDeviceInfo {
@@ -736,6 +762,10 @@ mod tests {
     assert!(
       texts.contains("Silero VAD"),
       "expected silero-vad in model list: {texts}"
+    );
+    assert!(
+      texts.contains("[Active — Always On]"),
+      "expected Silero VAD always-on active badge: {texts}"
     );
     assert!(
       texts.contains("Streaming Zipformer English"),
