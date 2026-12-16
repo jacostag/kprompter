@@ -23,13 +23,13 @@ use spa::utils::{Fraction, Rectangle};
 use crate::config::WebcamConfig;
 
 use super::convert::{convert_bgrx_to_rgba, convert_yuyv_to_rgba, decode_mjpeg_to_rgba};
-use super::{VideoDeviceInfo, VideoError, VideoFrameSlot};
+use super::{MAX_DECODED_VIDEO_DIM, VideoDeviceInfo, VideoError, VideoFrameSlot};
 
 const ENUM_TIMEOUT_MS: u64 = 750;
 const DEFAULT_PREF_WIDTH: u32 = 1280;
 const DEFAULT_PREF_HEIGHT: u32 = 720;
 const DEFAULT_PREF_FPS: u32 = 30;
-const MAX_VIDEO_DIM: u32 = 4096;
+const MAX_VIDEO_DIM: u32 = MAX_DECODED_VIDEO_DIM;
 const MAX_VIDEO_FPS: u32 = 1000;
 
 /// Handle controlling an active OBS-safe PipeWire webcam capture thread.
@@ -542,33 +542,7 @@ fn run_capture_loop(
       }
     })
     .param_changed(|_, user_data, id, param| {
-      let Some(param) = param else {
-        return;
-      };
-      if id != spa::param::ParamType::Format.as_raw() {
-        return;
-      }
-
-      let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
-        return;
-      };
-      if media_type != MediaType::Video {
-        return;
-      }
-
-      if media_subtype == MediaSubtype::Raw {
-        let mut info = VideoInfoRaw::new();
-        if info.parse(param).is_err() {
-          return;
-        }
-        let size = info.size();
-        if size.width == 0 || size.height == 0 {
-          return;
-        }
-        user_data.negotiated = NegotiatedVideoFormat::Raw(info);
-      } else if media_subtype == MediaSubtype::Mjpg {
-        user_data.negotiated = NegotiatedVideoFormat::Mjpg;
-      }
+      handle_video_param_changed(&mut user_data.negotiated, id, param);
     })
     .process(|stream, user_data| {
       let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -629,6 +603,41 @@ fn run_capture_loop(
   drop(stream);
   drop(_core_listener);
   drop(_quit_receiver);
+}
+
+fn handle_video_param_changed(
+  negotiated: &mut NegotiatedVideoFormat,
+  id: u32,
+  param: Option<&Pod>,
+) {
+  if id != spa::param::ParamType::Format.as_raw() {
+    return;
+  }
+  let Some(param) = param else {
+    *negotiated = NegotiatedVideoFormat::None;
+    return;
+  };
+
+  let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
+    return;
+  };
+  if media_type != MediaType::Video {
+    return;
+  }
+
+  if media_subtype == MediaSubtype::Raw {
+    let mut info = VideoInfoRaw::new();
+    if info.parse(param).is_err() {
+      return;
+    }
+    let size = info.size();
+    if size.width == 0 || size.height == 0 {
+      return;
+    }
+    *negotiated = NegotiatedVideoFormat::Raw(info);
+  } else if media_subtype == MediaSubtype::Mjpg {
+    *negotiated = NegotiatedVideoFormat::Mjpg;
+  }
 }
 
 fn process_video_datas(
@@ -1021,5 +1030,73 @@ mod tests {
     let zero_pods =
       build_video_capture_format_pods(0, 0, 0).expect("zero-hint fallback pods should serialize");
     assert_eq!(zero_pods.len(), 4);
+  }
+
+  #[test]
+  fn param_changed_resets_negotiated_format_only_on_format_none() {
+    let raw_bytes = build_video_enum_format_pod(
+      MediaSubtype::Raw,
+      Some(VideoFormat::NV12),
+      Rectangle {
+        width: 1280,
+        height: 720,
+      },
+      Fraction { num: 30, denom: 1 },
+      true,
+    )
+    .expect("raw NV12 pod must serialize");
+    let raw_pod = Pod::from_bytes(&raw_bytes).expect("valid raw pod");
+
+    let mut negotiated = NegotiatedVideoFormat::None;
+    handle_video_param_changed(
+      &mut negotiated,
+      spa::param::ParamType::Format.as_raw(),
+      Some(raw_pod),
+    );
+    assert!(matches!(negotiated, NegotiatedVideoFormat::Raw(_)));
+
+    // Clearing an unrelated param ID must not clear the negotiated video format.
+    handle_video_param_changed(
+      &mut negotiated,
+      spa::param::ParamType::Buffers.as_raw(),
+      None,
+    );
+    assert!(matches!(negotiated, NegotiatedVideoFormat::Raw(_)));
+
+    // Clearing ParamType::Format (`param == None`) must reset negotiated format to None.
+    handle_video_param_changed(
+      &mut negotiated,
+      spa::param::ParamType::Format.as_raw(),
+      None,
+    );
+    assert!(matches!(negotiated, NegotiatedVideoFormat::None));
+
+    // Also verify MJPG -> Format(None) -> None and process_video_datas safety.
+    let mjpg_bytes = build_video_enum_format_pod(
+      MediaSubtype::Mjpg,
+      None,
+      Rectangle {
+        width: 640,
+        height: 480,
+      },
+      Fraction { num: 30, denom: 1 },
+      true,
+    )
+    .expect("MJPG pod must serialize");
+    let mjpg_pod = Pod::from_bytes(&mjpg_bytes).expect("valid MJPG pod");
+    handle_video_param_changed(
+      &mut negotiated,
+      spa::param::ParamType::Format.as_raw(),
+      Some(mjpg_pod),
+    );
+    assert!(matches!(negotiated, NegotiatedVideoFormat::Mjpg));
+
+    handle_video_param_changed(
+      &mut negotiated,
+      spa::param::ParamType::Format.as_raw(),
+      None,
+    );
+    assert!(matches!(negotiated, NegotiatedVideoFormat::None));
+    process_video_datas(&mut [], negotiated, &VideoFrameSlot::new(), &mut Vec::new());
   }
 }

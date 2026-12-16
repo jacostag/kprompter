@@ -8,7 +8,7 @@ use kprompter::ipc::dbus_service::{
   translate_adjust_wpm, translate_jump_heading, translate_load_script, translate_set_webcam_mode,
 };
 use kprompter::ipc::global_shortcuts::{
-  GlobalShortcutsHandle, SHORTCUT_SPECS, shortcut_id_to_action,
+  GlobalShortcutsEvent, GlobalShortcutsHandle, SHORTCUT_SPECS, shortcut_id_to_action,
 };
 use kprompter::ipc::{
   AppStatusSnapshot, DBUS_INTERFACE_NAME, DBUS_OBJECT_PATH, DBUS_SERVICE_NAME, IpcError,
@@ -251,6 +251,31 @@ fn run_ctl_command_against_unavailable_service_returns_clear_error_without_panic
     let (tx, _rx) = calloop::channel::channel::<UiAction>();
     let status = Arc::new(SharedAppStatus::default());
     assert!(DbusControlHandle::spawn(tx.clone(), status).is_err());
-    assert!(GlobalShortcutsHandle::spawn(tx).is_err());
+    assert!(GlobalShortcutsHandle::spawn(tx.clone()).is_err());
+
+    let observed = Arc::new(std::sync::Mutex::new(Vec::<GlobalShortcutsEvent>::new()));
+    let observed_cb = Arc::clone(&observed);
+    let err = GlobalShortcutsHandle::spawn_with_status(tx, move |ev| {
+      observed_cb.lock().unwrap().push(ev);
+    })
+    .expect_err("unavailable session bus must fail GlobalShortcutsHandle::spawn_with_status");
+    assert!(matches!(err, IpcError::Portal(_)));
+    assert!(
+      observed.lock().unwrap().is_empty(),
+      "startup failure must not emit post-ready GlobalShortcutsEvent"
+    );
   }
+}
+
+#[test]
+fn global_shortcuts_event_variants_preserve_reasons_and_equality() {
+  let inactive = GlobalShortcutsEvent::Inactive("bind cancelled".to_string());
+  let opened = GlobalShortcutsEvent::ConfigureOpened;
+  let failed = GlobalShortcutsEvent::ConfigureFailed("portal v1 unsupported".to_string());
+
+  assert_eq!(inactive.clone(), inactive);
+  assert_ne!(inactive, opened);
+  assert_ne!(opened, failed);
+  assert!(format!("{inactive:?}").contains("bind cancelled"));
+  assert!(format!("{failed:?}").contains("portal v1 unsupported"));
 }

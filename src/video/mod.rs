@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use capture::VideoCaptureHandle;
 
+/// Maximum decoded video frame width or height accepted by PipeWire capture and MJPEG decoding.
+pub const MAX_DECODED_VIDEO_DIM: u32 = 4096;
+
 /// Errors raised while acquiring, negotiating, decoding, or capturing webcam frames.
 #[derive(Debug, thiserror::Error)]
 pub enum VideoError {
@@ -572,7 +575,7 @@ pub mod convert {
   use zune_jpeg::zune_core::colorspace::ColorSpace;
   use zune_jpeg::zune_core::options::DecoderOptions;
 
-  use super::VideoError;
+  use super::{MAX_DECODED_VIDEO_DIM, VideoError};
 
   /// Converts a strided `YUYV` (`YUY2`, packed 4:2:2 `[Y0, U, Y1, V]`) buffer into tightly
   /// packed `RGBA8` inside `dst`, reusing existing capacity when large enough.
@@ -704,7 +707,10 @@ pub mod convert {
       return Err(VideoError::InvalidFrame("empty MJPEG payload".to_string()));
     }
 
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let options = DecoderOptions::default()
+      .jpeg_set_out_colorspace(ColorSpace::RGBA)
+      .set_max_width(MAX_DECODED_VIDEO_DIM as usize)
+      .set_max_height(MAX_DECODED_VIDEO_DIM as usize);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(src), options);
     decoder
       .decode_headers()
@@ -723,6 +729,11 @@ pub mod convert {
       .map_err(|_| VideoError::InvalidFrame("MJPEG width exceeds u32".to_string()))?;
     let height = u32::try_from(h)
       .map_err(|_| VideoError::InvalidFrame("MJPEG height exceeds u32".to_string()))?;
+    if width > MAX_DECODED_VIDEO_DIM || height > MAX_DECODED_VIDEO_DIM {
+      return Err(VideoError::InvalidFrame(format!(
+        "MJPEG dimensions {width}x{height} exceed maximum {MAX_DECODED_VIDEO_DIM}x{MAX_DECODED_VIDEO_DIM}"
+      )));
+    }
 
     let expected_len = w
       .checked_mul(h)

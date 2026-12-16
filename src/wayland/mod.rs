@@ -65,7 +65,7 @@ use wayland_protocols_plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwi
 use crate::audio::{AudioCaptureHandle, AudioConsumer, AudioDeviceInfo, VuLevels, VuMeterAtomic};
 use crate::config::{AppConfig, OverlayGeometry, ShellMode, WebcamMode};
 use crate::ipc::dbus_service::DbusControlHandle;
-use crate::ipc::global_shortcuts::GlobalShortcutsHandle;
+use crate::ipc::global_shortcuts::{GlobalShortcutsEvent, GlobalShortcutsHandle};
 use crate::ipc::{AppStatusSnapshot, SharedAppStatus};
 use crate::playback::{PlaybackController, PlaybackMode, PlaybackState};
 use crate::render::egui_bridge::{
@@ -335,6 +335,7 @@ enum UiAsyncEvent {
     slot: Arc<VideoFrameSlot>,
     result: Result<VideoCaptureHandle, VideoError>,
   },
+  GlobalShortcutsEvent(GlobalShortcutsEvent),
 }
 
 /// On-demand `xdg_toplevel` Setup/Settings window owning its Wayland surface, GPU swapchain, and `egui` bridge.
@@ -967,6 +968,11 @@ impl WaylandApp {
     self.webcam_status.as_deref()
   }
 
+  /// Returns the active GlobalShortcuts portal status banner message, if any.
+  pub fn shortcuts_status(&self) -> Option<&str> {
+    self.shortcuts_status.as_deref()
+  }
+
   /// Returns a shared reference to the triple-buffered [`VideoFrameSlot`].
   pub fn video_frame_slot(&self) -> &Arc<VideoFrameSlot> {
     &self.video_frame_slot
@@ -1536,6 +1542,7 @@ impl WaylandApp {
       {
         self.stop_webcam_pipeline();
         self.webcam_status = None;
+        self.clear_status_message_if_starts_with("Webcam ");
       }
     } else if ((webcam_mode_changed
       && self.video_capture.is_none()
@@ -1716,6 +1723,32 @@ impl WaylandApp {
         self.sync_shared_status();
         self.sync_tray();
       }
+      UiAsyncEvent::GlobalShortcutsEvent(shortcut_event) => {
+        if !self.config.shortcuts.enabled {
+          return;
+        }
+        match shortcut_event {
+          GlobalShortcutsEvent::Inactive(reason) => {
+            if let Some(rt) = &mut self.wayland {
+              rt.global_shortcuts = None;
+            }
+            self.shortcuts_status = Some(reason);
+            self.clear_status_message_if_starts_with("Opening desktop GlobalShortcuts");
+            self.sync_setup_voice_state();
+          }
+          GlobalShortcutsEvent::ConfigureOpened => {
+            self.shortcuts_status = Some("Active (XDG GlobalShortcuts portal)".to_string());
+            self
+              .set_setup_status("Opened desktop GlobalShortcuts configuration dialog".to_string());
+            self.sync_setup_voice_state();
+          }
+          GlobalShortcutsEvent::ConfigureFailed(reason) => {
+            self.shortcuts_status = Some(reason.clone());
+            self.set_setup_status(reason);
+            self.sync_setup_voice_state();
+          }
+        }
+      }
     }
   }
 
@@ -1805,6 +1838,7 @@ impl WaylandApp {
     if mode == WebcamMode::Off {
       self.stop_webcam_pipeline();
       self.webcam_status = None;
+      self.clear_status_message_if_starts_with("Webcam ");
     } else if (self.overlay_visible || self.wayland.is_none())
       && self.video_capture.is_none()
       && !self.webcam_start_in_flight
@@ -1942,7 +1976,10 @@ impl WaylandApp {
       return;
     }
     let tx = rt.action_tx.clone();
-    match GlobalShortcutsHandle::spawn(tx) {
+    let async_tx = rt.async_tx.clone();
+    match GlobalShortcutsHandle::spawn_with_status(tx, move |ev| {
+      let _ = async_tx.send(UiAsyncEvent::GlobalShortcutsEvent(ev));
+    }) {
       Ok(handle) => {
         rt.global_shortcuts = Some(handle);
         self.shortcuts_status = Some("Active (XDG GlobalShortcuts portal)".to_string());
@@ -1979,11 +2016,19 @@ impl WaylandApp {
       && let Some(handle) = &rt.global_shortcuts
     {
       handle.request_configure();
-      self.set_setup_status("Opened desktop GlobalShortcuts configuration dialog".to_string());
+      self.set_setup_status("Opening desktop GlobalShortcuts configuration…".to_string());
     } else {
-      let msg =
-        "GlobalShortcuts portal is unavailable on this session; use `kprompter ctl` commands."
-          .to_string();
+      let msg = match self.shortcuts_status.as_deref() {
+        Some(existing)
+          if existing.starts_with("Inactive")
+            || existing.starts_with("Unavailable")
+            || existing.starts_with("GlobalShortcuts") =>
+        {
+          existing.to_string()
+        }
+        _ => "GlobalShortcuts portal is unavailable on this session; use `kprompter ctl` commands."
+          .to_string(),
+      };
       self.shortcuts_status = Some(msg.clone());
       self.set_setup_status(msg);
       self.sync_setup_voice_state();
@@ -6738,5 +6783,115 @@ mod tests {
       result: Ok(active_handle2),
     });
     assert_eq!(ok_app.status_message(), Some("Loaded /tmp/script.md"));
+  }
+
+  #[test]
+  fn global_shortcuts_async_events_transition_status_and_ignore_when_disabled() {
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    assert!(app.config().shortcuts.enabled);
+    assert_eq!(app.shortcuts_status(), None);
+
+    // ConfigureOpened restores Active status and sets dialog-opened status message.
+    app.handle_ui_async_event(UiAsyncEvent::GlobalShortcutsEvent(
+      GlobalShortcutsEvent::ConfigureOpened,
+    ));
+    assert_eq!(
+      app.shortcuts_status(),
+      Some("Active (XDG GlobalShortcuts portal)")
+    );
+    assert_eq!(
+      app.status_message(),
+      Some("Opened desktop GlobalShortcuts configuration dialog")
+    );
+
+    // ConfigureFailed replaces both shortcuts_status and setup status_message with error reason.
+    let err_msg =
+      "GlobalShortcuts configuration failed (portal v1): unsupported. Use `kprompter ctl`."
+        .to_string();
+    app.handle_ui_async_event(UiAsyncEvent::GlobalShortcutsEvent(
+      GlobalShortcutsEvent::ConfigureFailed(err_msg.clone()),
+    ));
+    assert_eq!(app.shortcuts_status(), Some(err_msg.as_str()));
+    assert_eq!(app.status_message(), Some(err_msg.as_str()));
+
+    // Inactive clears in-flight "Opening desktop GlobalShortcuts..." status and surfaces Inactive reason.
+    app.set_status_message("Opening desktop GlobalShortcuts configuration…".to_string());
+    let inactive_reason =
+      "Inactive (bind cancelled or unavailable — use `kprompter ctl`)".to_string();
+    app.handle_ui_async_event(UiAsyncEvent::GlobalShortcutsEvent(
+      GlobalShortcutsEvent::Inactive(inactive_reason.clone()),
+    ));
+    assert_eq!(app.shortcuts_status(), Some(inactive_reason.as_str()));
+    assert_eq!(app.status_message(), None);
+
+    // Inactive preserves unrelated status messages (e.g. Loaded script).
+    app.set_status_message("Loaded /tmp/script.md".to_string());
+    app.handle_ui_async_event(UiAsyncEvent::GlobalShortcutsEvent(
+      GlobalShortcutsEvent::Inactive(inactive_reason.clone()),
+    ));
+    assert_eq!(app.status_message(), Some("Loaded /tmp/script.md"));
+
+    // ConfigureGlobalShortcuts while inactive surfaces the detailed Inactive explanation.
+    app.handle_ui_action(UiAction::ConfigureGlobalShortcuts);
+    assert_eq!(app.shortcuts_status(), Some(inactive_reason.as_str()));
+    assert_eq!(app.status_message(), Some(inactive_reason.as_str()));
+
+    // Once disabled via UpdateConfig, stale async GlobalShortcutsEvents are ignored.
+    let mut disabled_cfg = app.config().clone();
+    disabled_cfg.shortcuts.enabled = false;
+    app.handle_ui_action(UiAction::UpdateConfig(disabled_cfg));
+    assert_eq!(app.shortcuts_status(), Some("Disabled in configuration"));
+
+    app.handle_ui_async_event(UiAsyncEvent::GlobalShortcutsEvent(
+      GlobalShortcutsEvent::ConfigureOpened,
+    ));
+    app.handle_ui_async_event(UiAsyncEvent::GlobalShortcutsEvent(
+      GlobalShortcutsEvent::ConfigureFailed("stale error".to_string()),
+    ));
+    app.handle_ui_async_event(UiAsyncEvent::GlobalShortcutsEvent(
+      GlobalShortcutsEvent::Inactive("stale inactive".to_string()),
+    ));
+    assert_eq!(app.shortcuts_status(), Some("Disabled in configuration"));
+  }
+
+  #[test]
+  fn set_webcam_mode_off_clears_prior_webcam_status_banner_but_preserves_unrelated_status() {
+    let mut app = WaylandApp::new_for_test(AppConfig::default());
+    app.set_webcam_remote_override(Some("kprompter-nonexistent-pipewire-remote".to_string()));
+    app.handle_ui_action(UiAction::SetWebcamMode(WebcamMode::Underlay));
+    assert_eq!(app.config().webcam.mode, WebcamMode::Off);
+    assert!(
+      app
+        .webcam_status()
+        .is_some_and(|s| s.starts_with("Webcam unavailable"))
+    );
+    assert!(
+      app
+        .status_message()
+        .is_some_and(|s| s.starts_with("Webcam "))
+    );
+
+    // Explicit SetWebcamMode(Off) clears both webcam_status and the "Webcam ..." top banner.
+    app.handle_ui_action(UiAction::SetWebcamMode(WebcamMode::Off));
+    assert_eq!(app.webcam_status(), None);
+    assert_eq!(app.status_message(), None);
+
+    // Unrelated top status banner remains intact when switching webcam Off.
+    app.set_status_message("Loaded /tmp/notes.md".to_string());
+    app.webcam_status = Some("Webcam paused".to_string());
+    app.handle_ui_action(UiAction::SetWebcamMode(WebcamMode::Off));
+    assert_eq!(app.webcam_status(), None);
+    assert_eq!(app.status_message(), Some("Loaded /tmp/notes.md"));
+
+    // UpdateConfig transitioning Pip -> Off also clears "Webcam ..." status banner cleanly.
+    let mut pip_cfg = app.config().clone();
+    pip_cfg.webcam.mode = WebcamMode::Pip;
+    app.config.webcam.mode = WebcamMode::Pip;
+    app.set_status_message("Webcam unavailable (old)".to_string());
+    let mut off_cfg = pip_cfg;
+    off_cfg.webcam.mode = WebcamMode::Off;
+    app.handle_ui_action(UiAction::UpdateConfig(off_cfg));
+    assert_eq!(app.webcam_status(), None);
+    assert_eq!(app.status_message(), None);
   }
 }

@@ -6,7 +6,8 @@ use std::time::Duration;
 use kprompter::config::WebcamConfig;
 use kprompter::video::convert::{convert_bgrx_to_rgba, convert_yuyv_to_rgba, decode_mjpeg_to_rgba};
 use kprompter::video::{
-  VideoCaptureHandle, VideoDeviceInfo, VideoError, VideoFrameSlot, VideoPixelFormat,
+  MAX_DECODED_VIDEO_DIM, VideoCaptureHandle, VideoDeviceInfo, VideoError, VideoFrameSlot,
+  VideoPixelFormat,
 };
 
 // Valid 16x8 baseline RGB JPEG (left 8x8 red, right 8x8 blue).
@@ -375,6 +376,46 @@ fn mjpeg_decoder_handles_corrupt_bytes_and_decodes_valid_baseline_jpeg() {
   assert!(rgba[right_idx + 1] < 35);
   assert!(rgba[right_idx + 2] > 220);
   assert_eq!(rgba[right_idx + 3], 255);
+}
+
+#[test]
+fn mjpeg_decoder_rejects_oversized_sof0_dimensions_without_allocating() {
+  assert_eq!(MAX_DECODED_VIDEO_DIM, 4096);
+
+  let mut oversized = MINIMAL_BASELINE_JPEG.to_vec();
+  let sof0_pos = oversized
+    .windows(2)
+    .position(|w| w == [0xFF, 0xC0])
+    .expect("minimal baseline JPEG must contain SOF0 marker");
+
+  // SOF0 layout: [FF C0] [len_hi len_lo] [precision] [height_hi height_lo] [width_hi width_lo]
+  let dim_8192 = 8192u16.to_be_bytes();
+  oversized[sof0_pos + 5] = dim_8192[0];
+  oversized[sof0_pos + 6] = dim_8192[1];
+  oversized[sof0_pos + 7] = dim_8192[0];
+  oversized[sof0_pos + 8] = dim_8192[1];
+
+  let mut rgba = Vec::new();
+  let err = decode_mjpeg_to_rgba(&oversized, &mut rgba)
+    .expect_err("8192x8192 MJPEG header must be rejected");
+  assert!(
+    matches!(err, VideoError::InvalidFrame(_)),
+    "expected VideoError::InvalidFrame, got {err:?}"
+  );
+  assert_eq!(
+    rgba.capacity(),
+    0,
+    "rejected oversized MJPEG must not allocate output buffer"
+  );
+
+  let mut wide_only = MINIMAL_BASELINE_JPEG.to_vec();
+  let over_dim = (MAX_DECODED_VIDEO_DIM as u16 + 1).to_be_bytes();
+  wide_only[sof0_pos + 7] = over_dim[0];
+  wide_only[sof0_pos + 8] = over_dim[1];
+  let err_wide = decode_mjpeg_to_rgba(&wide_only, &mut rgba)
+    .expect_err("4097-wide MJPEG header must be rejected");
+  assert!(matches!(err_wide, VideoError::InvalidFrame(_)));
+  assert_eq!(rgba.capacity(), 0);
 }
 
 #[test]
