@@ -1,5 +1,6 @@
 pub mod egui_bridge;
 pub mod overlay;
+pub mod webcam;
 
 use std::future::Future;
 use std::pin::pin;

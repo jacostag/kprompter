@@ -6,8 +6,9 @@ use glyphon::{
   SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
 };
 
-use crate::config::{AppConfig, ThemePreset};
+use crate::config::{AppConfig, ThemePreset, WebcamConfig, WebcamMode};
 use crate::playback::{PlaybackState, ProgressStats};
+use crate::render::webcam::{WebcamDrawParams, WebcamRenderer};
 use crate::render::{ConfiguredSurface, RenderError, WgpuContext};
 use crate::script::{BlockKind, ScriptDocument, StyleFlags, heading_scale};
 use crate::wayland::input_region::RectI32;
@@ -708,7 +709,7 @@ impl OverlayRenderer {
           entry_point: Some("fs_scrim"),
           targets: &[Some(wgpu::ColorTargetState {
             format,
-            blend: Some(wgpu::BlendState::REPLACE),
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
           })],
           compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -823,6 +824,21 @@ impl OverlayRenderer {
     hud_prepare: impl FnOnce(&mut wgpu::CommandEncoder) -> Vec<wgpu::CommandBuffer>,
     hud_render: impl FnOnce(&mut wgpu::RenderPass<'static>),
   ) -> Result<bool, RenderError> {
+    self.render_frame_with_webcam(ctx, surface, params, None, hud_prepare, hud_render)
+  }
+
+  /// Renders a single overlay frame with optional [`WebcamRenderer`] Underlay (before scrim) or
+  /// PiP (after faded text, before HUD) passes.
+  #[allow(clippy::too_many_arguments)]
+  pub fn render_frame_with_webcam(
+    &mut self,
+    ctx: &WgpuContext,
+    surface: &ConfiguredSurface,
+    params: OverlayFrameParams,
+    webcam: Option<(&WebcamRenderer, &WebcamConfig)>,
+    hud_prepare: impl FnOnce(&mut wgpu::CommandEncoder) -> Vec<wgpu::CommandBuffer>,
+    hud_render: impl FnOnce(&mut wgpu::RenderPass<'static>),
+  ) -> Result<bool, RenderError> {
     let (phys_w, phys_h) = surface.size();
     if phys_w == 0 || phys_h == 0 {
       return Ok(false);
@@ -845,8 +861,16 @@ impl OverlayRenderer {
     let view = frame
       .texture
       .create_view(&wgpu::TextureViewDescriptor::default());
-    let cmd_bufs =
-      self.encode_frame_commands(ctx, &view, phys_w, phys_h, params, hud_prepare, hud_render)?;
+    let cmd_bufs = self.encode_frame_commands_with_webcam(
+      ctx,
+      &view,
+      phys_w,
+      phys_h,
+      params,
+      webcam,
+      hud_prepare,
+      hud_render,
+    )?;
 
     ctx.queue.submit(cmd_bufs);
     ctx.queue.present(frame);
@@ -854,6 +878,7 @@ impl OverlayRenderer {
     Ok(true)
   }
 
+  #[cfg(test)]
   #[allow(clippy::too_many_arguments)]
   fn encode_frame_commands(
     &mut self,
@@ -862,6 +887,31 @@ impl OverlayRenderer {
     phys_w: u32,
     phys_h: u32,
     params: OverlayFrameParams,
+    hud_prepare: impl FnOnce(&mut wgpu::CommandEncoder) -> Vec<wgpu::CommandBuffer>,
+    hud_render: impl FnOnce(&mut wgpu::RenderPass<'static>),
+  ) -> Result<Vec<wgpu::CommandBuffer>, RenderError> {
+    self.encode_frame_commands_with_webcam(
+      ctx,
+      view,
+      phys_w,
+      phys_h,
+      params,
+      None,
+      hud_prepare,
+      hud_render,
+    )
+  }
+
+  /// Prepares text/uniforms and records overlay + optional webcam render passes targeting `view`.
+  #[allow(clippy::too_many_arguments)]
+  pub fn encode_frame_commands_with_webcam(
+    &mut self,
+    ctx: &WgpuContext,
+    view: &wgpu::TextureView,
+    phys_w: u32,
+    phys_h: u32,
+    params: OverlayFrameParams,
+    webcam: Option<(&WebcamRenderer, &WebcamConfig)>,
     hud_prepare: impl FnOnce(&mut wgpu::CommandEncoder) -> Vec<wgpu::CommandBuffer>,
     hud_render: impl FnOnce(&mut wgpu::RenderPass<'static>),
   ) -> Result<Vec<wgpu::CommandBuffer>, RenderError> {
@@ -897,7 +947,32 @@ impl OverlayRenderer {
       0.28
     };
 
-    let palette = theme_palette(params.theme, params.background_opacity);
+    let active_webcam = webcam.and_then(|(renderer, cfg)| {
+      if cfg.mode != WebcamMode::Off && renderer.has_frame() {
+        Some((renderer, cfg))
+      } else {
+        None
+      }
+    });
+    let underlay_active = active_webcam.is_some_and(|(_, cfg)| cfg.mode == WebcamMode::Underlay);
+    if let Some((webcam_renderer, webcam_cfg)) = active_webcam {
+      webcam_renderer.prepare_uniforms(
+        ctx,
+        WebcamDrawParams::from_config(webcam_cfg, (phys_w, phys_h), scale),
+      );
+    }
+
+    let scrim_opacity = if underlay_active {
+      let raw = if params.background_opacity.is_finite() {
+        params.background_opacity.clamp(0.0, 1.0)
+      } else {
+        0.78
+      };
+      raw * 0.45
+    } else {
+      params.background_opacity
+    };
+    let palette = theme_palette(params.theme, scrim_opacity);
     let convert = |c: [f32; 4]| -> [f32; 4] {
       if self.is_srgb {
         premul_srgb_to_linear(c)
@@ -1095,6 +1170,12 @@ impl OverlayRenderer {
         })
         .forget_lifetime();
 
+      if let Some((webcam_renderer, webcam_cfg)) = active_webcam
+        && webcam_cfg.mode == WebcamMode::Underlay
+      {
+        webcam_renderer.render(&mut rpass);
+      }
+
       rpass.set_pipeline(&self.scrim_pipeline);
       rpass.set_bind_group(0, &self.uniform_bind_group, &[]);
       rpass.draw(0..3, 0..1);
@@ -1108,6 +1189,12 @@ impl OverlayRenderer {
         rpass.set_bind_group(0, &self.uniform_bind_group, &[]);
         rpass.set_bind_group(1, &target.bind_group, &[]);
         rpass.draw(0..3, 0..1);
+      }
+
+      if let Some((webcam_renderer, webcam_cfg)) = active_webcam
+        && webcam_cfg.mode == WebcamMode::Pip
+      {
+        webcam_renderer.render(&mut rpass);
       }
 
       self
