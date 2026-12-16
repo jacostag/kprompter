@@ -93,6 +93,7 @@ impl AppStatusSnapshot {
       WebcamMode::Off => "off",
       WebcamMode::Underlay => "underlay",
       WebcamMode::Pip => "pip",
+      WebcamMode::Detached => "detached",
     };
 
     let mut out = String::with_capacity(224);

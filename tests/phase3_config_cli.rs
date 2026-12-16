@@ -1,6 +1,6 @@
 use clap::Parser;
 use kprompter::cli::{CliArgs, CliCommand, CtlSubcommand};
-use kprompter::config::{AppConfig, PipCorner, WebcamMode};
+use kprompter::config::{AppConfig, PipCorner, PipSide, WebcamMode};
 use kprompter::script::parse_markdown;
 
 #[test]
@@ -14,12 +14,14 @@ fn phase3_config_defaults_and_toml_roundtrip() {
   assert!((cfg.webcam.dim_opacity - 0.35).abs() < 1e-4);
   assert!((cfg.webcam.blur_strength - 0.0).abs() < 1e-4);
   assert_eq!(cfg.webcam.pip_corner, PipCorner::BottomRight);
+  assert_eq!(cfg.webcam.pip_side, PipSide::Right);
   assert!((cfg.webcam.pip_scale - 0.32).abs() < 1e-4);
   assert!(cfg.shortcuts.enabled);
 
   let mut custom = cfg;
-  custom.webcam.mode = WebcamMode::Pip;
+  custom.webcam.mode = WebcamMode::Detached;
   custom.webcam.pip_corner = PipCorner::TopLeft;
+  custom.webcam.pip_side = PipSide::Left;
   custom.webcam.source_node = Some("v4l2_input.pci-0000".into());
   custom.shortcuts.enabled = false;
   let encoded = toml::to_string_pretty(&custom).unwrap();
@@ -65,6 +67,17 @@ fn cli_parses_webcam_flag_and_ctl_subcommands() {
       mode: WebcamMode::Pip
     }))
   );
+
+  let ctl_detached = CliArgs::try_parse_from(["kprompter", "ctl", "webcam", "detached"]).unwrap();
+  assert_eq!(
+    ctl_detached.command,
+    Some(CliCommand::Ctl(CtlSubcommand::Webcam {
+      mode: WebcamMode::Detached
+    }))
+  );
+
+  let with_detached = CliArgs::try_parse_from(["kprompter", "--webcam", "detached"]).unwrap();
+  assert_eq!(with_detached.webcam, Some(WebcamMode::Detached));
 
   let ctl_load = CliArgs::try_parse_from(["kprompter", "ctl", "load", "/tmp/ep.md"]).unwrap();
   assert_eq!(

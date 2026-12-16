@@ -134,7 +134,8 @@ pub fn draw_overlay_hud(egui_ctx: &egui::Context, snapshot: &HudSnapshot) -> Vec
               let cam_tooltip = match snapshot.webcam_mode {
                 WebcamMode::Off => "Webcam Off — click to enable webcam",
                 WebcamMode::Underlay => "Webcam Underlay active — click to turn off",
-                WebcamMode::Pip => "Webcam PiP active — click to turn off",
+                WebcamMode::Pip => "Webcam Docked PiP active — click to turn off",
+                WebcamMode::Detached => "Detached Camera Window active — click to turn off",
               };
               if ui
                 .selectable_label(cam_active, "Cam")

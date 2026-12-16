@@ -6,9 +6,9 @@ use glyphon::{
   SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
 };
 
-use crate::config::{AppConfig, ThemePreset, WebcamConfig, WebcamMode};
+use crate::config::{AppConfig, PipSide, ThemePreset, WebcamConfig, WebcamMode};
 use crate::playback::{PlaybackState, ProgressStats};
-use crate::render::webcam::{WebcamDrawParams, WebcamRenderer};
+use crate::render::webcam::{WebcamDrawParams, WebcamRenderer, compute_docked_pip_layout};
 use crate::render::{ConfiguredSurface, RenderError, WgpuContext};
 use crate::script::{BlockKind, ScriptDocument, StyleFlags, heading_scale};
 use crate::wayland::input_region::RectI32;
@@ -220,7 +220,18 @@ fn shape_document_into_buffer(
   } else {
     0.0
   };
-  let wrap_width = (safe_w - 2.0 * padding_x).max(MIN_TEXT_WRAP_WIDTH);
+  let wrap_width = if cfg.webcam.mode == WebcamMode::Pip {
+    let layout = compute_docked_pip_layout(
+      safe_w,
+      cfg.geometry.height.max(120) as f32,
+      cfg.webcam.pip_side,
+      cfg.webcam.pip_scale,
+      padding_x,
+    );
+    layout.text_wrap_width_logical.max(MIN_TEXT_WRAP_WIDTH)
+  } else {
+    (safe_w - 2.0 * padding_x).max(MIN_TEXT_WRAP_WIDTH)
+  };
 
   let family = resolve_family(&cfg.font.family);
   let default_attrs = Attrs::new().family(family).metadata(usize::MAX);
@@ -484,6 +495,9 @@ pub struct OverlayFrameParams {
   pub mirror_horizontal: bool,
   pub mirror_vertical: bool,
   pub show_progress_eta: bool,
+  pub webcam_mode: WebcamMode,
+  pub pip_side: PipSide,
+  pub pip_scale: f32,
   pub scale: f32,
   pub scroll_y: f32,
   pub playback_state: PlaybackState,
@@ -517,6 +531,9 @@ impl OverlayFrameParams {
       mirror_horizontal: cfg.mirror_horizontal,
       mirror_vertical: cfg.mirror_vertical,
       show_progress_eta: cfg.playback.show_progress_eta,
+      webcam_mode: cfg.webcam.mode,
+      pip_side: cfg.webcam.pip_side,
+      pip_scale: cfg.webcam.pip_scale,
       scale,
       scroll_y,
       playback_state,
@@ -948,13 +965,32 @@ impl OverlayRenderer {
     };
 
     let active_webcam = webcam.and_then(|(renderer, cfg)| {
-      if cfg.mode != WebcamMode::Off && renderer.has_frame() {
+      if matches!(cfg.mode, WebcamMode::Underlay | WebcamMode::Pip) && renderer.has_frame() {
         Some((renderer, cfg))
       } else {
         None
       }
     });
     let underlay_active = active_webcam.is_some_and(|(_, cfg)| cfg.mode == WebcamMode::Underlay);
+    let pip_active = params.webcam_mode == WebcamMode::Pip
+      || active_webcam.is_some_and(|(_, cfg)| cfg.mode == WebcamMode::Pip);
+    let (pip_side, pip_scale) = if let Some((_, cfg)) = active_webcam {
+      (cfg.pip_side, cfg.pip_scale)
+    } else {
+      (params.pip_side, params.pip_scale)
+    };
+    let (text_left_logical, wrap_w) = if pip_active {
+      let layout = compute_docked_pip_layout(logical_w, logical_h, pip_side, pip_scale, padding_x);
+      (
+        layout.text_left_logical,
+        layout.text_wrap_width_logical.max(MIN_TEXT_WRAP_WIDTH),
+      )
+    } else {
+      (
+        padding_x,
+        (logical_w - 2.0 * padding_x).max(MIN_TEXT_WRAP_WIDTH),
+      )
+    };
     if let Some((webcam_renderer, webcam_cfg)) = active_webcam {
       webcam_renderer.prepare_uniforms(
         ctx,
@@ -1006,20 +1042,22 @@ impl OverlayRenderer {
       .queue
       .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-    let full_bounds = TextBounds {
-      left: 0,
+    let text_bounds = TextBounds {
+      left: (text_left_logical * scale).floor().max(0.0) as i32,
       top: 0,
-      right: phys_w as i32,
+      right: ((text_left_logical + wrap_w) * scale)
+        .ceil()
+        .min(phys_w as f32) as i32,
       bottom: phys_h as i32,
     };
 
     if params.has_script {
       let main_area = TextArea {
         buffer: &self.script_buffer,
-        left: padding_x * scale,
+        left: text_left_logical * scale,
         top: -scroll_y * scale,
         scale,
-        bounds: full_bounds,
+        bounds: text_bounds,
         default_color: to_glyphon_color(palette.text_rgba),
         custom_glyphs: &[],
       };
@@ -1044,7 +1082,6 @@ impl OverlayRenderer {
       )?;
     }
 
-    let wrap_w = (logical_w - 2.0 * padding_x).max(MIN_TEXT_WRAP_WIDTH);
     let show_empty = !params.has_script;
     let show_eta = params.show_progress_eta && params.has_script;
     let countdown_digit = match params.playback_state {
@@ -1068,17 +1105,17 @@ impl OverlayRenderer {
     }
     let countdown_size = countdown_font_size(logical_h);
     if let Some(digit) = countdown_digit {
-      self.prepare_countdown_text(logical_w, countdown_size, palette.countdown_rgba, digit);
+      self.prepare_countdown_text(wrap_w, countdown_size, palette.countdown_rgba, digit);
     }
 
     let mut overlay_areas = Vec::with_capacity(3);
     if show_empty {
       overlay_areas.push(TextArea {
         buffer: &self.empty_prompt_buffer,
-        left: padding_x * scale,
+        left: text_left_logical * scale,
         top: (logical_h * 0.42).max(12.0) * scale,
         scale,
-        bounds: full_bounds,
+        bounds: text_bounds,
         default_color: to_glyphon_color(palette.muted_rgba),
         custom_glyphs: &[],
       });
@@ -1086,10 +1123,10 @@ impl OverlayRenderer {
     if show_eta {
       overlay_areas.push(TextArea {
         buffer: &self.progress_buffer,
-        left: padding_x * scale,
+        left: text_left_logical * scale,
         top: (logical_h - 26.0).max(4.0) * scale,
         scale,
-        bounds: full_bounds,
+        bounds: text_bounds,
         default_color: to_glyphon_color(palette.muted_rgba),
         custom_glyphs: &[],
       });
@@ -1097,10 +1134,10 @@ impl OverlayRenderer {
     if countdown_digit.is_some() {
       overlay_areas.push(TextArea {
         buffer: &self.countdown_buffer,
-        left: 0.0,
+        left: text_left_logical * scale,
         top: ((logical_h - countdown_size * 1.1) * 0.5).max(0.0) * scale,
         scale,
-        bounds: full_bounds,
+        bounds: text_bounds,
         default_color: to_glyphon_color(palette.countdown_rgba),
         custom_glyphs: &[],
       });

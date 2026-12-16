@@ -8,8 +8,8 @@ use crate::playback::PlaybackMode;
 
 pub use hud::{HUD_BAR_HEIGHT, draw_overlay_hud};
 pub use setup::{
-  SettingsTab, SetupUiState, copy_clipboard_text, draw_setup_ui, file_uri_to_path,
-  open_markdown_file_dialog, read_clipboard_text,
+  SettingsSection, SettingsTab, SetupUiState, VuMeterBallistics, copy_clipboard_text,
+  draw_setup_ui, file_uri_to_path, open_markdown_file_dialog, read_clipboard_text,
 };
 
 /// Semantic UI commands emitted by the overlay HUD, Settings window, and system tray.
@@ -269,11 +269,11 @@ mod tests {
     let input = egui::RawInput {
       screen_rect: Some(egui::Rect::from_min_size(
         egui::Pos2::ZERO,
-        egui::vec2(640.0, 900.0),
+        egui::vec2(860.0, 720.0),
       )),
       ..Default::default()
     };
-    assert_eq!(state.active_tab, super::SettingsTab::Script);
+    assert_eq!(state.active_section, super::SettingsSection::Script);
     let output = ctx.run_pass(input.clone(), |egui_ctx| {
       actions = draw_setup_ui(egui_ctx, &mut state, &outputs);
     });
@@ -289,13 +289,23 @@ mod tests {
       texts.contains("Kprompter Settings"),
       "expected Settings heading in: {texts}"
     );
-    assert!(
-      texts.contains("Script") && texts.contains("Configuration"),
-      "expected Script and Configuration tabs in: {texts}"
-    );
+    for nav_label in [
+      "Script",
+      "Playback",
+      "Appearance & Window",
+      "Microphone",
+      "Voice Sync & Models",
+      "Webcam",
+      "Shortcuts & IPC",
+    ] {
+      assert!(
+        texts.contains(nav_label),
+        "expected Kirigami sidebar section '{nav_label}' in: {texts}"
+      );
+    }
     assert!(
       texts.contains("Hello"),
-      "expected script edit text on main Script tab in: {texts}"
+      "expected script edit text on main Script section in: {texts}"
     );
 
     // Clicking Apply on the Script tab emits ApplyScriptEdit with the current text buffer.
@@ -347,9 +357,9 @@ mod tests {
       }]
     );
 
-    // Switching to the Configuration tab renders window, typography, and countdown controls.
-    state.active_tab = super::SettingsTab::Configuration;
-    let cfg_output = ctx.run_pass(input, |egui_ctx| {
+    // Switching to Appearance & Window renders window, monitor, and typography controls.
+    state.active_section = super::SettingsSection::Appearance;
+    let cfg_output = ctx.run_pass(input.clone(), |egui_ctx| {
       actions = draw_setup_ui(egui_ctx, &mut state, &outputs);
     });
     assert!(actions.is_empty());
@@ -384,12 +394,69 @@ mod tests {
       "expected reading-line control in: {cfg_texts}"
     );
     assert!(
-      cfg_texts.contains("Countdown after manual pause"),
-      "expected countdown-after-pause option in: {cfg_texts}"
+      cfg_texts.contains("Frosted Blur"),
+      "expected KWin frosted blur option in: {cfg_texts}"
+    );
+
+    // Switching to Playback renders WPM, countdown-after-pause, and keyboard shortcuts.
+    state.active_section = super::SettingsSection::Playback;
+    let pb_output = ctx.run_pass(input.clone(), |egui_ctx| {
+      actions = draw_setup_ui(egui_ctx, &mut state, &outputs);
+    });
+    assert!(actions.is_empty());
+    let (pb_items, _) = collect_shapes_info(pb_output);
+    let pb_texts: String = pb_items
+      .iter()
+      .map(|(t, _)| t.as_str())
+      .collect::<Vec<_>>()
+      .join(" | ");
+    assert!(
+      pb_texts.contains("Countdown after manual pause"),
+      "expected countdown-after-pause option in: {pb_texts}"
     );
     assert!(
-      cfg_texts.contains("Manual Speed"),
-      "expected WPM control in: {cfg_texts}"
+      pb_texts.contains("Manual Speed (WPM)"),
+      "expected Manual Speed slider in: {pb_texts}"
+    );
+
+    // Switching to Webcam renders Docked PiP, Detached Window, and Left/Right dock options.
+    state.active_section = super::SettingsSection::Webcam;
+    let cam_output = ctx.run_pass(input.clone(), |egui_ctx| {
+      actions = draw_setup_ui(egui_ctx, &mut state, &outputs);
+    });
+    assert!(actions.is_empty());
+    let (cam_items, _) = collect_shapes_info(cam_output);
+    let cam_texts: String = cam_items
+      .iter()
+      .map(|(t, _)| t.as_str())
+      .collect::<Vec<_>>()
+      .join(" | ");
+    assert!(
+      cam_texts.contains("Docked PiP") && cam_texts.contains("Detached Window"),
+      "expected Docked PiP & Detached Window modes in: {cam_texts}"
+    );
+    assert!(
+      cam_texts.contains("Left of Script") && cam_texts.contains("Right of Script"),
+      "expected Docked PiP side choices in: {cam_texts}"
+    );
+
+    // Switching to Shortcuts & IPC renders GlobalShortcuts and copyable kprompter ctl reference.
+    state.active_section = super::SettingsSection::ShortcutsIpc;
+    let ipc_output = ctx.run_pass(input, |egui_ctx| {
+      actions = draw_setup_ui(egui_ctx, &mut state, &outputs);
+    });
+    assert!(actions.is_empty());
+    let (ipc_items, _) = collect_shapes_info(ipc_output);
+    let ipc_texts: String = ipc_items
+      .iter()
+      .map(|(t, _)| t.as_str())
+      .collect::<Vec<_>>()
+      .join(" | ");
+    assert!(
+      ipc_texts.contains("Configure Shortcuts")
+        && ipc_texts.contains("org.kprompter.Control")
+        && ipc_texts.contains("kprompter ctl webcam detached"),
+      "expected Shortcuts & IPC reference in: {ipc_texts}"
     );
   }
 
@@ -708,7 +775,7 @@ mod tests {
       "# Episode\n\nTesting voice sync setup.".to_string(),
       None,
     );
-    state.active_tab = super::SettingsTab::Configuration;
+    state.active_section = super::SettingsSection::Microphone;
     state.playback_mode = PlaybackMode::ManualWpm;
     state.audio_sources = vec![
       AudioDeviceInfo {
@@ -739,7 +806,7 @@ mod tests {
     let input = egui::RawInput {
       screen_rect: Some(egui::Rect::from_min_size(
         egui::Pos2::ZERO,
-        egui::vec2(640.0, 1400.0),
+        egui::vec2(860.0, 900.0),
       )),
       ..Default::default()
     };
@@ -755,8 +822,8 @@ mod tests {
       .collect::<Vec<_>>()
       .join(" | ");
     assert!(
-      texts.contains("Audio (PipeWire)"),
-      "expected Audio section in: {texts}"
+      texts.contains("PipeWire Input Device"),
+      "expected Microphone PipeWire card in: {texts}"
     );
     assert!(
       texts.contains("Microphone"),
@@ -767,28 +834,8 @@ mod tests {
       "expected Refresh button in: {texts}"
     );
     assert!(
-      texts.contains("Voice Sync & ASR Models"),
-      "expected Voice Sync section in: {texts}"
-    );
-    assert!(
-      texts.contains("ASR Language"),
-      "expected ASR Language selector in: {texts}"
-    );
-    assert!(
-      texts.contains("Silero VAD"),
-      "expected silero-vad in model list: {texts}"
-    );
-    assert!(
-      texts.contains("[Active — Always On]"),
-      "expected Silero VAD always-on active badge: {texts}"
-    );
-    assert!(
-      texts.contains("Streaming Zipformer English"),
-      "expected English Zipformer in model list: {texts}"
-    );
-    assert!(
-      texts.contains("35.0 / 70.0 MB"),
-      "expected download MB readout in: {texts}"
+      texts.contains("-24 dB") && texts.contains("0 dB"),
+      "expected VU meter dB scale in: {texts}"
     );
 
     // Clicking Refresh emits UiAction::RefreshAudioDevices.
@@ -833,6 +880,43 @@ mod tests {
       )
       .drop_without_applying_deltas();
     assert_eq!(actions, vec![UiAction::RefreshAudioDevices]);
+
+    // Switch to Voice Sync & Models section to verify Silero VAD, ASR models, and download bar.
+    state.active_section = super::SettingsSection::VoiceModels;
+    let voice_out = ctx.run_pass(input.clone(), |egui_ctx| {
+      actions = draw_setup_ui(egui_ctx, &mut state, &[]);
+    });
+    assert!(actions.is_empty());
+    let (voice_items, _) = collect_shapes_info(voice_out);
+    let voice_texts: String = voice_items
+      .iter()
+      .map(|(t, _)| t.as_str())
+      .collect::<Vec<_>>()
+      .join(" | ");
+    assert!(
+      voice_texts.contains("Voice Sync Engine"),
+      "expected Voice Sync Engine card in: {voice_texts}"
+    );
+    assert!(
+      voice_texts.contains("ASR Language"),
+      "expected ASR Language selector in: {voice_texts}"
+    );
+    assert!(
+      voice_texts.contains("Silero VAD"),
+      "expected silero-vad in model list: {voice_texts}"
+    );
+    assert!(
+      voice_texts.contains("[Active — Always On]"),
+      "expected Silero VAD always-on active badge: {voice_texts}"
+    );
+    assert!(
+      voice_texts.contains("Streaming Zipformer English"),
+      "expected English Zipformer in model list: {voice_texts}"
+    );
+    assert!(
+      voice_texts.contains("35.0 / 70.0 MB"),
+      "expected download MB readout in: {voice_texts}"
+    );
 
     // When no download is active, clicking the banner "Download Model" emits DownloadModel for missing active model.
     state.active_download = None;
@@ -885,7 +969,7 @@ mod tests {
       vec![UiAction::DownloadModel("zipformer-en-int8".to_string())]
     );
 
-    // Audio & Speech config diffs trigger UpdateConfig.
+    // Audio, Speech, Webcam (including pip_side), & Shortcuts config diffs trigger UpdateConfig.
     let base = AppConfig::default();
     let mut audio_changed = base.clone();
     audio_changed.audio.muted = true;
@@ -903,10 +987,17 @@ mod tests {
     ));
 
     let mut webcam_changed = base.clone();
-    webcam_changed.webcam.mode = crate::config::WebcamMode::Underlay;
+    webcam_changed.webcam.mode = crate::config::WebcamMode::Detached;
     assert!(super::setup::config_meaningfully_changed(
       &base,
       &webcam_changed
+    ));
+
+    let mut pip_side_changed = base.clone();
+    pip_side_changed.webcam.pip_side = crate::config::PipSide::Left;
+    assert!(super::setup::config_meaningfully_changed(
+      &base,
+      &pip_side_changed
     ));
 
     let mut shortcuts_changed = base.clone();
@@ -915,6 +1006,58 @@ mod tests {
       &base,
       &shortcuts_changed
     ));
+  }
+
+  #[test]
+  fn vu_meter_ballistics_attacks_smoothly_holds_peak_and_decays_gently() {
+    use crate::audio::VuLevels;
+
+    let mut vu = super::VuMeterBallistics::default();
+    assert!(!vu.is_active());
+
+    // Fast attack rises smoothly over several 33 ms frames instead of snapping chaotically.
+    let burst = VuLevels {
+      rms: 0.25,
+      peak: 0.65,
+    };
+    let (rms1, peak1) = vu.step(burst, false, 0.033);
+    let (rms2, peak2) = vu.step(burst, false, 0.033);
+    assert!(
+      rms1 > 0.2 && rms2 > rms1,
+      "expected smooth rise: {rms1} -> {rms2}"
+    );
+    assert!(peak1 > 0.8 && (peak2 - peak1).abs() < 1e-4);
+    assert!(vu.is_active());
+
+    // Sudden silence decays gradually (~220 ms tau) while peak holds for 500 ms.
+    let silence = VuLevels::default();
+    let (after_one_silent, peak_held) = vu.step(silence, false, 0.033);
+    assert!(
+      after_one_silent > rms2 * 0.7 && after_one_silent < rms2,
+      "expected gentle release instead of instant drop: {rms2} -> {after_one_silent}"
+    );
+    assert!(
+      (peak_held - peak1).abs() < 1e-4,
+      "expected peak hold during first 500 ms: {peak_held} vs {peak1}"
+    );
+
+    // After peak hold expires (> 0.5 s), peak marker glides downward smoothly.
+    for _ in 0..16 {
+      vu.step(silence, false, 0.033);
+    }
+    let (rms_low, peak_decaying) = vu.step(silence, false, 0.1);
+    assert!(rms_low < after_one_silent * 0.2);
+    assert!(
+      peak_decaying < peak1 && peak_decaying > 0.0,
+      "expected peak gravity decay: {peak_decaying} < {peak1}"
+    );
+
+    // Muting drives the meter smoothly all the way to inactive zero.
+    for _ in 0..60 {
+      vu.step(burst, true, 0.05);
+    }
+    assert_eq!(vu.display_levels(), (0.0, 0.0));
+    assert!(!vu.is_active());
   }
 
   #[test]

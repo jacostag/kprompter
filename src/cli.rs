@@ -111,7 +111,7 @@ pub struct CliArgs {
   #[arg(long)]
   pub voice: bool,
 
-  /// Override the webcam mode (off, underlay, or pip)
+  /// Override the webcam mode (off, underlay, pip, or detached)
   #[arg(long, value_name = "MODE", value_parser = webcam_mode_parser())]
   pub webcam: Option<WebcamMode>,
 
@@ -129,11 +129,14 @@ fn shell_mode_parser() -> impl clap::builder::TypedValueParser<Value = ShellMode
 }
 
 fn webcam_mode_parser() -> impl clap::builder::TypedValueParser<Value = WebcamMode> {
-  PossibleValuesParser::new(["off", "underlay", "pip"]).map(|value| match value.as_str() {
-    "off" => WebcamMode::Off,
-    "underlay" => WebcamMode::Underlay,
-    "pip" => WebcamMode::Pip,
-    _ => unreachable!("clap PossibleValuesParser restricts values"),
+  PossibleValuesParser::new(["off", "underlay", "pip", "detached"]).map(|value| {
+    match value.as_str() {
+      "off" => WebcamMode::Off,
+      "underlay" => WebcamMode::Underlay,
+      "pip" => WebcamMode::Pip,
+      "detached" => WebcamMode::Detached,
+      _ => unreachable!("clap PossibleValuesParser restricts values"),
+    }
   })
 }
 

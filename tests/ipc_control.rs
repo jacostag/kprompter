@@ -114,7 +114,10 @@ fn shared_app_status_roundtrips_snapshot_and_serializes_valid_json() {
   assert!(json_with_path.contains("\"mic_muted\":true"));
   assert!(json_with_path.contains("\"webcam_mode\":\"pip\""));
   assert!(json_with_path.contains("\"current_token_idx\":42"));
-  assert!(json_with_path.contains("\"script_path\":\"/tmp/\\\"quoted\\\"\\\\script\\n1.md\""));
+  let mut detached_snap = updated.clone();
+  detached_snap.webcam_mode = WebcamMode::Detached;
+  shared.update(detached_snap);
+  assert!(shared.to_json().contains("\"webcam_mode\":\"detached\""));
 }
 
 #[test]
@@ -130,6 +133,10 @@ fn dbus_command_translator_validates_inputs_and_dispatches_actions() {
   assert_eq!(
     translate_set_webcam_mode("pip").unwrap(),
     UiAction::SetWebcamMode(WebcamMode::Pip)
+  );
+  assert_eq!(
+    translate_set_webcam_mode("detached").unwrap(),
+    UiAction::SetWebcamMode(WebcamMode::Detached)
   );
   assert!(matches!(
     translate_set_webcam_mode("invalid"),

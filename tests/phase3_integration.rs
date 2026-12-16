@@ -5,7 +5,7 @@ use kprompter::config::{AppConfig, PipCorner, ThemePreset, WebcamMode};
 use kprompter::playback::PlaybackMode;
 use kprompter::tray::{TrayStateSnapshot, build_tray_menu_labels};
 use kprompter::ui::{
-  HudSnapshot, SettingsTab, SetupUiState, UiAction, draw_overlay_hud, draw_setup_ui,
+  HudSnapshot, SettingsSection, SetupUiState, UiAction, draw_overlay_hud, draw_setup_ui,
 };
 use kprompter::video::VideoDeviceInfo;
 use kprompter::wayland::blur::should_enable_kwin_blur;
@@ -281,7 +281,7 @@ fn phase3_setup_hud_and_tray_render_expected_controls_and_constraints() {
     "# Intro\n\nTesting Phase 3 controls.".to_string(),
     None,
   );
-  state.active_tab = SettingsTab::Configuration;
+  state.active_section = SettingsSection::Appearance;
   state.video_devices = vec![VideoDeviceInfo {
     node_name: "v4l2_input.usb-cam".to_string(),
     description: "Logitech Brio 4K".to_string(),
@@ -296,11 +296,9 @@ fn phase3_setup_hud_and_tray_render_expected_controls_and_constraints() {
     description: "Built-in".to_string(),
     logical_size: (1920, 1080),
   }];
+  let window_size = egui::vec2(860.0, 900.0);
   let input = egui::RawInput {
-    screen_rect: Some(egui::Rect::from_min_size(
-      egui::Pos2::ZERO,
-      egui::vec2(640.0, 2200.0),
-    )),
+    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window_size)),
     ..Default::default()
   };
 
@@ -318,84 +316,16 @@ fn phase3_setup_hud_and_tray_render_expected_controls_and_constraints() {
     .map(|(t, _)| t.as_str())
     .collect::<Vec<_>>()
     .join(" | ");
-
   assert!(
-    texts.contains("Frosted Blur (KDE Plasma)"),
+    texts.contains("Frosted Blur (KDE Plasma KWin)"),
     "expected Frosted Blur checkbox in: {texts}"
   );
-  assert!(
-    texts.contains("Webcam (OBS-Safe PipeWire)"),
-    "expected Webcam section header in: {texts}"
-  );
-  assert!(texts.contains("Off"), "expected Off radio in: {texts}");
-  assert!(
-    texts.contains("Underlay"),
-    "expected Underlay radio in: {texts}"
-  );
-  assert!(texts.contains("PiP"), "expected PiP radio in: {texts}");
-  assert!(
-    texts.contains("Camera"),
-    "expected Camera selector in: {texts}"
-  );
-  assert!(
-    texts.contains("Resolution"),
-    "expected Resolution selector in: {texts}"
-  );
-  assert!(
-    texts.contains("Mirror Self-View"),
-    "expected Mirror toggle in: {texts}"
-  );
-  assert!(
-    texts.contains("Underlay Dim"),
-    "expected Dim slider in: {texts}"
-  );
-  assert!(
-    texts.contains("Underlay Blur"),
-    "expected Blur slider in: {texts}"
-  );
-  assert!(
-    texts.contains("PiP Corner"),
-    "expected PiP Corner selector in: {texts}"
-  );
-  assert!(
-    texts.contains("PiP Scale"),
-    "expected PiP Scale slider in: {texts}"
-  );
-  assert!(
-    texts.contains("Global Shortcuts & IPC"),
-    "expected Global Shortcuts & IPC section in: {texts}"
-  );
-  assert!(
-    texts.contains("Configure Shortcuts…"),
-    "expected Configure Shortcuts button in: {texts}"
-  );
-  assert!(
-    texts.contains("org.kprompter.Control"),
-    "expected D-Bus service name in: {texts}"
-  );
 
-  // Clicking Refresh Cameras & Configure Shortcuts emits expected UiActions.
-  let (_, _, refresh_actions) = click_egui_text(
-    &ctx,
-    egui::vec2(640.0, 2200.0),
-    "Refresh Cameras",
-    |egui_ctx| draw_setup_ui(egui_ctx, &mut state, &outputs),
-  );
-  assert_eq!(refresh_actions, vec![UiAction::RefreshVideoDevices]);
-
-  let (_, _, shortcut_actions) = click_egui_text(
-    &ctx,
-    egui::vec2(640.0, 2200.0),
-    "Configure Shortcuts…",
-    |egui_ctx| draw_setup_ui(egui_ctx, &mut state, &outputs),
-  );
-  assert_eq!(shortcut_actions, vec![UiAction::ConfigureGlobalShortcuts]);
-
-  // Clicking Frosted Blur & Pip emits UpdateConfig with expected draft changes.
+  // Clicking Frosted Blur emits UpdateConfig with frosted_blur enabled.
   let (_, _, blur_actions) = click_egui_text(
     &ctx,
-    egui::vec2(640.0, 2200.0),
-    "Frosted Blur (KDE Plasma)",
+    window_size,
+    "Frosted Blur (KDE Plasma KWin)",
     |egui_ctx| draw_setup_ui(egui_ctx, &mut state, &outputs),
   );
   assert!(matches!(
@@ -403,7 +333,73 @@ fn phase3_setup_hud_and_tray_render_expected_controls_and_constraints() {
     [UiAction::UpdateConfig(cfg)] if cfg.frosted_blur
   ));
 
-  let (_, _, pip_actions) = click_egui_text(&ctx, egui::vec2(640.0, 2200.0), "PiP", |egui_ctx| {
+  // Switch to Webcam section and verify all webcam modes + docked PiP options.
+  state.active_section = SettingsSection::Webcam;
+  let cam_output = ctx.run_pass(input.clone(), |egui_ctx| {
+    setup_actions = draw_setup_ui(egui_ctx, &mut state, &outputs);
+  });
+  assert!(setup_actions.is_empty());
+  let (cam_items, _) = collect_egui_shapes(cam_output);
+  let cam_texts: String = cam_items
+    .iter()
+    .map(|(t, _)| t.as_str())
+    .collect::<Vec<_>>()
+    .join(" | ");
+  assert!(
+    cam_texts.contains("Camera Mode & Source (OBS-Safe PipeWire)"),
+    "expected Webcam section header in: {cam_texts}"
+  );
+  assert!(
+    cam_texts.contains("Off"),
+    "expected Off radio in: {cam_texts}"
+  );
+  assert!(
+    cam_texts.contains("Underlay"),
+    "expected Underlay radio in: {cam_texts}"
+  );
+  assert!(
+    cam_texts.contains("Docked PiP"),
+    "expected Docked PiP radio in: {cam_texts}"
+  );
+  assert!(
+    cam_texts.contains("Detached Window"),
+    "expected Detached Window radio in: {cam_texts}"
+  );
+  assert!(
+    cam_texts.contains("Camera"),
+    "expected Camera selector in: {cam_texts}"
+  );
+  assert!(
+    cam_texts.contains("Resolution"),
+    "expected Resolution selector in: {cam_texts}"
+  );
+  assert!(
+    cam_texts.contains("Mirror Self-View"),
+    "expected Mirror toggle in: {cam_texts}"
+  );
+  assert!(
+    cam_texts.contains("Underlay Dim"),
+    "expected Dim slider in: {cam_texts}"
+  );
+  assert!(
+    cam_texts.contains("Underlay Blur"),
+    "expected Blur slider in: {cam_texts}"
+  );
+  assert!(
+    cam_texts.contains("Left of Script") && cam_texts.contains("Right of Script"),
+    "expected Docked PiP side selectors in: {cam_texts}"
+  );
+  assert!(
+    cam_texts.contains("Docked PiP Width"),
+    "expected Docked PiP Width slider in: {cam_texts}"
+  );
+
+  let (_, _, refresh_actions) = click_egui_text(&ctx, window_size, "Refresh Cameras", |egui_ctx| {
+    draw_setup_ui(egui_ctx, &mut state, &outputs)
+  });
+  assert_eq!(refresh_actions, vec![UiAction::RefreshVideoDevices]);
+
+  let (_, _, pip_actions) = click_egui_text(&ctx, window_size, "Docked PiP", |egui_ctx| {
     draw_setup_ui(egui_ctx, &mut state, &outputs)
   });
   assert!(matches!(
@@ -411,6 +407,50 @@ fn phase3_setup_hud_and_tray_render_expected_controls_and_constraints() {
     [UiAction::UpdateConfig(cfg)]
       if cfg.webcam.mode == WebcamMode::Pip && cfg.webcam.pip_corner == PipCorner::BottomRight
   ));
+
+  let (_, _, detached_actions) =
+    click_egui_text(&ctx, window_size, "Detached Window", |egui_ctx| {
+      draw_setup_ui(egui_ctx, &mut state, &outputs)
+    });
+  assert!(matches!(
+    detached_actions.as_slice(),
+    [UiAction::UpdateConfig(cfg)] if cfg.webcam.mode == WebcamMode::Detached
+  ));
+
+  // Switch to Shortcuts & IPC section and verify GlobalShortcuts + copyable CLI reference.
+  state.active_section = SettingsSection::ShortcutsIpc;
+  let ipc_output = ctx.run_pass(input, |egui_ctx| {
+    setup_actions = draw_setup_ui(egui_ctx, &mut state, &outputs);
+  });
+  assert!(setup_actions.is_empty());
+  let (ipc_items, _) = collect_egui_shapes(ipc_output);
+  let ipc_texts: String = ipc_items
+    .iter()
+    .map(|(t, _)| t.as_str())
+    .collect::<Vec<_>>()
+    .join(" | ");
+  assert!(
+    ipc_texts.contains("Global Shortcuts (XDG Desktop Portal)"),
+    "expected Global Shortcuts card in: {ipc_texts}"
+  );
+  assert!(
+    ipc_texts.contains("Configure Shortcuts…"),
+    "expected Configure Shortcuts button in: {ipc_texts}"
+  );
+  assert!(
+    ipc_texts.contains("org.kprompter.Control"),
+    "expected D-Bus service name in: {ipc_texts}"
+  );
+  assert!(
+    ipc_texts.contains("kprompter ctl webcam detached"),
+    "expected detached CLI command in: {ipc_texts}"
+  );
+
+  let (_, _, shortcut_actions) =
+    click_egui_text(&ctx, window_size, "Configure Shortcuts…", |egui_ctx| {
+      draw_setup_ui(egui_ctx, &mut state, &outputs)
+    });
+  assert_eq!(shortcut_actions, vec![UiAction::ConfigureGlobalShortcuts]);
 
   // Hover HUD renders "Cam", stays <= 44px tall, and emits ToggleWebcam on click.
   let hud_ctx = egui::Context::default();

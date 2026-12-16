@@ -128,7 +128,7 @@ impl Default for SpeechConfig {
   }
 }
 
-/// Webcam background or Picture-in-Picture overlay mode.
+/// Webcam background, docked Picture-in-Picture, or standalone window mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebcamMode {
@@ -136,9 +136,19 @@ pub enum WebcamMode {
   Off,
   Underlay,
   Pip,
+  Detached,
 }
 
-/// Screen corner where the Picture-in-Picture webcam feed is docked.
+/// Horizontal side where the non-blocking docked Picture-in-Picture webcam panel sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipSide {
+  Left,
+  #[default]
+  Right,
+}
+
+/// Legacy screen corner setting retained for backwards-compatible config loading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PipCorner {
@@ -161,6 +171,7 @@ pub struct WebcamConfig {
   pub mirror_self_view: bool,
   pub dim_opacity: f32,
   pub blur_strength: f32,
+  pub pip_side: PipSide,
   pub pip_corner: PipCorner,
   pub pip_scale: f32,
 }
@@ -176,6 +187,7 @@ impl Default for WebcamConfig {
       mirror_self_view: true,
       dim_opacity: 0.35,
       blur_strength: 0.0,
+      pip_side: PipSide::Right,
       pip_corner: PipCorner::BottomRight,
       pip_scale: 0.32,
     }

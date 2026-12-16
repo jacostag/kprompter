@@ -62,7 +62,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
 
-use crate::audio::{AudioCaptureHandle, AudioConsumer, AudioDeviceInfo, VuLevels, VuMeterAtomic};
+use crate::audio::{AudioCaptureHandle, AudioConsumer, AudioDeviceInfo, VuMeterAtomic};
 use crate::config::{AppConfig, OverlayGeometry, ShellMode, WebcamMode};
 use crate::ipc::dbus_service::DbusControlHandle;
 use crate::ipc::global_shortcuts::{GlobalShortcutsEvent, GlobalShortcutsHandle};
@@ -73,7 +73,7 @@ use crate::render::egui_bridge::{
   sctk_modifiers_to_egui, sctk_scroll_to_egui,
 };
 use crate::render::overlay::{OverlayFrameParams, OverlayRenderer};
-use crate::render::webcam::WebcamRenderer;
+use crate::render::webcam::{WebcamDrawParams, WebcamRenderer};
 use crate::render::{
   ConfiguredSurface, RawDisplayHandle, RawWindowHandle, RenderError, WgpuContext,
 };
@@ -84,7 +84,7 @@ use crate::speech::{
 };
 use crate::tray::{TrayHandle, TrayStateSnapshot};
 use crate::ui::{
-  HudSnapshot, SettingsTab, SetupUiState, UiAction, copy_clipboard_text, draw_overlay_hud,
+  HudSnapshot, SettingsSection, SetupUiState, UiAction, copy_clipboard_text, draw_overlay_hud,
   draw_setup_ui, file_uri_to_path, open_markdown_file_dialog, read_clipboard_text,
 };
 use crate::video::{VideoCaptureHandle, VideoDeviceInfo, VideoError, VideoFrameSlot};
@@ -97,10 +97,15 @@ use input_region::{InputRegionState, RectI32};
 const APP_ID: &str = "org.kprompter.Kprompter";
 const APP_TITLE: &str = "Kprompter";
 const SETUP_TITLE: &str = "Kprompter Settings";
-const SETUP_DEFAULT_WIDTH: u32 = 640;
-const SETUP_DEFAULT_HEIGHT: u32 = 720;
-const SETUP_MIN_WIDTH: u32 = 460;
-const SETUP_MIN_HEIGHT: u32 = 420;
+const SETUP_DEFAULT_WIDTH: u32 = 840;
+const SETUP_DEFAULT_HEIGHT: u32 = 620;
+const SETUP_MIN_WIDTH: u32 = 620;
+const SETUP_MIN_HEIGHT: u32 = 460;
+const CAMERA_TITLE: &str = "Kprompter Camera";
+const CAMERA_DEFAULT_WIDTH: u32 = 640;
+const CAMERA_DEFAULT_HEIGHT: u32 = 360;
+const CAMERA_MIN_WIDTH: u32 = 240;
+const CAMERA_MIN_HEIGHT: u32 = 135;
 const SCROLL_NOTCH_PX: f32 = 48.0;
 const TIMER_INTERVAL: Duration = Duration::from_millis(33);
 const SPRING_SETTLE_DURATION: Duration = Duration::from_millis(750);
@@ -359,6 +364,7 @@ pub struct SetupWindow {
   keyboard_focus: bool,
   pointer_inside: bool,
   last_render_at: Instant,
+  last_vu_tick: Instant,
   render_retry_after: Option<Instant>,
   state: SetupUiState,
 }
@@ -372,6 +378,35 @@ impl SetupWindow {
   /// Returns a shared reference to the Setup UI state.
   pub fn state(&self) -> &SetupUiState {
     &self.state
+  }
+}
+
+/// On-demand standalone `xdg_toplevel` camera monitor window (`WebcamMode::Detached`).
+///
+/// Drops `WebcamRenderer` and `ConfiguredSurface` strictly before its underlying `Window` (`wl_surface`).
+pub struct CameraWindow {
+  // GPU renderer and swapchain MUST drop before protocol add-ons and `window` (`wl_surface`).
+  webcam_renderer: Option<WebcamRenderer>,
+  gpu_surface: Option<ConfiguredSurface>,
+  viewport: Option<OwnedViewport>,
+  fractional_scale: Option<OwnedFractionalScale>,
+  window: Window,
+
+  scale: FractionalScale,
+  scale_tag: u64,
+  logical_size: (u32, u32),
+  configured: bool,
+  frame_pending: bool,
+  frame_callback_queued: bool,
+  needs_redraw: bool,
+  last_render_at: Instant,
+  render_retry_after: Option<Instant>,
+}
+
+impl CameraWindow {
+  /// Returns the underlying `wl_surface` backing this Camera window.
+  pub fn wl_surface(&self) -> &wl_surface::WlSurface {
+    self.window.wl_surface()
   }
 }
 
@@ -390,8 +425,9 @@ struct WaylandRuntime {
   blur_state: KwinBlurState,
   shell: Option<OverlayShell>,
 
-  // On-demand Setup window (`ConfiguredSurface` + `EguiSurfaceBridge` drop before `Window`).
+  // On-demand Setup and Detached Camera windows (GPU surfaces/renderers drop before `Window`).
   setup_window: Option<SetupWindow>,
+  camera_window: Option<CameraWindow>,
 
   // GPU context MUST drop after all surfaces/renderers and before `conn`.
   wgpu: WgpuContext,
@@ -634,6 +670,7 @@ impl WaylandApp {
       blur_state: KwinBlurState::default(),
       shell: None,
       setup_window: None,
+      camera_window: None,
       wgpu,
       seats: Vec::new(),
       dnd_offers: Vec::new(),
@@ -772,7 +809,10 @@ impl WaylandApp {
     if start_voice {
       app.apply_voice_startup_flag(true);
     }
-    if app.overlay_visible && app.config.webcam.mode != WebcamMode::Off {
+    if app.config.webcam.mode == WebcamMode::Detached {
+      app.open_camera_window();
+      app.start_webcam_capture();
+    } else if app.overlay_visible && app.config.webcam.mode != WebcamMode::Off {
       app.start_webcam_capture();
     }
 
@@ -1152,6 +1192,7 @@ impl WaylandApp {
         self.overlay_visible = false;
         self.exit = true;
         self.stop_webcam_pipeline();
+        self.close_camera_window();
         self.shutdown_voice_pipeline();
         self.close_setup_window();
         self.destroy_overlay_surface();
@@ -1267,9 +1308,14 @@ impl WaylandApp {
     if self.wayland.is_none() {
       if !visible {
         self.drag.end();
-        self.stop_webcam_pipeline();
+        if self.config.webcam.mode != WebcamMode::Detached {
+          self.stop_webcam_pipeline();
+        }
         self.destroy_overlay_surface();
-      } else if self.config.webcam.mode != WebcamMode::Off {
+      } else if self.config.webcam.mode != WebcamMode::Off
+        && self.video_capture.is_none()
+        && !self.webcam_start_in_flight
+      {
         self.start_webcam_capture();
       }
       self.sync_shared_status();
@@ -1282,12 +1328,17 @@ impl WaylandApp {
         if !self.has_tray && !self.setup_open {
           self.exit = true;
         }
-      } else if self.config.webcam.mode != WebcamMode::Off {
+      } else if self.config.webcam.mode != WebcamMode::Off
+        && self.video_capture.is_none()
+        && !self.webcam_start_in_flight
+      {
         self.start_webcam_capture();
       }
     } else {
       self.drag.end();
-      self.stop_webcam_pipeline();
+      if self.config.webcam.mode != WebcamMode::Detached {
+        self.stop_webcam_pipeline();
+      }
       self.destroy_overlay_surface();
     }
     self.sync_shared_status();
@@ -1457,7 +1508,13 @@ impl WaylandApp {
       || new_cfg.speech.asr_threads != self.config.speech.asr_threads
       || new_cfg.speech.vad_silence_ms != self.config.speech.vad_silence_ms
       || new_cfg.speech.hotwords_enabled != self.config.speech.hotwords_enabled;
-    let webcam_mode_changed = new_cfg.webcam.mode != self.config.webcam.mode;
+    let prev_webcam_mode = self.config.webcam.mode;
+    let webcam_mode_changed = new_cfg.webcam.mode != prev_webcam_mode;
+    let webcam_layout_changed = (prev_webcam_mode == WebcamMode::Pip)
+      != (new_cfg.webcam.mode == WebcamMode::Pip)
+      || (new_cfg.webcam.mode == WebcamMode::Pip
+        && (new_cfg.webcam.pip_side != self.config.webcam.pip_side
+          || (new_cfg.webcam.pip_scale - self.config.webcam.pip_scale).abs() > 1e-4));
     let webcam_capture_params_changed = new_cfg.webcam.source_node
       != self.config.webcam.source_node
       || new_cfg.webcam.width != self.config.webcam.width
@@ -1484,7 +1541,7 @@ impl WaylandApp {
 
     if cues_changed || speech_language_changed {
       self.replace_script_preserving_anchor(self.raw_script_text.clone());
-    } else if font_changed || theme_changed {
+    } else if font_changed || theme_changed || webcam_layout_changed {
       self.needs_relayout = true;
     }
 
@@ -1534,6 +1591,16 @@ impl WaylandApp {
     if self.config.webcam.mode != WebcamMode::Off {
       self.last_active_webcam_mode = self.config.webcam.mode;
     }
+    if self.config.webcam.mode == WebcamMode::Detached {
+      self.open_camera_window();
+      if let Some(rt) = &mut self.wayland
+        && let Some(cam) = &mut rt.camera_window
+      {
+        cam.needs_redraw = true;
+      }
+    } else {
+      self.close_camera_window();
+    }
     if self.config.webcam.mode == WebcamMode::Off {
       if webcam_mode_changed
         || self.video_capture.is_some()
@@ -1548,7 +1615,9 @@ impl WaylandApp {
       && self.video_capture.is_none()
       && !self.webcam_start_in_flight)
       || webcam_capture_params_changed)
-      && (self.overlay_visible || self.wayland.is_none())
+      && (self.overlay_visible
+        || self.config.webcam.mode == WebcamMode::Detached
+        || self.wayland.is_none())
     {
       self.restart_webcam_capture();
     }
@@ -1691,7 +1760,7 @@ impl WaylandApp {
         }
         if generation != self.webcam_start_generation
           || self.config.webcam.mode == WebcamMode::Off
-          || !self.overlay_visible
+          || (!self.overlay_visible && self.config.webcam.mode != WebcamMode::Detached)
           || self.exit
         {
           if generation == self.webcam_start_generation
@@ -1713,6 +1782,11 @@ impl WaylandApp {
             self.webcam_status = None;
             self.clear_status_message_if_starts_with("Webcam ");
             self.needs_redraw = true;
+            if let Some(rt) = &mut self.wayland
+              && let Some(cam) = &mut rt.camera_window
+            {
+              cam.needs_redraw = true;
+            }
             self.ensure_playback_timer();
             self.sync_setup_voice_state();
           }
@@ -1831,19 +1905,30 @@ impl WaylandApp {
     let prev_mode = self.config.webcam.mode;
     self.config.webcam.mode = mode;
     if prev_mode != mode {
+      if (prev_mode == WebcamMode::Pip) != (mode == WebcamMode::Pip) {
+        self.needs_relayout = true;
+      }
       self.schedule_debounced_config_save(Instant::now());
       self.sync_setup_draft_config();
     }
 
-    if mode == WebcamMode::Off {
-      self.stop_webcam_pipeline();
-      self.webcam_status = None;
-      self.clear_status_message_if_starts_with("Webcam ");
-    } else if (self.overlay_visible || self.wayland.is_none())
-      && self.video_capture.is_none()
-      && !self.webcam_start_in_flight
-    {
-      self.start_webcam_capture();
+    if mode == WebcamMode::Detached {
+      self.open_camera_window();
+      if self.video_capture.is_none() && !self.webcam_start_in_flight {
+        self.start_webcam_capture();
+      }
+    } else {
+      self.close_camera_window();
+      if mode == WebcamMode::Off {
+        self.stop_webcam_pipeline();
+        self.webcam_status = None;
+        self.clear_status_message_if_starts_with("Webcam ");
+      } else if (self.overlay_visible || self.wayland.is_none())
+        && self.video_capture.is_none()
+        && !self.webcam_start_in_flight
+      {
+        self.start_webcam_capture();
+      }
     }
 
     self.sync_overlay_blur();
@@ -1925,6 +2010,10 @@ impl WaylandApp {
     if let Some(rt) = &mut self.wayland {
       rt.webcam_renderer = None;
       rt.webcam_renderer_format = None;
+      if let Some(cam) = &mut rt.camera_window {
+        cam.webcam_renderer = None;
+        cam.needs_redraw = true;
+      }
     }
   }
 
@@ -1933,8 +2022,13 @@ impl WaylandApp {
       "Webcam unavailable ({reason}). Switched to Off — check camera permissions or PipeWire."
     );
     tracing::warn!("{msg}");
+    let was_pip = self.config.webcam.mode == WebcamMode::Pip;
     self.config.webcam.mode = WebcamMode::Off;
+    if was_pip {
+      self.needs_relayout = true;
+    }
     self.stop_webcam_pipeline();
+    self.close_camera_window();
     self.webcam_status = Some(msg.clone());
     self.set_status_message(msg);
     self.sync_overlay_blur();
@@ -2252,7 +2346,7 @@ impl WaylandApp {
       if let Some(rt) = &mut self.wayland
         && let Some(setup) = &mut rt.setup_window
       {
-        setup.state.active_tab = SettingsTab::Configuration;
+        setup.state.active_section = SettingsSection::VoiceModels;
         setup.needs_redraw = true;
       }
     }
@@ -2729,7 +2823,19 @@ impl WaylandApp {
 
   fn has_new_video_frame(&self) -> bool {
     self.overlay_visible
-      && self.config.webcam.mode != WebcamMode::Off
+      && matches!(
+        self.config.webcam.mode,
+        WebcamMode::Underlay | WebcamMode::Pip
+      )
+      && self.video_frame_slot.latest_seq() != self.last_video_seq
+  }
+
+  fn has_new_camera_window_frame(&self) -> bool {
+    self.config.webcam.mode == WebcamMode::Detached
+      && self
+        .wayland
+        .as_ref()
+        .is_some_and(|rt| rt.camera_window.is_some())
       && self.video_frame_slot.latest_seq() != self.last_video_seq
   }
 
@@ -3159,6 +3265,7 @@ impl WaylandApp {
         keyboard_focus: false,
         pointer_inside: false,
         last_render_at: Instant::now(),
+        last_vu_tick: Instant::now(),
         render_retry_after: None,
         state: ui_state,
       });
@@ -3184,6 +3291,113 @@ impl WaylandApp {
     self.flush_config_if_dirty();
     if !self.overlay_visible && !self.has_tray {
       self.exit = true;
+    }
+  }
+
+  fn open_camera_window(&mut self) {
+    let has_xdg_shell = self
+      .wayland
+      .as_ref()
+      .is_some_and(|rt| rt.xdg_shell.is_some());
+    if !has_xdg_shell {
+      if self.wayland.is_some() {
+        tracing::warn!("xdg-shell unavailable; cannot open detached Camera window");
+      }
+      return;
+    }
+    if self
+      .wayland
+      .as_ref()
+      .is_some_and(|rt| rt.camera_window.is_some())
+    {
+      if let Some(rt) = &mut self.wayland
+        && let Some(cam) = &mut rt.camera_window
+      {
+        cam.needs_redraw = true;
+      }
+      return;
+    }
+
+    let created = {
+      let Some(rt) = &mut self.wayland else {
+        return;
+      };
+      let xdg_shell = rt.xdg_shell.as_ref().expect("xdg_shell checked present");
+
+      rt.surface_serial = rt.surface_serial.wrapping_add(1);
+      let scale_tag = rt.surface_serial;
+      let surface = rt.compositor.create_surface(&rt.qh);
+
+      let viewport = rt
+        .viewporter
+        .as_ref()
+        .and_then(|vp| vp.get().ok())
+        .map(|vp| OwnedViewport(vp.get_viewport(&surface, &rt.qh, ())));
+
+      let fractional_scale = rt
+        .fractional_scale_manager
+        .as_ref()
+        .and_then(|fsm| fsm.get().ok())
+        .map(|fsm| {
+          OwnedFractionalScale(fsm.get_fractional_scale(
+            &surface,
+            &rt.qh,
+            SurfaceScaleTag(scale_tag),
+          ))
+        });
+
+      let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &rt.qh);
+      window.set_app_id(APP_ID);
+      window.set_title(CAMERA_TITLE);
+      window.set_min_size(Some((CAMERA_MIN_WIDTH, CAMERA_MIN_HEIGHT)));
+      window.set_window_geometry(0, 0, CAMERA_DEFAULT_WIDTH, CAMERA_DEFAULT_HEIGHT);
+
+      let scale = FractionalScale::default();
+      let (phys_w, phys_h) = scale.logical_to_physical(CAMERA_DEFAULT_WIDTH, CAMERA_DEFAULT_HEIGHT);
+      let raw_display = wayland_display_handle(&rt.conn);
+      let raw_window = wayland_window_handle(window.wl_surface());
+      let gpu_surface = match rt
+        .wgpu
+        .create_surface(raw_display, raw_window, phys_w, phys_h)
+      {
+        Ok(surface) => surface,
+        Err(err) => {
+          tracing::error!("failed to create wgpu surface for Camera window: {err}");
+          return;
+        }
+      };
+
+      let webcam_renderer = WebcamRenderer::new(&rt.wgpu, gpu_surface.format());
+      window.commit();
+
+      rt.camera_window = Some(CameraWindow {
+        webcam_renderer: Some(webcam_renderer),
+        gpu_surface: Some(gpu_surface),
+        viewport,
+        fractional_scale,
+        window,
+        scale,
+        scale_tag,
+        logical_size: (CAMERA_DEFAULT_WIDTH, CAMERA_DEFAULT_HEIGHT),
+        configured: false,
+        frame_pending: false,
+        frame_callback_queued: false,
+        needs_redraw: true,
+        last_render_at: Instant::now(),
+        render_retry_after: None,
+      });
+      true
+    };
+
+    if created {
+      self.ensure_playback_timer();
+    }
+  }
+
+  fn close_camera_window(&mut self) {
+    if let Some(rt) = &mut self.wayland {
+      // Setting `camera_window = None` drops `WebcamRenderer` + `ConfiguredSurface` before `Window`.
+      rt.camera_window = None;
     }
   }
 
@@ -3342,8 +3556,12 @@ impl WaylandApp {
   fn needs_event_timer(&self) -> bool {
     self.is_animating()
       || (self.setup_open && self.audio_capture.is_some())
-      || (self.overlay_visible
-        && self.config.webcam.mode != WebcamMode::Off
+      || (((self.overlay_visible
+        && matches!(
+          self.config.webcam.mode,
+          WebcamMode::Underlay | WebcamMode::Pip
+        ))
+        || self.config.webcam.mode == WebcamMode::Detached)
         && (self.video_capture.is_some() || self.webcam_start_in_flight))
       || self.wayland.as_ref().is_some_and(|rt| {
         rt.render_retry_after.is_some()
@@ -3352,6 +3570,10 @@ impl WaylandApp {
             .setup_window
             .as_ref()
             .is_some_and(|s| s.render_retry_after.is_some())
+          || rt
+            .camera_window
+            .as_ref()
+            .is_some_and(|c| c.render_retry_after.is_some())
       })
   }
 
@@ -3434,13 +3656,22 @@ impl WaylandApp {
       && let Some(rt) = &mut self.wayland
       && let Some(setup) = &mut rt.setup_window
     {
+      let dt = now
+        .saturating_duration_since(setup.last_vu_tick)
+        .as_secs_f32()
+        .clamp(0.001, 0.25);
+      setup.last_vu_tick = now;
       let levels = self.vu_meter.load();
-      let prev = setup.state.vu_levels;
-      let changed = (levels.rms - prev.rms).abs() > 1e-4
-        || (levels.peak - prev.peak).abs() > 1e-4
-        || (levels == VuLevels::default() && prev != VuLevels::default());
+      let prev_display = setup.state.vu_ballistics.display_levels();
+      let next_display = setup
+        .state
+        .vu_ballistics
+        .step(levels, self.config.audio.muted, dt);
+      setup.state.vu_levels = levels;
+      let changed = (next_display.0 - prev_display.0).abs() > 5e-4
+        || (next_display.1 - prev_display.1).abs() > 5e-4
+        || setup.state.vu_ballistics.is_active();
       if changed {
-        setup.state.vu_levels = levels;
         setup.needs_redraw = true;
       }
     }
@@ -3489,6 +3720,22 @@ impl WaylandApp {
     });
     if setup_should_draw {
       self.render_setup_window();
+    }
+
+    let has_new_camera_frame = self.has_new_camera_window_frame();
+    let camera_should_draw = self.wayland.as_ref().is_some_and(|rt| {
+      rt.camera_window.as_ref().is_some_and(|c| {
+        let retry_due = c.render_retry_after.is_some_and(|t| now >= t);
+        let ready = c.render_retry_after.is_none_or(|t| now >= t);
+        let not_blocked = !c.frame_pending
+          || now.saturating_duration_since(c.last_render_at) >= OCCLUDED_FRAME_TIMEOUT;
+        c.configured
+          && not_blocked
+          && (retry_due || ((c.needs_redraw || has_new_camera_frame) && ready))
+      })
+    });
+    if camera_should_draw {
+      self.render_camera_window();
     }
 
     TimeoutAction::ToDuration(TIMER_INTERVAL)
@@ -3548,6 +3795,19 @@ impl WaylandApp {
     });
     if can_draw_setup {
       self.render_setup_window();
+    }
+
+    let has_new_camera_frame = self.has_new_camera_window_frame();
+    let can_draw_camera = self.wayland.as_ref().is_some_and(|rt| {
+      rt.camera_window.as_ref().is_some_and(|c| {
+        c.configured
+          && !c.frame_pending
+          && (c.needs_redraw || has_new_camera_frame)
+          && c.render_retry_after.is_none_or(|t| now >= t)
+      })
+    });
+    if can_draw_camera {
+      self.render_camera_window();
     }
 
     self.poll_debounced_speech_restart(now);
@@ -3698,7 +3958,10 @@ impl WaylandApp {
       }
     }
 
-    if self.config.webcam.mode != WebcamMode::Off {
+    if matches!(
+      self.config.webcam.mode,
+      WebcamMode::Underlay | WebcamMode::Pip
+    ) {
       if rt.webcam_renderer.is_none() || rt.webcam_renderer_format != Some(surface_format) {
         rt.webcam_renderer = Some(WebcamRenderer::new(&rt.wgpu, surface_format));
         rt.webcam_renderer_format = Some(surface_format);
@@ -3948,9 +4211,9 @@ impl WaylandApp {
             resolve_target: None,
             ops: wgpu::Operations {
               load: wgpu::LoadOp::Clear(wgpu::Color {
-                r: 0.08,
-                g: 0.09,
-                b: 0.11,
+                r: 0.137,
+                g: 0.149,
+                b: 0.161,
                 a: 1.0,
               }),
               store: wgpu::StoreOp::Store,
@@ -4026,6 +4289,190 @@ impl WaylandApp {
     } else {
       let int_scale = setup.scale.scale_factor().round().max(1.0) as u32;
       let _ = setup.window.set_buffer_scale(int_scale);
+    }
+  }
+
+  fn render_camera_window(&mut self) {
+    let now = Instant::now();
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    let Some(cam) = &mut rt.camera_window else {
+      return;
+    };
+    if !cam.configured {
+      return;
+    }
+    if cam.gpu_surface.is_none() {
+      let (phys_w, phys_h) = cam
+        .scale
+        .logical_to_physical(cam.logical_size.0, cam.logical_size.1);
+      let raw_display = wayland_display_handle(&rt.conn);
+      let raw_window = wayland_window_handle(cam.window.wl_surface());
+      match rt
+        .wgpu
+        .create_surface(raw_display, raw_window, phys_w, phys_h)
+      {
+        Ok(recreated) => {
+          cam.webcam_renderer = Some(WebcamRenderer::new(&rt.wgpu, recreated.format()));
+          cam.gpu_surface = Some(recreated);
+        }
+        Err(err) => {
+          tracing::warn!("failed to recreate wgpu Camera window surface: {err}");
+          cam.frame_pending = false;
+          cam.render_retry_after = Some(now + TIMER_INTERVAL);
+          cam.needs_redraw = true;
+          return;
+        }
+      }
+    }
+
+    let gpu_surface = cam
+      .gpu_surface
+      .as_ref()
+      .expect("camera gpu_surface ensured present");
+    let surface_format = gpu_surface.format();
+    let (phys_w, phys_h) = gpu_surface.size();
+    if phys_w == 0 || phys_h == 0 {
+      return;
+    }
+
+    if cam.webcam_renderer.is_none() {
+      cam.webcam_renderer = Some(WebcamRenderer::new(&rt.wgpu, surface_format));
+    }
+    if let Some(webcam_renderer) = cam.webcam_renderer.as_mut() {
+      webcam_renderer.upload_if_changed(&rt.wgpu, &self.video_frame_slot);
+      self.last_video_seq = webcam_renderer.last_uploaded_seq();
+      let draw_params = WebcamDrawParams::from_config(
+        &self.config.webcam,
+        (phys_w, phys_h),
+        cam.scale.scale_factor(),
+      );
+      webcam_renderer.prepare_uniforms(&rt.wgpu, draw_params);
+    }
+
+    if let Some(viewport) = &cam.viewport {
+      viewport
+        .0
+        .set_destination(cam.logical_size.0 as i32, cam.logical_size.1 as i32);
+    }
+
+    let frame = match gpu_surface.surface.get_current_texture() {
+      wgpu::CurrentSurfaceTexture::Success(frame)
+      | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+      wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+        cam.frame_pending = false;
+        cam.render_retry_after = Some(now + TIMER_INTERVAL);
+        cam.needs_redraw = true;
+        return;
+      }
+      wgpu::CurrentSurfaceTexture::Outdated => {
+        gpu_surface.reconfigure(&rt.wgpu);
+        cam.frame_pending = false;
+        cam.render_retry_after = Some(now + TIMER_INTERVAL);
+        cam.needs_redraw = true;
+        return;
+      }
+      wgpu::CurrentSurfaceTexture::Lost => {
+        tracing::warn!("wgpu Camera window surface lost; recreating");
+        let raw_display = wayland_display_handle(&rt.conn);
+        let raw_window = wayland_window_handle(cam.window.wl_surface());
+        cam.webcam_renderer = None;
+        cam.gpu_surface = None;
+        if let Ok(recreated) = rt
+          .wgpu
+          .create_surface(raw_display, raw_window, phys_w, phys_h)
+        {
+          cam.webcam_renderer = Some(WebcamRenderer::new(&rt.wgpu, recreated.format()));
+          cam.gpu_surface = Some(recreated);
+        }
+        cam.frame_pending = false;
+        cam.render_retry_after = Some(now + TIMER_INTERVAL);
+        cam.needs_redraw = true;
+        return;
+      }
+      wgpu::CurrentSurfaceTexture::Validation => {
+        tracing::warn!("wgpu Camera window validation error");
+        cam.frame_pending = false;
+        cam.render_retry_after = Some(now + TIMER_INTERVAL);
+        cam.needs_redraw = true;
+        return;
+      }
+    };
+
+    if !cam.frame_callback_queued {
+      let surface = cam.window.wl_surface();
+      surface.frame(&rt.qh, FrameCallbackData(surface.clone()));
+      cam.frame_callback_queued = true;
+    }
+
+    let view = frame
+      .texture
+      .create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = rt
+      .wgpu
+      .device
+      .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("kprompter_camera_frame_encoder"),
+      });
+
+    {
+      let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("kprompter_camera_render_pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+          view: &view,
+          depth_slice: None,
+          resolve_target: None,
+          ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color {
+              r: 0.071,
+              g: 0.082,
+              b: 0.094,
+              a: 1.0,
+            }),
+            store: wgpu::StoreOp::Store,
+          },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+      });
+      if let Some(webcam_renderer) = &cam.webcam_renderer {
+        webcam_renderer.render(&mut rpass);
+      }
+    }
+
+    rt.wgpu.queue.submit(std::iter::once(encoder.finish()));
+    rt.wgpu.queue.present(frame);
+
+    cam.frame_pending = true;
+    cam.last_render_at = now;
+    cam.render_retry_after = None;
+    cam.needs_redraw = false;
+  }
+
+  fn apply_camera_scale_and_size(&mut self, logical_w: u32, logical_h: u32) {
+    let Some(rt) = &mut self.wayland else {
+      return;
+    };
+    let Some(cam) = &mut rt.camera_window else {
+      return;
+    };
+    cam.logical_size = (logical_w.max(1), logical_h.max(1));
+    let (phys_w, phys_h) = cam
+      .scale
+      .logical_to_physical(cam.logical_size.0, cam.logical_size.1);
+    if let Some(surface) = &mut cam.gpu_surface {
+      surface.resize(&rt.wgpu, phys_w, phys_h);
+    }
+    if let Some(viewport) = &cam.viewport {
+      viewport
+        .0
+        .set_destination(cam.logical_size.0 as i32, cam.logical_size.1 as i32);
+    } else {
+      let int_scale = cam.scale.scale_factor().round().max(1.0) as u32;
+      let _ = cam.window.set_buffer_scale(int_scale);
     }
   }
 
@@ -4548,6 +4995,33 @@ impl CompositorHandler for WaylandApp {
       return;
     }
 
+    let matches_camera = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.camera_window.as_ref())
+      .is_some_and(|c| c.wl_surface() == surface);
+    if matches_camera {
+      let has_fractional = self
+        .wayland
+        .as_ref()
+        .and_then(|rt| rt.camera_window.as_ref())
+        .is_some_and(|c| c.fractional_scale.is_some() && c.viewport.is_some());
+      if has_fractional {
+        return;
+      }
+      let next = FractionalScale::from_scale_120((new_factor.max(1) as u32) * 120);
+      if let Some(rt) = &mut self.wayland
+        && let Some(cam) = &mut rt.camera_window
+        && next != cam.scale
+      {
+        cam.scale = next;
+        let logical = cam.logical_size;
+        cam.needs_redraw = true;
+        self.apply_camera_scale_and_size(logical.0, logical.1);
+      }
+      return;
+    }
+
     if self.overlay_wl_surface().as_ref() != Some(surface) {
       return;
     }
@@ -4600,6 +5074,27 @@ impl CompositorHandler for WaylandApp {
       };
       if should_draw {
         self.render_setup_window();
+      }
+      return;
+    }
+
+    let matches_camera = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.camera_window.as_ref())
+      .is_some_and(|c| c.wl_surface() == surface);
+    if matches_camera {
+      let should_draw = if let Some(rt) = &mut self.wayland
+        && let Some(cam) = &mut rt.camera_window
+      {
+        cam.frame_pending = false;
+        cam.frame_callback_queued = false;
+        cam.needs_redraw || self.has_new_camera_window_frame()
+      } else {
+        false
+      };
+      if should_draw {
+        self.render_camera_window();
       }
       return;
     }
@@ -4786,6 +5281,16 @@ impl WindowHandler for WaylandApp {
       return;
     }
 
+    let matches_camera = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.camera_window.as_ref())
+      .is_some_and(|c| &c.window == window);
+    if matches_camera {
+      self.set_webcam_mode(WebcamMode::Off);
+      return;
+    }
+
     let matches_overlay = self
       .wayland
       .as_ref()
@@ -4847,6 +5352,44 @@ impl WindowHandler for WaylandApp {
         setup.needs_redraw = true;
       }
       self.render_setup_window();
+      return;
+    }
+
+    let matches_camera = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.camera_window.as_ref())
+      .is_some_and(|c| &c.window == window);
+    if matches_camera {
+      let (w, h) = {
+        let cam = self
+          .wayland
+          .as_ref()
+          .and_then(|rt| rt.camera_window.as_ref())
+          .expect("camera window matched");
+        let w = configure
+          .new_size
+          .0
+          .map_or(cam.logical_size.0, |v| v.get().max(1));
+        let h = configure
+          .new_size
+          .1
+          .map_or(cam.logical_size.1, |v| v.get().max(1));
+        (w, h)
+      };
+
+      window.set_window_geometry(0, 0, w, h);
+      self.apply_camera_scale_and_size(w, h);
+
+      if let Some(rt) = &mut self.wayland
+        && let Some(cam) = &mut rt.camera_window
+      {
+        cam.configured = true;
+        cam.frame_pending = false;
+        cam.render_retry_after = None;
+        cam.needs_redraw = true;
+      }
+      self.render_camera_window();
       return;
     }
 
@@ -5454,6 +5997,24 @@ impl Dispatch<WpFractionalScaleV1, SurfaceScaleTag> for WaylandApp {
         let logical = setup.logical_size;
         setup.needs_redraw = true;
         state.apply_setup_scale_and_size(logical.0, logical.1);
+      }
+      return;
+    }
+
+    let matches_camera = state
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.camera_window.as_ref())
+      .is_some_and(|c| c.scale_tag == data.0);
+    if matches_camera {
+      if let Some(rt) = &mut state.wayland
+        && let Some(cam) = &mut rt.camera_window
+        && next != cam.scale
+      {
+        cam.scale = next;
+        let logical = cam.logical_size;
+        cam.needs_redraw = true;
+        state.apply_camera_scale_and_size(logical.0, logical.1);
       }
       return;
     }

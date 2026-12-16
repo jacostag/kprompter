@@ -9,25 +9,163 @@ use wl_clipboard_rs::copy::{
 use wl_clipboard_rs::paste::{ClipboardType, MimeType as PasteMimeType, Seat, get_contents};
 
 use crate::audio::{AudioDeviceInfo, VuLevels};
-use crate::config::{AppConfig, PipCorner, ShellMode, SpeechLanguage, ThemePreset, WebcamMode};
+use crate::config::{AppConfig, PipSide, ShellMode, SpeechLanguage, ThemePreset, WebcamMode};
 use crate::playback::{MAX_WPM, MIN_WPM, PlaybackMode};
 use crate::speech::{DownloadProgress, DownloadStage, ModelKind, ModelManager};
 use crate::ui::UiAction;
 use crate::video::VideoDeviceInfo;
 use crate::wayland::OutputInfo;
 
-/// Active tab inside the on-demand `Kprompter Settings` window.
+// KDE Plasma 6 Breeze Dark palette tokens.
+const BREEZE_SIDEBAR_BG: egui::Color32 = egui::Color32::from_rgb(27, 30, 32); // #1b1e20
+const BREEZE_WINDOW_BG: egui::Color32 = egui::Color32::from_rgb(35, 38, 41); // #232629
+const BREEZE_CARD_BG: egui::Color32 = egui::Color32::from_rgb(42, 46, 50); // #2a2e32
+const BREEZE_WIDGET_BG: egui::Color32 = egui::Color32::from_rgb(49, 54, 59); // #31363b
+const BREEZE_WIDGET_HOVER: egui::Color32 = egui::Color32::from_rgb(59, 64, 69); // #3b4045
+const BREEZE_BORDER: egui::Color32 = egui::Color32::from_rgb(61, 67, 73); // #3d4349
+const BREEZE_ACCENT: egui::Color32 = egui::Color32::from_rgb(61, 174, 233); // #3daee9
+const BREEZE_ACCENT_DARK: egui::Color32 = egui::Color32::from_rgb(41, 128, 185); // #2980b9
+const BREEZE_ACCENT_TINT: egui::Color32 = egui::Color32::from_rgba_premultiplied(12, 35, 47, 255);
+const BREEZE_TEXT: egui::Color32 = egui::Color32::from_rgb(239, 240, 241); // #eff0f1
+const BREEZE_SUBTEXT: egui::Color32 = egui::Color32::from_rgb(161, 169, 177); // #a1a9b1
+const BREEZE_POSITIVE: egui::Color32 = egui::Color32::from_rgb(46, 204, 113); // #2ecc71
+const BREEZE_NEUTRAL: egui::Color32 = egui::Color32::from_rgb(253, 188, 75); // #fdbc4b
+const BREEZE_NEGATIVE: egui::Color32 = egui::Color32::from_rgb(218, 68, 83); // #da4453
+
+/// Active navigation section inside the KDE Plasma 6 / Kirigami-style `Kprompter Settings` window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsTab {
+pub enum SettingsSection {
   #[default]
   Script,
-  Configuration,
+  Playback,
+  Appearance,
+  Microphone,
+  VoiceModels,
+  Webcam,
+  ShortcutsIpc,
+}
+
+/// Backward-compatible alias for [`SettingsSection`].
+pub type SettingsTab = SettingsSection;
+
+impl SettingsSection {
+  /// All sidebar navigation sections in display order.
+  pub const ALL: [Self; 7] = [
+    Self::Script,
+    Self::Playback,
+    Self::Appearance,
+    Self::Microphone,
+    Self::VoiceModels,
+    Self::Webcam,
+    Self::ShortcutsIpc,
+  ];
+
+  /// Short sidebar navigation label.
+  pub fn label(self) -> &'static str {
+    match self {
+      Self::Script => "Script",
+      Self::Playback => "Playback",
+      Self::Appearance => "Appearance & Window",
+      Self::Microphone => "Microphone",
+      Self::VoiceModels => "Voice Sync & Models",
+      Self::Webcam => "Webcam",
+      Self::ShortcutsIpc => "Shortcuts & IPC",
+    }
+  }
+
+  /// Header subtitle describing the current section.
+  pub fn subtitle(self) -> &'static str {
+    match self {
+      Self::Script => "Load, paste, or edit your Markdown teleprompter script.",
+      Self::Playback => "Configure manual scroll speed, start/pause countdowns, and controls.",
+      Self::Appearance => "Monitor pinning, Wayland shell mode, KWin blur, theme, and typography.",
+      Self::Microphone => "Select your PipeWire input device and monitor live levels.",
+      Self::VoiceModels => "Real-time Silero VAD, local speech models, and voice alignment.",
+      Self::Webcam => "OBS-safe PipeWire camera underlay, docked PiP, or detached monitor window.",
+      Self::ShortcutsIpc => "XDG GlobalShortcuts portal bindings and D-Bus / CLI remote control.",
+    }
+  }
+}
+
+/// Broadcast-style VU meter ballistics with fast attack, smooth exponential release,
+/// and a peak-hold marker that rests briefly before gliding back to zero.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VuMeterBallistics {
+  smoothed_rms: f32,
+  peak_hold: f32,
+  peak_hold_remaining: f32,
+  stepped: bool,
+}
+
+impl VuMeterBallistics {
+  const ATTACK_TAU_SECS: f32 = 0.035;
+  const RELEASE_TAU_SECS: f32 = 0.220;
+  const PEAK_HOLD_SECS: f32 = 0.500;
+  const PEAK_DECAY_PER_SEC: f32 = 0.55;
+  const ACTIVE_EPSILON: f32 = 0.002;
+
+  /// Advances the smoothed RMS bar and peak-hold indicator by `dt_secs` toward `levels`.
+  pub fn step(&mut self, levels: VuLevels, muted: bool, dt_secs: f32) -> (f32, f32) {
+    self.stepped = true;
+    let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+      dt_secs.clamp(0.001, 0.5)
+    } else {
+      0.033
+    };
+    let target_rms = if muted {
+      0.0
+    } else {
+      amplitude_to_meter(levels.rms)
+    };
+    let target_peak = if muted {
+      0.0
+    } else {
+      amplitude_to_meter(levels.peak)
+    };
+
+    let tau = if target_rms >= self.smoothed_rms {
+      Self::ATTACK_TAU_SECS
+    } else {
+      Self::RELEASE_TAU_SECS
+    };
+    let alpha = 1.0 - (-dt / tau).exp();
+    self.smoothed_rms += (target_rms - self.smoothed_rms) * alpha;
+    if self.smoothed_rms < Self::ACTIVE_EPSILON && target_rms <= 0.0 {
+      self.smoothed_rms = 0.0;
+    }
+
+    if target_peak >= self.peak_hold {
+      self.peak_hold = target_peak;
+      self.peak_hold_remaining = Self::PEAK_HOLD_SECS;
+    } else if self.peak_hold_remaining > 0.0 {
+      self.peak_hold_remaining = (self.peak_hold_remaining - dt).max(0.0);
+    } else {
+      self.peak_hold = (self.peak_hold - Self::PEAK_DECAY_PER_SEC * dt)
+        .max(target_peak)
+        .max(0.0);
+      if self.peak_hold < Self::ACTIVE_EPSILON && target_peak <= 0.0 {
+        self.peak_hold = 0.0;
+      }
+    }
+
+    (self.smoothed_rms, self.peak_hold)
+  }
+
+  /// Returns the current smoothed `(rms_norm, peak_norm)` in `0.0..=1.0`.
+  pub fn display_levels(&self) -> (f32, f32) {
+    (self.smoothed_rms, self.peak_hold)
+  }
+
+  /// Returns `true` while the meter or peak hold is still gliding back to zero.
+  pub fn is_active(&self) -> bool {
+    self.smoothed_rms >= Self::ACTIVE_EPSILON || self.peak_hold >= Self::ACTIVE_EPSILON
+  }
 }
 
 /// Mutable UI state for the on-demand `Kprompter Settings` window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetupUiState {
-  pub active_tab: SettingsTab,
+  pub active_section: SettingsSection,
   pub script_text: String,
   pub script_path: Option<PathBuf>,
   pub script_dirty: bool,
@@ -36,6 +174,7 @@ pub struct SetupUiState {
   pub playback_mode: PlaybackMode,
   pub audio_sources: Vec<AudioDeviceInfo>,
   pub vu_levels: VuLevels,
+  pub vu_ballistics: VuMeterBallistics,
   pub installed_models: HashSet<String>,
   pub active_download: Option<DownloadProgress>,
   pub voice_status: Option<String>,
@@ -49,7 +188,7 @@ impl SetupUiState {
   /// Builds an initial [`SetupUiState`] snapshot from active runtime configuration and script buffer.
   pub fn from_app(config: &AppConfig, script_text: String, script_path: Option<PathBuf>) -> Self {
     Self {
-      active_tab: SettingsTab::Script,
+      active_section: SettingsSection::Script,
       script_text,
       script_path,
       script_dirty: false,
@@ -58,6 +197,7 @@ impl SetupUiState {
       playback_mode: PlaybackMode::ManualWpm,
       audio_sources: Vec::new(),
       vu_levels: VuLevels::default(),
+      vu_ballistics: VuMeterBallistics::default(),
       installed_models: HashSet::new(),
       active_download: None,
       voice_status: None,
@@ -69,6 +209,134 @@ impl SetupUiState {
   }
 }
 
+/// Applies KDE Plasma 6 Breeze Dark visual styling to `egui_ctx`.
+fn apply_plasma_breeze_visuals(egui_ctx: &egui::Context) {
+  let mut visuals = egui::Visuals::dark();
+  visuals.panel_fill = BREEZE_WINDOW_BG;
+  visuals.window_fill = BREEZE_WINDOW_BG;
+  visuals.faint_bg_color = BREEZE_CARD_BG;
+  visuals.extreme_bg_color = BREEZE_SIDEBAR_BG;
+  visuals.override_text_color = Some(BREEZE_TEXT);
+  visuals.hyperlink_color = BREEZE_ACCENT;
+  visuals.warn_fg_color = BREEZE_NEUTRAL;
+  visuals.error_fg_color = BREEZE_NEGATIVE;
+
+  visuals.selection.bg_fill = BREEZE_ACCENT_DARK;
+  visuals.selection.stroke = egui::Stroke::new(1.0, BREEZE_ACCENT);
+
+  let corner = egui::CornerRadius::same(4);
+  visuals.widgets.noninteractive.bg_fill = BREEZE_CARD_BG;
+  visuals.widgets.noninteractive.weak_bg_fill = BREEZE_CARD_BG;
+  visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BREEZE_BORDER);
+  visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, BREEZE_TEXT);
+  visuals.widgets.noninteractive.corner_radius = corner;
+
+  visuals.widgets.inactive.bg_fill = BREEZE_WIDGET_BG;
+  visuals.widgets.inactive.weak_bg_fill = BREEZE_WIDGET_BG;
+  visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BREEZE_BORDER);
+  visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, BREEZE_TEXT);
+  visuals.widgets.inactive.corner_radius = corner;
+
+  visuals.widgets.hovered.bg_fill = BREEZE_WIDGET_HOVER;
+  visuals.widgets.hovered.weak_bg_fill = BREEZE_WIDGET_HOVER;
+  visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, BREEZE_ACCENT);
+  visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, BREEZE_TEXT);
+  visuals.widgets.hovered.corner_radius = corner;
+
+  visuals.widgets.active.bg_fill = BREEZE_ACCENT_DARK;
+  visuals.widgets.active.weak_bg_fill = BREEZE_ACCENT_DARK;
+  visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, BREEZE_ACCENT);
+  visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5, egui::Color32::WHITE);
+  visuals.widgets.active.corner_radius = corner;
+
+  visuals.widgets.open.bg_fill = BREEZE_WIDGET_HOVER;
+  visuals.widgets.open.weak_bg_fill = BREEZE_WIDGET_HOVER;
+  visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, BREEZE_ACCENT);
+  visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0, BREEZE_TEXT);
+  visuals.widgets.open.corner_radius = corner;
+
+  egui_ctx.set_visuals(visuals);
+}
+
+/// Kirigami-inspired `FormCard` container with subtle Breeze border and rounded corners.
+fn kirigami_form_card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+  ui.label(
+    egui::RichText::new(title)
+      .size(13.5)
+      .strong()
+      .color(BREEZE_TEXT),
+  );
+  ui.add_space(4.0);
+  egui::Frame::NONE
+    .fill(BREEZE_CARD_BG)
+    .stroke(egui::Stroke::new(1.0, BREEZE_BORDER))
+    .corner_radius(egui::CornerRadius::same(8))
+    .inner_margin(egui::Margin::symmetric(14, 12))
+    .show(ui, |ui| {
+      ui.set_min_width(ui.available_width());
+      ui.spacing_mut().item_spacing.y = 8.0;
+      body(ui);
+    });
+}
+
+fn breeze_banner(ui: &mut egui::Ui, color: egui::Color32, content: impl FnOnce(&mut egui::Ui)) {
+  let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26);
+  egui::Frame::NONE
+    .fill(fill)
+    .stroke(egui::Stroke::new(1.0, color))
+    .corner_radius(egui::CornerRadius::same(6))
+    .inner_margin(egui::Margin::symmetric(10, 7))
+    .show(ui, |ui| {
+      ui.set_min_width(ui.available_width());
+      content(ui);
+    });
+}
+
+fn draw_sidebar_nav_item(
+  ui: &mut egui::Ui,
+  current: &mut SettingsSection,
+  section: SettingsSection,
+) {
+  let selected = *current == section;
+  let width = ui.available_width();
+  let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click());
+  let painter = ui.painter();
+
+  if selected {
+    painter.rect_filled(rect, egui::CornerRadius::same(5), BREEZE_ACCENT_TINT);
+    painter.rect_stroke(
+      rect,
+      egui::CornerRadius::same(5),
+      egui::Stroke::new(1.0, egui::Color32::from_rgb(44, 108, 146)),
+      egui::StrokeKind::Inside,
+    );
+    let accent_bar = egui::Rect::from_min_max(
+      egui::pos2(rect.min.x + 2.0, rect.min.y + 6.0),
+      egui::pos2(rect.min.x + 5.0, rect.max.y - 6.0),
+    );
+    painter.rect_filled(accent_bar, egui::CornerRadius::same(2), BREEZE_ACCENT);
+  } else if response.hovered() {
+    painter.rect_filled(rect, egui::CornerRadius::same(5), BREEZE_WIDGET_BG);
+  }
+
+  let text_color = if selected {
+    BREEZE_TEXT
+  } else {
+    egui::Color32::from_rgb(208, 214, 220)
+  };
+  painter.text(
+    egui::pos2(rect.min.x + 14.0, rect.center().y),
+    egui::Align2::LEFT_CENTER,
+    section.label(),
+    egui::FontId::proportional(13.5),
+    text_color,
+  );
+
+  if response.clicked() {
+    *current = section;
+  }
+}
+
 /// Draws the on-demand `Kprompter Settings` window contents and returns emitted [`UiAction`]s.
 pub fn draw_setup_ui(
   egui_ctx: &egui::Context,
@@ -76,47 +344,123 @@ pub fn draw_setup_ui(
   outputs: &[OutputInfo],
 ) -> Vec<UiAction> {
   let mut actions = Vec::new();
-  egui_ctx.set_visuals(egui::Visuals::dark());
+  apply_plasma_breeze_visuals(egui_ctx);
 
   let before_cfg = state.draft_config.clone();
 
   egui_ctx.root_ui(|ui| {
-    egui::CentralPanel::default().show(ui, |ui| {
-      ui.horizontal(|ui| {
-        ui.heading("Kprompter Settings");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-          if ui.button("Quit").clicked() {
-            actions.push(UiAction::Quit);
-          }
-          if ui.button("Close").clicked() {
-            actions.push(UiAction::CloseSetup);
-          }
-          if ui.button("Show/Hide Overlay").clicked() {
+    egui::Panel::left("kprompter_settings_sidebar")
+      .exact_size(196.0)
+      .resizable(false)
+      .frame(
+        egui::Frame::NONE
+          .fill(BREEZE_SIDEBAR_BG)
+          .stroke(egui::Stroke::new(1.0, BREEZE_BORDER))
+          .inner_margin(egui::Margin::symmetric(10, 14)),
+      )
+      .show(ui, |ui| {
+        ui.label(
+          egui::RichText::new("Kprompter Settings")
+            .size(15.5)
+            .strong()
+            .color(BREEZE_TEXT),
+        );
+        ui.label(
+          egui::RichText::new("KDE Plasma 6 Teleprompter")
+            .size(11.0)
+            .color(BREEZE_SUBTEXT),
+        );
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for section in SettingsSection::ALL {
+          draw_sidebar_nav_item(ui, &mut state.active_section, section);
+        }
+
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+          ui.spacing_mut().item_spacing.y = 6.0;
+          ui.horizontal(|ui| {
+            let half = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+            if ui
+              .add_sized(egui::vec2(half, 28.0), egui::Button::new("Close"))
+              .clicked()
+            {
+              actions.push(UiAction::CloseSetup);
+            }
+            if ui
+              .add_sized(
+                egui::vec2(half, 28.0),
+                egui::Button::new(egui::RichText::new("Quit").color(BREEZE_NEGATIVE)),
+              )
+              .clicked()
+            {
+              actions.push(UiAction::Quit);
+            }
+          });
+          if ui
+            .add_sized(
+              egui::vec2(ui.available_width(), 28.0),
+              egui::Button::new("Show/Hide Overlay"),
+            )
+            .clicked()
+          {
             actions.push(UiAction::ToggleOverlayVisible);
           }
+          ui.separator();
+          let mode_badge = match state.playback_mode {
+            PlaybackMode::ManualWpm => "Mode: Manual WPM",
+            PlaybackMode::VoiceSync => "Mode: Voice Sync",
+          };
+          ui.label(
+            egui::RichText::new(mode_badge)
+              .size(11.5)
+              .color(BREEZE_SUBTEXT),
+          );
         });
       });
 
-      if let Some(status) = &state.status_message {
-        ui.colored_label(egui::Color32::from_rgb(130, 210, 255), status);
-      }
-
-      ui.add_space(4.0);
-      ui.horizontal(|ui| {
-        ui.selectable_value(&mut state.active_tab, SettingsTab::Script, "Script");
-        ui.selectable_value(
-          &mut state.active_tab,
-          SettingsTab::Configuration,
-          "Configuration",
+    egui::CentralPanel::default()
+      .frame(
+        egui::Frame::NONE
+          .fill(BREEZE_WINDOW_BG)
+          .inner_margin(egui::Margin::symmetric(18, 16)),
+      )
+      .show(ui, |ui| {
+        // Kirigami page header.
+        ui.label(
+          egui::RichText::new(state.active_section.label())
+            .size(19.0)
+            .strong()
+            .color(BREEZE_TEXT),
         );
-      });
-      ui.separator();
+        ui.label(
+          egui::RichText::new(state.active_section.subtitle())
+            .size(12.0)
+            .color(BREEZE_SUBTEXT),
+        );
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(8.0);
 
-      match state.active_tab {
-        SettingsTab::Script => draw_script_tab(ui, state, &mut actions),
-        SettingsTab::Configuration => draw_configuration_tab(ui, state, outputs, &mut actions),
-      }
-    });
+        if let Some(status) = &state.status_message {
+          breeze_banner(ui, BREEZE_ACCENT, |ui| {
+            ui.label(egui::RichText::new(status).color(BREEZE_TEXT));
+          });
+          ui.add_space(8.0);
+        }
+
+        match state.active_section {
+          SettingsSection::Script => draw_script_section(ui, state, &mut actions),
+          SettingsSection::Playback => draw_playback_section(ui, state),
+          SettingsSection::Appearance => draw_appearance_section(ui, state, outputs, &mut actions),
+          SettingsSection::Microphone => draw_microphone_section(ui, state, &mut actions),
+          SettingsSection::VoiceModels => draw_voice_models_section(ui, state, &mut actions),
+          SettingsSection::Webcam => draw_webcam_section(ui, state, &mut actions),
+          SettingsSection::ShortcutsIpc => draw_shortcuts_ipc_section(ui, state, &mut actions),
+        }
+      });
   });
 
   if config_meaningfully_changed(&before_cfg, &state.draft_config) {
@@ -128,76 +472,160 @@ pub fn draw_setup_ui(
   actions
 }
 
-fn draw_script_tab(ui: &mut egui::Ui, state: &mut SetupUiState, actions: &mut Vec<UiAction>) {
+fn draw_script_section(ui: &mut egui::Ui, state: &mut SetupUiState, actions: &mut Vec<UiAction>) {
   let path_label = state
     .script_path
     .as_ref()
     .map(|p| p.display().to_string())
     .unwrap_or_else(|| "Buffer (no backing file)".to_string());
-  ui.horizontal_wrapped(|ui| {
-    ui.label(format!("Source: {path_label}"));
-    if state.script_dirty {
-      ui.colored_label(egui::Color32::from_rgb(255, 209, 102), "(unsaved)");
-    }
-  });
 
-  ui.add_space(4.0);
-  ui.horizontal(|ui| {
-    if ui.button("Open .md…").clicked() {
-      actions.push(UiAction::OpenFileDialog);
-    }
-    if ui.button("Paste from Clipboard").clicked() {
-      actions.push(UiAction::PasteFromClipboard);
-    }
-    if ui.button("Apply").clicked() {
-      state.script_dirty = false;
-      actions.push(UiAction::ApplyScriptEdit {
-        text: state.script_text.clone(),
-        save_to_disk: false,
-      });
-    }
-    let can_save = state.script_path.is_some();
-    if ui
-      .add_enabled(can_save, egui::Button::new("Save to File"))
-      .clicked()
-    {
-      state.script_dirty = false;
-      actions.push(UiAction::ApplyScriptEdit {
-        text: state.script_text.clone(),
-        save_to_disk: true,
-      });
-    }
-  });
-
-  ui.add_space(6.0);
-  let editor_height = ui.available_height().max(200.0);
-  egui::ScrollArea::vertical()
-    .id_salt("kprompter_settings_script_scroll")
+  egui::Frame::NONE
+    .fill(BREEZE_CARD_BG)
+    .stroke(egui::Stroke::new(1.0, BREEZE_BORDER))
+    .corner_radius(egui::CornerRadius::same(8))
+    .inner_margin(egui::Margin::symmetric(12, 10))
     .show(ui, |ui| {
-      let edit_resp = ui.add_sized(
-        egui::vec2(ui.available_width(), editor_height),
-        egui::TextEdit::multiline(&mut state.script_text)
-          .desired_width(f32::INFINITY)
-          .desired_rows(20),
-      );
-      if edit_resp.changed() {
-        state.script_dirty = true;
-      }
+      ui.set_min_width(ui.available_width());
+      ui.horizontal_wrapped(|ui| {
+        ui.label(
+          egui::RichText::new(format!("Source: {path_label}"))
+            .size(12.5)
+            .color(BREEZE_SUBTEXT),
+        );
+        if state.script_dirty {
+          ui.colored_label(BREEZE_NEUTRAL, "(unsaved)");
+        }
+      });
+
+      ui.add_space(6.0);
+      ui.horizontal_wrapped(|ui| {
+        if ui.button("Open .md…").clicked() {
+          actions.push(UiAction::OpenFileDialog);
+        }
+        if ui.button("Paste from Clipboard").clicked() {
+          actions.push(UiAction::PasteFromClipboard);
+        }
+        let apply_btn = egui::Button::new(egui::RichText::new("Apply").color(egui::Color32::WHITE))
+          .fill(BREEZE_ACCENT_DARK);
+        if ui.add(apply_btn).clicked() {
+          state.script_dirty = false;
+          actions.push(UiAction::ApplyScriptEdit {
+            text: state.script_text.clone(),
+            save_to_disk: false,
+          });
+        }
+        let can_save = state.script_path.is_some();
+        if ui
+          .add_enabled(can_save, egui::Button::new("Save to File"))
+          .clicked()
+        {
+          state.script_dirty = false;
+          actions.push(UiAction::ApplyScriptEdit {
+            text: state.script_text.clone(),
+            save_to_disk: true,
+          });
+        }
+      });
+    });
+
+  ui.add_space(10.0);
+  let editor_height = ui.available_height().max(220.0);
+  egui::Frame::NONE
+    .fill(BREEZE_SIDEBAR_BG)
+    .stroke(egui::Stroke::new(1.0, BREEZE_BORDER))
+    .corner_radius(egui::CornerRadius::same(8))
+    .inner_margin(egui::Margin::same(8))
+    .show(ui, |ui| {
+      egui::ScrollArea::vertical()
+        .id_salt("kprompter_settings_script_scroll")
+        .show(ui, |ui| {
+          let edit_resp = ui.add_sized(
+            egui::vec2(ui.available_width(), (editor_height - 20.0).max(180.0)),
+            egui::TextEdit::multiline(&mut state.script_text)
+              .frame(egui::Frame::NONE)
+              .desired_width(f32::INFINITY)
+              .desired_rows(20),
+          );
+          if edit_resp.changed() {
+            state.script_dirty = true;
+          }
+        });
     });
 }
 
-fn draw_configuration_tab(
+fn draw_playback_section(ui: &mut egui::Ui, state: &mut SetupUiState) {
+  egui::ScrollArea::vertical()
+    .id_salt("kprompter_settings_playback_scroll")
+    .show(ui, |ui| {
+      kirigami_form_card(ui, "Scrolling & Countdown", |ui| {
+        ui.add(
+          egui::Slider::new(
+            &mut state.draft_config.playback.manual_wpm,
+            MIN_WPM..=MAX_WPM,
+          )
+          .text("Manual Speed (WPM)"),
+        );
+        ui.separator();
+        ui.checkbox(
+          &mut state.draft_config.playback.countdown_enabled,
+          "Countdown on start (restart always counts down)",
+        );
+        ui.checkbox(
+          &mut state.draft_config.playback.countdown_after_pause,
+          "Countdown after manual pause",
+        );
+        ui.add(
+          egui::Slider::new(&mut state.draft_config.playback.countdown_seconds, 1..=10)
+            .text("Countdown Seconds"),
+        );
+        ui.separator();
+        ui.checkbox(
+          &mut state.draft_config.playback.show_progress_eta,
+          "Show Progress & ETA in Overlay Footer",
+        );
+      });
+
+      ui.add_space(12.0);
+      kirigami_form_card(ui, "Overlay Keyboard Controls", |ui| {
+        let bindings = [
+          ("Space", "Play / Pause"),
+          ("Left / Right", "Rewind / Forward 1 line"),
+          ("PageUp / PageDown", "Rewind / Forward 5 lines"),
+          ("Up / Down", "Adjust Manual WPM (±5)"),
+          ("R / Home", "Restart from top with countdown"),
+          ("C", "Toggle Click-Through"),
+          ("S", "Open Settings"),
+          ("Esc", "Hide Overlay"),
+        ];
+        egui::Grid::new("kprompter_playback_keys_grid")
+          .num_columns(2)
+          .spacing([18.0, 6.0])
+          .show(ui, |ui| {
+            for (keys, desc) in bindings {
+              ui.label(
+                egui::RichText::new(keys)
+                  .monospace()
+                  .strong()
+                  .color(BREEZE_ACCENT),
+              );
+              ui.label(egui::RichText::new(desc).color(BREEZE_TEXT));
+              ui.end_row();
+            }
+          });
+      });
+    });
+}
+
+fn draw_appearance_section(
   ui: &mut egui::Ui,
   state: &mut SetupUiState,
   outputs: &[OutputInfo],
   actions: &mut Vec<UiAction>,
 ) {
   egui::ScrollArea::vertical()
-    .id_salt("kprompter_settings_config_scroll")
+    .id_salt("kprompter_settings_appearance_scroll")
     .show(ui, |ui| {
-      ui.group(|ui| {
-        ui.label(egui::RichText::new("Overlay Window & Monitor").strong());
-
+      kirigami_form_card(ui, "Window & Monitor", |ui| {
         let selected_monitor = state
           .draft_config
           .pinned_output
@@ -231,8 +659,8 @@ fn draw_configuration_tab(
             }
           });
 
-        ui.horizontal(|ui| {
-          ui.label("Shell Mode:");
+        ui.horizontal_wrapped(|ui| {
+          ui.label("Window Type:");
           ui.radio_value(
             &mut state.draft_config.shell_mode,
             ShellMode::LayerShell,
@@ -245,7 +673,7 @@ fn draw_configuration_tab(
           );
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
           ui.checkbox(
             &mut state.draft_config.overlay_interactive_default,
             "Start interactive on launch",
@@ -254,13 +682,29 @@ fn draw_configuration_tab(
             actions.push(UiAction::ToggleClickThrough);
           }
         });
+
+        ui.checkbox(
+          &mut state.draft_config.frosted_blur,
+          "Frosted Blur (KDE Plasma KWin)",
+        );
+        let blur_effective = matches!(
+          state.draft_config.theme,
+          ThemePreset::DarkTranslucent | ThemePreset::Light
+        ) && state.draft_config.background_opacity < 0.99
+          && state.draft_config.webcam.mode != WebcamMode::Underlay;
+        if state.draft_config.frosted_blur && !blur_effective {
+          ui.label(
+            egui::RichText::new(
+              "Note: KWin blur pauses automatically for Chroma/opaque themes or Webcam Underlay.",
+            )
+            .size(11.5)
+            .color(BREEZE_SUBTEXT),
+          );
+        }
       });
 
-      ui.add_space(6.0);
-
-      ui.group(|ui| {
-        ui.label(egui::RichText::new("Appearance & Typography").strong());
-
+      ui.add_space(12.0);
+      kirigami_form_card(ui, "Theme & Typography", |ui| {
         egui::ComboBox::from_label("Theme")
           .selected_text(theme_label(state.draft_config.theme))
           .show_ui(ui, |ui| {
@@ -302,9 +746,10 @@ fn draw_configuration_tab(
         ui.add(
           egui::Slider::new(&mut state.draft_config.reading_line_ratio, 0.1..=0.8)
             .step_by(0.02)
-            .text("Reading Line"),
+            .text("Reading Line Position"),
         );
 
+        ui.separator();
         ui.horizontal_wrapped(|ui| {
           ui.checkbox(
             &mut state.draft_config.blockquotes_are_cues,
@@ -313,182 +758,177 @@ fn draw_configuration_tab(
           ui.checkbox(&mut state.draft_config.mirror_horizontal, "Mirror H");
           ui.checkbox(&mut state.draft_config.mirror_vertical, "Mirror V");
         });
-
-        ui.checkbox(
-          &mut state.draft_config.frosted_blur,
-          "Frosted Blur (KDE Plasma)",
-        );
-        let blur_effective = matches!(
-          state.draft_config.theme,
-          ThemePreset::DarkTranslucent | ThemePreset::Light
-        ) && state.draft_config.background_opacity < 0.99
-          && state.draft_config.webcam.mode != WebcamMode::Underlay;
-        if state.draft_config.frosted_blur && !blur_effective {
-          ui.label(
-            egui::RichText::new(
-              "Note: KWin blur pauses automatically for Chroma/opaque themes or Webcam Underlay.",
-            )
-            .small()
-            .weak(),
-          );
-        }
       });
-
-      ui.add_space(6.0);
-
-      ui.group(|ui| {
-        ui.label(egui::RichText::new("Playback & Countdown").strong());
-
-        ui.add(
-          egui::Slider::new(
-            &mut state.draft_config.playback.manual_wpm,
-            MIN_WPM..=MAX_WPM,
-          )
-          .text("Manual Speed (WPM)"),
-        );
-        ui.checkbox(
-          &mut state.draft_config.playback.countdown_enabled,
-          "Countdown on start (restart always counts down)",
-        );
-        ui.checkbox(
-          &mut state.draft_config.playback.countdown_after_pause,
-          "Countdown after manual pause",
-        );
-        ui.add(
-          egui::Slider::new(&mut state.draft_config.playback.countdown_seconds, 1..=10)
-            .text("Countdown Seconds"),
-        );
-        ui.checkbox(
-          &mut state.draft_config.playback.show_progress_eta,
-          "Show Progress & ETA",
-        );
-      });
-
-      ui.add_space(6.0);
-      draw_audio_section(ui, state, actions);
-
-      ui.add_space(6.0);
-      draw_voice_sync_section(ui, state, actions);
-
-      ui.add_space(6.0);
-      draw_webcam_section(ui, state, actions);
-
-      ui.add_space(6.0);
-      draw_shortcuts_ipc_section(ui, state, actions);
     });
 }
 
-fn draw_audio_section(ui: &mut egui::Ui, state: &mut SetupUiState, actions: &mut Vec<UiAction>) {
-  ui.group(|ui| {
-    ui.label(egui::RichText::new("Audio (PipeWire)").strong());
+fn draw_microphone_section(
+  ui: &mut egui::Ui,
+  state: &mut SetupUiState,
+  actions: &mut Vec<UiAction>,
+) {
+  egui::ScrollArea::vertical()
+    .id_salt("kprompter_settings_mic_scroll")
+    .show(ui, |ui| {
+      kirigami_form_card(ui, "PipeWire Input Device", |ui| {
+        let selected_mic = match state.draft_config.audio.source_node.as_deref() {
+          None => "Default (System)".to_string(),
+          Some(node) => state
+            .audio_sources
+            .iter()
+            .find(|dev| dev.node_name == node)
+            .map(|dev| dev.description.clone())
+            .unwrap_or_else(|| node.to_string()),
+        };
 
-    let selected_mic = match state.draft_config.audio.source_node.as_deref() {
-      None => "Default (System)".to_string(),
-      Some(node) => state
-        .audio_sources
-        .iter()
-        .find(|dev| dev.node_name == node)
-        .map(|dev| dev.description.clone())
-        .unwrap_or_else(|| node.to_string()),
-    };
-
-    ui.horizontal(|ui| {
-      egui::ComboBox::from_label("Microphone")
-        .selected_text(selected_mic)
-        .show_ui(ui, |ui| {
-          ui.selectable_value(
-            &mut state.draft_config.audio.source_node,
-            None,
-            "Default (System)",
-          );
-          for dev in &state.audio_sources {
-            let label = if dev.is_default {
-              format!("{} (Default)", dev.description)
-            } else {
-              dev.description.clone()
-            };
-            ui.selectable_value(
-              &mut state.draft_config.audio.source_node,
-              Some(dev.node_name.clone()),
-              label,
-            );
+        ui.horizontal_wrapped(|ui| {
+          egui::ComboBox::from_label("Microphone")
+            .selected_text(selected_mic)
+            .show_ui(ui, |ui| {
+              ui.selectable_value(
+                &mut state.draft_config.audio.source_node,
+                None,
+                "Default (System)",
+              );
+              for dev in &state.audio_sources {
+                let label = if dev.is_default {
+                  format!("{} (Default)", dev.description)
+                } else {
+                  dev.description.clone()
+                };
+                ui.selectable_value(
+                  &mut state.draft_config.audio.source_node,
+                  Some(dev.node_name.clone()),
+                  label,
+                );
+              }
+            });
+          if ui.button("Refresh").clicked() {
+            actions.push(UiAction::RefreshAudioDevices);
           }
         });
-      if ui.button("Refresh").clicked() {
-        actions.push(UiAction::RefreshAudioDevices);
-      }
-    });
 
-    ui.checkbox(&mut state.draft_config.audio.muted, "Mute Microphone");
+        ui.checkbox(&mut state.draft_config.audio.muted, "Mute Microphone");
+      });
 
-    ui.horizontal(|ui| {
-      ui.label("Input Level:");
-      draw_vu_meter(ui, state.vu_levels, state.draft_config.audio.muted);
+      ui.add_space(12.0);
+      kirigami_form_card(ui, "Input Level Monitor", |ui| {
+        let (display_rms, display_peak) = if state.vu_ballistics.stepped {
+          state.vu_ballistics.display_levels()
+        } else if state.draft_config.audio.muted {
+          (0.0, 0.0)
+        } else {
+          (
+            amplitude_to_meter(state.vu_levels.rms),
+            amplitude_to_meter(state.vu_levels.peak),
+          )
+        };
+        ui.horizontal(|ui| {
+          ui.label("Input Level:");
+          if state.draft_config.audio.muted {
+            ui.colored_label(BREEZE_NEGATIVE, "Muted");
+          }
+        });
+        draw_vu_meter(
+          ui,
+          display_rms,
+          display_peak,
+          state.draft_config.audio.muted,
+        );
+        ui.label(
+          egui::RichText::new(
+            "Smoothed broadcast ballistics (35 ms attack, 220 ms release, 500 ms peak hold).",
+          )
+          .size(11.5)
+          .color(BREEZE_SUBTEXT),
+        );
+      });
     });
-  });
 }
 
-fn draw_vu_meter(ui: &mut egui::Ui, levels: VuLevels, muted: bool) {
-  let width = ui.available_width().max(120.0);
-  let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::hover());
+fn draw_vu_meter(ui: &mut egui::Ui, rms_norm: f32, peak_norm: f32, muted: bool) {
+  let width = ui.available_width().max(160.0);
+  let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 16.0), egui::Sense::hover());
   let painter = ui.painter();
 
-  painter.rect_filled(
-    rect,
-    egui::CornerRadius::same(4),
-    egui::Color32::from_rgb(24, 28, 36),
-  );
+  painter.rect_filled(rect, egui::CornerRadius::same(4), BREEZE_SIDEBAR_BG);
   painter.rect_stroke(
     rect,
     egui::CornerRadius::same(4),
-    egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 68, 82)),
+    egui::Stroke::new(1.0, BREEZE_BORDER),
     egui::StrokeKind::Inside,
   );
 
-  if muted {
-    return;
-  }
-
-  let rms_norm = amplitude_to_meter(levels.rms);
-  let peak_norm = amplitude_to_meter(levels.peak);
   let inner = rect.shrink(2.0);
-  if inner.width() <= 0.0 || inner.height() <= 0.0 {
-    return;
+  if inner.width() > 0.0 && inner.height() > 0.0 && !muted {
+    let rms_clamped = rms_norm.clamp(0.0, 1.0);
+    let peak_clamped = peak_norm.clamp(0.0, 1.0);
+
+    let segments = [
+      (0.0_f32, 0.65_f32, BREEZE_POSITIVE),
+      (0.65_f32, 0.85_f32, BREEZE_NEUTRAL),
+      (0.85_f32, 1.0_f32, BREEZE_NEGATIVE),
+    ];
+    for (start, end, color) in segments {
+      if rms_clamped <= start {
+        break;
+      }
+      let seg_end = rms_clamped.min(end);
+      let x0 = inner.min.x + inner.width() * start;
+      let x1 = inner.min.x + inner.width() * seg_end;
+      if x1 > x0 {
+        let seg_rect =
+          egui::Rect::from_min_max(egui::pos2(x0, inner.min.y), egui::pos2(x1, inner.max.y));
+        painter.rect_filled(seg_rect, egui::CornerRadius::same(2), color);
+      }
+    }
+
+    if peak_clamped > 0.01 {
+      let peak_x =
+        (inner.min.x + inner.width() * peak_clamped).clamp(inner.min.x, inner.max.x - 2.5);
+      let peak_rect = egui::Rect::from_min_max(
+        egui::pos2(peak_x, inner.min.y),
+        egui::pos2((peak_x + 2.5).min(inner.max.x), inner.max.y),
+      );
+      let peak_color = if peak_clamped >= 0.85 {
+        egui::Color32::from_rgb(255, 138, 148)
+      } else if peak_clamped >= 0.65 {
+        egui::Color32::from_rgb(255, 224, 130)
+      } else {
+        egui::Color32::from_rgb(134, 239, 172)
+      };
+      painter.rect_filled(peak_rect, egui::CornerRadius::same(1), peak_color);
+    }
   }
 
-  let segments = [
-    (0.0_f32, 0.65_f32, egui::Color32::from_rgb(34, 197, 94)),
-    (0.65_f32, 0.85_f32, egui::Color32::from_rgb(250, 204, 21)),
-    (0.85_f32, 1.0_f32, egui::Color32::from_rgb(239, 68, 68)),
-  ];
-  for (start, end, color) in segments {
-    if rms_norm <= start {
-      break;
-    }
-    let seg_end = rms_norm.min(end);
-    let x0 = inner.min.x + inner.width() * start;
-    let x1 = inner.min.x + inner.width() * seg_end;
-    if x1 > x0 {
-      let seg_rect =
-        egui::Rect::from_min_max(egui::pos2(x0, inner.min.y), egui::pos2(x1, inner.max.y));
-      painter.rect_filled(seg_rect, egui::CornerRadius::same(2), color);
-    }
-  }
-
-  if peak_norm > 0.01 {
-    let peak_x = (inner.min.x + inner.width() * peak_norm).clamp(inner.min.x, inner.max.x - 1.5);
-    let peak_rect = egui::Rect::from_min_max(
-      egui::pos2(peak_x, inner.min.y),
-      egui::pos2((peak_x + 2.0).min(inner.max.x), inner.max.y),
+  // Subtle dB tick marks along the meter bar.
+  for frac in [0.22_f32, 0.55, 0.78, 0.89] {
+    let tx = inner.min.x + inner.width() * frac;
+    painter.line_segment(
+      [egui::pos2(tx, inner.min.y), egui::pos2(tx, inner.max.y)],
+      egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(27, 30, 32, 130)),
     );
-    let peak_color = if peak_norm >= 0.85 {
-      egui::Color32::from_rgb(248, 113, 113)
-    } else if peak_norm >= 0.65 {
-      egui::Color32::from_rgb(253, 224, 71)
-    } else {
-      egui::Color32::from_rgb(134, 239, 172)
-    };
-    painter.rect_filled(peak_rect, egui::CornerRadius::ZERO, peak_color);
+  }
+
+  let (scale_rect, _) = ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::hover());
+  let scale_painter = ui.painter();
+  for (frac, label, align) in [
+    (0.0_f32, "-54 dB", egui::Align2::LEFT_CENTER),
+    (0.55_f32, "-24 dB", egui::Align2::CENTER_CENTER),
+    (0.78_f32, "-12 dB", egui::Align2::CENTER_CENTER),
+    (0.89_f32, "-6 dB", egui::Align2::CENTER_CENTER),
+    (1.0_f32, "0 dB", egui::Align2::RIGHT_CENTER),
+  ] {
+    scale_painter.text(
+      egui::pos2(
+        scale_rect.min.x + scale_rect.width() * frac,
+        scale_rect.center().y,
+      ),
+      align,
+      label,
+      egui::FontId::proportional(10.5),
+      BREEZE_SUBTEXT,
+    );
   }
 }
 
@@ -500,194 +940,184 @@ fn amplitude_to_meter(amp: f32) -> f32 {
   ((db + 54.0) / 54.0).clamp(0.0, 1.0)
 }
 
-fn draw_voice_sync_section(
+fn draw_voice_models_section(
   ui: &mut egui::Ui,
   state: &mut SetupUiState,
   actions: &mut Vec<UiAction>,
 ) {
-  ui.group(|ui| {
-    ui.label(egui::RichText::new("Voice Sync & ASR Models").strong());
+  egui::ScrollArea::vertical()
+    .id_salt("kprompter_settings_voice_scroll")
+    .show(ui, |ui| {
+      kirigami_form_card(ui, "Voice Sync Engine", |ui| {
+        let mut mode = state.playback_mode;
+        ui.horizontal(|ui| {
+          ui.label("Playback Mode:");
+          ui.radio_value(&mut mode, PlaybackMode::ManualWpm, "Manual WPM");
+          ui.radio_value(&mut mode, PlaybackMode::VoiceSync, "Voice Sync");
+        });
+        if mode != state.playback_mode {
+          actions.push(UiAction::SetPlaybackMode(mode));
+        }
 
-    let mut mode = state.playback_mode;
-    ui.horizontal(|ui| {
-      ui.label("Playback Mode:");
-      ui.radio_value(&mut mode, PlaybackMode::ManualWpm, "Manual WPM");
-      ui.radio_value(&mut mode, PlaybackMode::VoiceSync, "Voice Sync");
-    });
-    if mode != state.playback_mode {
-      actions.push(UiAction::SetPlaybackMode(mode));
-    }
+        if let Some(status) = &state.voice_status {
+          breeze_banner(ui, BREEZE_NEUTRAL, |ui| {
+            ui.horizontal_wrapped(|ui| {
+              ui.colored_label(BREEZE_NEUTRAL, status);
+              let vad_missing = !state.installed_models.contains("silero-vad");
+              let asr_missing = !state
+                .installed_models
+                .contains(&state.draft_config.speech.active_model);
+              if (vad_missing || asr_missing)
+                && state.active_download.is_none()
+                && ui.button("Download Model").clicked()
+              {
+                if vad_missing {
+                  actions.push(UiAction::DownloadModel("silero-vad".to_string()));
+                }
+                if asr_missing {
+                  actions.push(UiAction::DownloadModel(
+                    state.draft_config.speech.active_model.clone(),
+                  ));
+                }
+              }
+            });
+          });
+        }
 
-    if let Some(status) = &state.voice_status {
-      egui::Frame::NONE
-        .fill(egui::Color32::from_rgba_unmultiplied(245, 158, 11, 28))
-        .stroke(egui::Stroke::new(
-          1.0,
-          egui::Color32::from_rgb(245, 158, 11),
-        ))
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-          ui.horizontal_wrapped(|ui| {
-            ui.colored_label(egui::Color32::from_rgb(253, 224, 71), status);
-            let vad_missing = !state.installed_models.contains("silero-vad");
-            let asr_missing = !state
-              .installed_models
-              .contains(&state.draft_config.speech.active_model);
-            if (vad_missing || asr_missing)
-              && state.active_download.is_none()
-              && ui.button("Download Model").clicked()
-            {
-              if vad_missing {
-                actions.push(UiAction::DownloadModel("silero-vad".to_string()));
-              }
-              if asr_missing {
-                actions.push(UiAction::DownloadModel(
-                  state.draft_config.speech.active_model.clone(),
-                ));
-              }
+        let vad_installed = state.installed_models.contains("silero-vad");
+        ui.horizontal_wrapped(|ui| {
+          ui.label("Voice Activity Detector (VAD):");
+          ui.label(egui::RichText::new("Silero VAD v5").strong());
+          if vad_installed {
+            ui.colored_label(BREEZE_POSITIVE, "[Active — Always On]");
+          } else {
+            ui.colored_label(BREEZE_NEUTRAL, "[Required — Not installed]");
+          }
+        });
+
+        egui::ComboBox::from_label("ASR Language")
+          .selected_text(speech_language_label(state.draft_config.speech.language))
+          .show_ui(ui, |ui| {
+            for lang in [
+              SpeechLanguage::English,
+              SpeechLanguage::Spanish,
+              SpeechLanguage::Multilingual,
+            ] {
+              ui.selectable_value(
+                &mut state.draft_config.speech.language,
+                lang,
+                speech_language_label(lang),
+              );
             }
           });
-        });
-    }
 
-    let vad_installed = state.installed_models.contains("silero-vad");
-    ui.horizontal_wrapped(|ui| {
-      ui.label("Voice Activity Detector (VAD):");
-      ui.label(egui::RichText::new("Silero VAD v5").strong());
-      if vad_installed {
-        ui.colored_label(
-          egui::Color32::from_rgb(74, 222, 128),
-          "[Active — Always On]",
-        );
-      } else {
-        ui.colored_label(
-          egui::Color32::from_rgb(253, 224, 71),
-          "[Required — Not installed]",
-        );
-      }
-    });
-
-    egui::ComboBox::from_label("ASR Language")
-      .selected_text(speech_language_label(state.draft_config.speech.language))
-      .show_ui(ui, |ui| {
-        for lang in [
-          SpeechLanguage::English,
-          SpeechLanguage::Spanish,
-          SpeechLanguage::Multilingual,
-        ] {
-          ui.selectable_value(
-            &mut state.draft_config.speech.language,
-            lang,
-            speech_language_label(lang),
-          );
-        }
-      });
-
-    let active_display = ModelManager::find_spec(&state.draft_config.speech.active_model)
-      .map(|s| s.display_name)
-      .unwrap_or(state.draft_config.speech.active_model.as_str());
-    egui::ComboBox::from_label("Active ASR Model")
-      .selected_text(active_display)
-      .show_ui(ui, |ui| {
-        for spec in ModelManager::registry()
-          .iter()
-          .filter(|s| s.kind == ModelKind::StreamingAsr)
-        {
-          ui.selectable_value(
-            &mut state.draft_config.speech.active_model,
-            spec.id.to_string(),
-            spec.display_name,
-          );
-        }
-      });
-
-    ui.horizontal(|ui| {
-      ui.label("CPU Threads:");
-      for threads in 1_u8..=4 {
-        ui.selectable_value(
-          &mut state.draft_config.speech.asr_threads,
-          threads,
-          threads.to_string(),
-        );
-      }
-    });
-
-    ui.add(
-      egui::Slider::new(&mut state.draft_config.speech.vad_silence_ms, 100..=500)
-        .step_by(25.0)
-        .text("VAD Silence Pause (ms)"),
-    );
-    ui.checkbox(
-      &mut state.draft_config.speech.hotwords_enabled,
-      "Boost script proper nouns & acronyms (hotwords)",
-    );
-
-    if let Some(progress) = &state.active_download {
-      draw_download_progress_bar(ui, progress);
-    }
-
-    ui.separator();
-    ui.label(egui::RichText::new("Local Models (~/.local/share/kprompter/models)").small());
-
-    let downloading_any = state.active_download.is_some();
-    for spec in ModelManager::registry() {
-      let installed = state.installed_models.contains(spec.id);
-      let is_vad_active = spec.kind == ModelKind::Vad && installed;
-      let is_asr_active =
-        spec.kind == ModelKind::StreamingAsr && state.draft_config.speech.active_model == spec.id;
-      ui.push_id(spec.id, |ui| {
-        ui.horizontal_wrapped(|ui| {
-          let kind_tag = match spec.kind {
-            ModelKind::Vad => "VAD — Required",
-            ModelKind::StreamingAsr => speech_language_label(spec.language),
-          };
-          ui.label(
-            egui::RichText::new(format!(
-              "{} ({kind_tag}, ~{} MB)",
-              spec.display_name, spec.approx_size_mb
-            ))
-            .strong(),
-          );
-          if is_vad_active {
-            ui.colored_label(
-              egui::Color32::from_rgb(130, 210, 255),
-              "[Active — Always On]",
-            );
-          } else if is_asr_active {
-            ui.colored_label(egui::Color32::from_rgb(130, 210, 255), "[Active]");
-          }
-          if installed {
-            ui.colored_label(egui::Color32::from_rgb(74, 222, 128), "Installed");
-          } else {
-            ui.colored_label(egui::Color32::from_rgb(148, 163, 184), "Not installed");
-          }
-        });
+        let active_display = ModelManager::find_spec(&state.draft_config.speech.active_model)
+          .map(|s| s.display_name)
+          .unwrap_or(state.draft_config.speech.active_model.as_str());
+        egui::ComboBox::from_label("Active ASR Model")
+          .selected_text(active_display)
+          .show_ui(ui, |ui| {
+            for spec in ModelManager::registry()
+              .iter()
+              .filter(|s| s.kind == ModelKind::StreamingAsr)
+            {
+              ui.selectable_value(
+                &mut state.draft_config.speech.active_model,
+                spec.id.to_string(),
+                spec.display_name,
+              );
+            }
+          });
 
         ui.horizontal(|ui| {
-          if spec.kind == ModelKind::StreamingAsr
-            && !is_asr_active
-            && ui.button("Set Active").clicked()
-          {
-            state.draft_config.speech.active_model = spec.id.to_string();
-          }
-          if installed {
-            if ui.button("Verify").clicked() {
-              actions.push(UiAction::VerifyModel(spec.id.to_string()));
-            }
-            if ui.button("Remove").clicked() {
-              actions.push(UiAction::RemoveModel(spec.id.to_string()));
-            }
-          } else if ui
-            .add_enabled(!downloading_any, egui::Button::new("Download"))
-            .clicked()
-          {
-            actions.push(UiAction::DownloadModel(spec.id.to_string()));
+          ui.label("CPU Threads:");
+          for threads in 1_u8..=4 {
+            ui.selectable_value(
+              &mut state.draft_config.speech.asr_threads,
+              threads,
+              threads.to_string(),
+            );
           }
         });
+
+        ui.add(
+          egui::Slider::new(&mut state.draft_config.speech.vad_silence_ms, 100..=500)
+            .step_by(25.0)
+            .text("VAD Silence Pause (ms)"),
+        );
+        ui.checkbox(
+          &mut state.draft_config.speech.hotwords_enabled,
+          "Boost script proper nouns & acronyms (hotwords)",
+        );
       });
-    }
-  });
+
+      ui.add_space(12.0);
+      kirigami_form_card(ui, "Local Models (~/.local/share/kprompter/models)", |ui| {
+        if let Some(progress) = &state.active_download {
+          draw_download_progress_bar(ui, progress);
+          ui.separator();
+        }
+
+        let downloading_any = state.active_download.is_some();
+        let registry = ModelManager::registry();
+        for (idx, spec) in registry.iter().enumerate() {
+          if idx > 0 {
+            ui.separator();
+          }
+          let installed = state.installed_models.contains(spec.id);
+          let is_vad_active = spec.kind == ModelKind::Vad && installed;
+          let is_asr_active = spec.kind == ModelKind::StreamingAsr
+            && state.draft_config.speech.active_model == spec.id;
+          ui.push_id(spec.id, |ui| {
+            ui.horizontal_wrapped(|ui| {
+              let kind_tag = match spec.kind {
+                ModelKind::Vad => "VAD — Required",
+                ModelKind::StreamingAsr => speech_language_label(spec.language),
+              };
+              ui.label(
+                egui::RichText::new(format!(
+                  "{} ({kind_tag}, ~{} MB)",
+                  spec.display_name, spec.approx_size_mb
+                ))
+                .strong(),
+              );
+              if is_vad_active {
+                ui.colored_label(BREEZE_ACCENT, "[Active — Always On]");
+              } else if is_asr_active {
+                ui.colored_label(BREEZE_ACCENT, "[Active]");
+              }
+              if installed {
+                ui.colored_label(BREEZE_POSITIVE, "Installed");
+              } else {
+                ui.colored_label(BREEZE_SUBTEXT, "Not installed");
+              }
+            });
+
+            ui.horizontal(|ui| {
+              if spec.kind == ModelKind::StreamingAsr
+                && !is_asr_active
+                && ui.button("Set Active").clicked()
+              {
+                state.draft_config.speech.active_model = spec.id.to_string();
+              }
+              if installed {
+                if ui.button("Verify").clicked() {
+                  actions.push(UiAction::VerifyModel(spec.id.to_string()));
+                }
+                if ui.button("Remove").clicked() {
+                  actions.push(UiAction::RemoveModel(spec.id.to_string()));
+                }
+              } else if ui
+                .add_enabled(!downloading_any, egui::Button::new("Download"))
+                .clicked()
+              {
+                actions.push(UiAction::DownloadModel(spec.id.to_string()));
+              }
+            });
+          });
+        }
+      });
+    });
 }
 
 fn draw_download_progress_bar(ui: &mut egui::Ui, progress: &DownloadProgress) {
@@ -719,154 +1149,177 @@ fn speech_language_label(lang: SpeechLanguage) -> &'static str {
 }
 
 fn draw_webcam_section(ui: &mut egui::Ui, state: &mut SetupUiState, actions: &mut Vec<UiAction>) {
-  ui.group(|ui| {
-    ui.push_id("kprompter_webcam_section", |ui| {
-      ui.label(egui::RichText::new("Webcam (OBS-Safe PipeWire)").strong());
-
-      ui.horizontal(|ui| {
-        ui.label("Mode:");
-        ui.radio_value(&mut state.draft_config.webcam.mode, WebcamMode::Off, "Off");
-        ui.radio_value(
-          &mut state.draft_config.webcam.mode,
-          WebcamMode::Underlay,
-          "Underlay",
-        );
-        ui.radio_value(&mut state.draft_config.webcam.mode, WebcamMode::Pip, "PiP");
-      });
-
-      if let Some(status) = &state.webcam_status {
-        egui::Frame::NONE
-          .fill(egui::Color32::from_rgba_unmultiplied(245, 158, 11, 28))
-          .stroke(egui::Stroke::new(
-            1.0,
-            egui::Color32::from_rgb(245, 158, 11),
-          ))
-          .corner_radius(egui::CornerRadius::same(6))
-          .inner_margin(egui::Margin::symmetric(8, 6))
-          .show(ui, |ui| {
-            ui.colored_label(egui::Color32::from_rgb(253, 224, 71), status);
-          });
-      }
-
-      let selected_cam = match state.draft_config.webcam.source_node.as_deref() {
-        None => "Default (Portal / System)".to_string(),
-        Some(node) => state
-          .video_devices
-          .iter()
-          .find(|dev| dev.node_name == node)
-          .map(|dev| dev.description.clone())
-          .unwrap_or_else(|| node.to_string()),
-      };
-
-      ui.horizontal(|ui| {
-        egui::ComboBox::from_label("Camera")
-          .selected_text(selected_cam)
-          .show_ui(ui, |ui| {
-            ui.selectable_value(
-              &mut state.draft_config.webcam.source_node,
-              None,
-              "Default (Portal / System)",
+  egui::ScrollArea::vertical()
+    .id_salt("kprompter_settings_webcam_scroll")
+    .show(ui, |ui| {
+      ui.push_id("kprompter_webcam_section", |ui| {
+        kirigami_form_card(ui, "Camera Mode & Source (OBS-Safe PipeWire)", |ui| {
+          ui.horizontal_wrapped(|ui| {
+            ui.label("Mode:");
+            ui.radio_value(&mut state.draft_config.webcam.mode, WebcamMode::Off, "Off");
+            ui.radio_value(
+              &mut state.draft_config.webcam.mode,
+              WebcamMode::Underlay,
+              "Underlay",
             );
-            for dev in &state.video_devices {
-              let label = if dev.is_default {
-                format!("{} (Default)", dev.description)
-              } else {
-                dev.description.clone()
-              };
-              ui.selectable_value(
-                &mut state.draft_config.webcam.source_node,
-                Some(dev.node_name.clone()),
-                label,
-              );
+            ui.radio_value(
+              &mut state.draft_config.webcam.mode,
+              WebcamMode::Pip,
+              "Docked PiP",
+            );
+            ui.radio_value(
+              &mut state.draft_config.webcam.mode,
+              WebcamMode::Detached,
+              "Detached Window",
+            );
+          });
+
+          let mode_hint = match state.draft_config.webcam.mode {
+            WebcamMode::Off => "Camera pipeline is completely stopped (zero CPU/GPU overhead).",
+            WebcamMode::Underlay => {
+              "Draws the webcam behind your scrolling script with optional dim & blur."
+            }
+            WebcamMode::Pip => {
+              "Docks the camera cleanly beside your script so text automatically reflows without overlap."
+            }
+            WebcamMode::Detached => {
+              "Opens an independent movable 'Kprompter Camera' window you can place anywhere."
+            }
+          };
+          ui.label(
+            egui::RichText::new(mode_hint)
+              .size(11.5)
+              .color(BREEZE_SUBTEXT),
+          );
+
+          if let Some(status) = &state.webcam_status {
+            breeze_banner(ui, BREEZE_NEUTRAL, |ui| {
+              ui.colored_label(BREEZE_NEUTRAL, status);
+            });
+          }
+
+          ui.separator();
+          let selected_cam = match state.draft_config.webcam.source_node.as_deref() {
+            None => "Default (Portal / System)".to_string(),
+            Some(node) => state
+              .video_devices
+              .iter()
+              .find(|dev| dev.node_name == node)
+              .map(|dev| dev.description.clone())
+              .unwrap_or_else(|| node.to_string()),
+          };
+
+          ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_label("Camera")
+              .selected_text(selected_cam)
+              .show_ui(ui, |ui| {
+                ui.selectable_value(
+                  &mut state.draft_config.webcam.source_node,
+                  None,
+                  "Default (Portal / System)",
+                );
+                for dev in &state.video_devices {
+                  let label = if dev.is_default {
+                    format!("{} (Default)", dev.description)
+                  } else {
+                    dev.description.clone()
+                  };
+                  ui.selectable_value(
+                    &mut state.draft_config.webcam.source_node,
+                    Some(dev.node_name.clone()),
+                    label,
+                  );
+                }
+              });
+            if ui.button("Refresh Cameras").clicked() {
+              actions.push(UiAction::RefreshVideoDevices);
             }
           });
-        if ui.button("Refresh Cameras").clicked() {
-          actions.push(UiAction::RefreshVideoDevices);
-        }
-      });
 
-      let current_res = (
-        state.draft_config.webcam.width,
-        state.draft_config.webcam.height,
-        state.draft_config.webcam.fps,
-      );
-      let res_presets: &[(u32, u32, u32, &str)] = &[
-        (1280, 720, 30, "1280×720 @ 30 fps (720p30)"),
-        (1280, 720, 60, "1280×720 @ 60 fps (720p60)"),
-        (1920, 1080, 30, "1920×1080 @ 30 fps (1080p30)"),
-        (640, 480, 30, "640×480 @ 30 fps (480p30)"),
-      ];
-      let current_res_label = res_presets
-        .iter()
-        .find(|&&(w, h, fps, _)| (w, h, fps) == current_res)
-        .map(|&(_, _, _, label)| label.to_string())
-        .unwrap_or_else(|| {
-          format!(
-            "{}×{} @ {} fps",
-            current_res.0, current_res.1, current_res.2
-          )
+          let current_res = (
+            state.draft_config.webcam.width,
+            state.draft_config.webcam.height,
+            state.draft_config.webcam.fps,
+          );
+          let res_presets: &[(u32, u32, u32, &str)] = &[
+            (1280, 720, 30, "1280×720 @ 30 fps (720p30)"),
+            (1280, 720, 60, "1280×720 @ 60 fps (720p60)"),
+            (1920, 1080, 30, "1920×1080 @ 30 fps (1080p30)"),
+            (640, 480, 30, "640×480 @ 30 fps (480p30)"),
+          ];
+          let current_res_label = res_presets
+            .iter()
+            .find(|&&(w, h, fps, _)| (w, h, fps) == current_res)
+            .map(|&(_, _, _, label)| label.to_string())
+            .unwrap_or_else(|| {
+              format!(
+                "{}×{} @ {} fps",
+                current_res.0, current_res.1, current_res.2
+              )
+            });
+          egui::ComboBox::from_label("Resolution")
+            .selected_text(current_res_label)
+            .show_ui(ui, |ui| {
+              for &(w, h, fps, label) in res_presets {
+                let selected = current_res == (w, h, fps);
+                if ui.selectable_label(selected, label).clicked() {
+                  state.draft_config.webcam.width = w;
+                  state.draft_config.webcam.height = h;
+                  state.draft_config.webcam.fps = fps;
+                }
+              }
+            });
+
+          ui.checkbox(
+            &mut state.draft_config.webcam.mirror_self_view,
+            "Mirror Self-View (Horizontal)",
+          );
         });
-      egui::ComboBox::from_label("Resolution")
-        .selected_text(current_res_label)
-        .show_ui(ui, |ui| {
-          for &(w, h, fps, label) in res_presets {
-            let selected = current_res == (w, h, fps);
-            if ui.selectable_label(selected, label).clicked() {
-              state.draft_config.webcam.width = w;
-              state.draft_config.webcam.height = h;
-              state.draft_config.webcam.fps = fps;
-            }
-          }
-        });
 
-      ui.checkbox(
-        &mut state.draft_config.webcam.mirror_self_view,
-        "Mirror Self-View (Horizontal)",
-      );
-
-      ui.add(
-        egui::Slider::new(&mut state.draft_config.webcam.dim_opacity, 0.0..=0.9)
-          .step_by(0.05)
-          .text("Underlay Dim"),
-      );
-      ui.add(
-        egui::Slider::new(&mut state.draft_config.webcam.blur_strength, 0.0..=1.0)
-          .step_by(0.05)
-          .text("Underlay Blur"),
-      );
-
-      egui::ComboBox::from_label("PiP Corner")
-        .selected_text(pip_corner_label(state.draft_config.webcam.pip_corner))
-        .show_ui(ui, |ui| {
-          for corner in [
-            PipCorner::TopLeft,
-            PipCorner::TopRight,
-            PipCorner::BottomLeft,
-            PipCorner::BottomRight,
-          ] {
-            ui.selectable_value(
-              &mut state.draft_config.webcam.pip_corner,
-              corner,
-              pip_corner_label(corner),
+        ui.add_space(12.0);
+        kirigami_form_card(ui, "Docked PiP Layout", |ui| {
+          ui.horizontal(|ui| {
+            ui.label("Dock Side:");
+            ui.radio_value(
+              &mut state.draft_config.webcam.pip_side,
+              PipSide::Left,
+              "Left of Script",
             );
-          }
+            ui.radio_value(
+              &mut state.draft_config.webcam.pip_side,
+              PipSide::Right,
+              "Right of Script",
+            );
+          });
+          ui.add(
+            egui::Slider::new(&mut state.draft_config.webcam.pip_scale, 0.18..=0.45)
+              .step_by(0.02)
+              .text("Docked PiP Width"),
+          );
+          ui.label(
+            egui::RichText::new(
+              "Docked PiP reserves a dedicated side column so the camera feed never covers your script.",
+            )
+            .size(11.5)
+            .color(BREEZE_SUBTEXT),
+          );
         });
-      ui.add(
-        egui::Slider::new(&mut state.draft_config.webcam.pip_scale, 0.16..=0.60)
-          .step_by(0.02)
-          .text("PiP Scale"),
-      );
+
+        ui.add_space(12.0);
+        kirigami_form_card(ui, "Underlay Appearance", |ui| {
+          ui.add(
+            egui::Slider::new(&mut state.draft_config.webcam.dim_opacity, 0.0..=0.9)
+              .step_by(0.05)
+              .text("Underlay Dim"),
+          );
+          ui.add(
+            egui::Slider::new(&mut state.draft_config.webcam.blur_strength, 0.0..=1.0)
+              .step_by(0.05)
+              .text("Underlay Blur"),
+          );
+        });
+      });
     });
-  });
-}
-
-fn pip_corner_label(corner: PipCorner) -> &'static str {
-  match corner {
-    PipCorner::TopLeft => "Top Left",
-    PipCorner::TopRight => "Top Right",
-    PipCorner::BottomLeft => "Bottom Left",
-    PipCorner::BottomRight => "Bottom Right",
-  }
 }
 
 fn draw_shortcuts_ipc_section(
@@ -874,47 +1327,108 @@ fn draw_shortcuts_ipc_section(
   state: &mut SetupUiState,
   actions: &mut Vec<UiAction>,
 ) {
-  ui.group(|ui| {
-    ui.push_id("kprompter_shortcuts_ipc_section", |ui| {
-      ui.label(egui::RichText::new("Global Shortcuts & IPC").strong());
+  egui::ScrollArea::vertical()
+    .id_salt("kprompter_settings_shortcuts_scroll")
+    .show(ui, |ui| {
+      ui.push_id("kprompter_shortcuts_ipc_section", |ui| {
+        kirigami_form_card(ui, "Global Shortcuts (XDG Desktop Portal)", |ui| {
+          ui.checkbox(
+            &mut state.draft_config.shortcuts.enabled,
+            "Enable Global Shortcuts (XDG Portal)",
+          );
 
-      ui.checkbox(
-        &mut state.draft_config.shortcuts.enabled,
-        "Enable Global Shortcuts (XDG Portal)",
-      );
-
-      ui.horizontal(|ui| {
-        if ui.button("Configure Shortcuts…").clicked() {
-          actions.push(UiAction::ConfigureGlobalShortcuts);
-        }
-      });
-
-      let shortcuts_text =
-        state
-          .shortcuts_status
-          .as_deref()
-          .unwrap_or(if state.draft_config.shortcuts.enabled {
-            "GlobalShortcuts: Ready"
-          } else {
-            "GlobalShortcuts: Disabled in configuration"
+          ui.horizontal(|ui| {
+            if ui.button("Configure Shortcuts…").clicked() {
+              actions.push(UiAction::ConfigureGlobalShortcuts);
+            }
           });
-      ui.label(egui::RichText::new(shortcuts_text).small());
 
-      let dbus_text = if state.dbus_available {
-        "D-Bus IPC: Active (org.kprompter.Control)"
-      } else {
-        "D-Bus IPC: Unavailable (org.kprompter.Control)"
-      };
-      ui.label(egui::RichText::new(dbus_text).small());
-      ui.label(
-        egui::RichText::new(
-          "CLI: kprompter ctl <play|pause|toggle-play|reset|toggle-webcam|status>",
-        )
-        .small()
-        .weak(),
-      );
+          let shortcuts_text =
+            state
+              .shortcuts_status
+              .as_deref()
+              .unwrap_or(if state.draft_config.shortcuts.enabled {
+                "GlobalShortcuts: Ready"
+              } else {
+                "GlobalShortcuts: Disabled in configuration"
+              });
+          ui.label(
+            egui::RichText::new(shortcuts_text)
+              .size(12.0)
+              .color(BREEZE_SUBTEXT),
+          );
+        });
+
+        ui.add_space(12.0);
+        kirigami_form_card(ui, "D-Bus IPC & Remote CLI (kprompter ctl)", |ui| {
+          ui.horizontal_wrapped(|ui| {
+            let (status_text, status_color) = if state.dbus_available {
+              ("D-Bus IPC: Active (org.kprompter.Control)", BREEZE_POSITIVE)
+            } else {
+              (
+                "D-Bus IPC: Unavailable (org.kprompter.Control)",
+                BREEZE_NEUTRAL,
+              )
+            };
+            ui.colored_label(status_color, status_text);
+          });
+
+          ui.label(
+            egui::RichText::new(
+              "Bus: Session  •  Name: org.kprompter.Control  •  Path: /org/kprompter/Control",
+            )
+            .size(11.5)
+            .monospace()
+            .color(BREEZE_SUBTEXT),
+          );
+          ui.label(
+            egui::RichText::new(
+              "Bind any command below in KDE System Settings → Keyboard → Shortcuts, Stream Deck, or foot-pedal scripts:",
+            )
+            .size(12.0)
+            .color(BREEZE_SUBTEXT),
+          );
+
+          ui.add_space(4.0);
+          let commands = [
+            ("kprompter ctl toggle-play", "Play / Pause scrolling"),
+            ("kprompter ctl reset", "Restart script with countdown"),
+            ("kprompter ctl speed +10", "Increase speed by 10 WPM"),
+            ("kprompter ctl speed -10", "Decrease speed by 10 WPM"),
+            ("kprompter ctl jump-heading 1", "Jump to 1st Markdown heading"),
+            ("kprompter ctl toggle-webcam", "Toggle camera On / Off"),
+            (
+              "kprompter ctl webcam detached",
+              "Open detached Camera window",
+            ),
+            (
+              "kprompter ctl load /path/to/script.md",
+              "Load Markdown script file",
+            ),
+            ("kprompter ctl status", "Print live JSON telemetry"),
+          ];
+          egui::Grid::new("kprompter_ipc_commands_grid")
+            .num_columns(3)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+              for (cmd, desc) in commands {
+                ui.label(
+                  egui::RichText::new(cmd)
+                    .size(11.5)
+                    .monospace()
+                    .color(BREEZE_ACCENT),
+                );
+                ui.label(egui::RichText::new(desc).size(12.0).color(BREEZE_TEXT));
+                if ui.small_button("Copy").clicked() {
+                  ui.ctx().copy_text(cmd.to_string());
+                  state.status_message = Some(format!("Copied `{cmd}` to clipboard"));
+                }
+                ui.end_row();
+              }
+            });
+        });
+      });
     });
-  });
 }
 
 pub(crate) fn config_meaningfully_changed(a: &AppConfig, b: &AppConfig) -> bool {
@@ -946,6 +1460,7 @@ pub(crate) fn config_meaningfully_changed(a: &AppConfig, b: &AppConfig) -> bool 
     || (a.webcam.dim_opacity - b.webcam.dim_opacity).abs() > EPS
     || (a.webcam.blur_strength - b.webcam.blur_strength).abs() > EPS
     || a.webcam.pip_corner != b.webcam.pip_corner
+    || a.webcam.pip_side != b.webcam.pip_side
     || (a.webcam.pip_scale - b.webcam.pip_scale).abs() > EPS
     || a.shortcuts != b.shortcuts
 }

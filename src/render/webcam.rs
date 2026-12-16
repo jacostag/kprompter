@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::config::{PipCorner, WebcamConfig, WebcamMode};
+use crate::config::{PipCorner, PipSide, WebcamConfig, WebcamMode};
 use crate::render::WgpuContext;
 use crate::video::{VideoFrameSlot, VideoPixelFormat};
 
@@ -10,8 +10,11 @@ const WEBCAM_WGSL: &str = include_str!("shaders/webcam.wgsl");
 const OVERLAY_CORNER_RADIUS_LOGICAL_PX: f32 = 14.0;
 const PIP_CORNER_RADIUS_LOGICAL_PX: f32 = 10.0;
 const PIP_MARGIN_LOGICAL_PX: f32 = 12.0;
+const DOCKED_PIP_MARGIN_LOGICAL_PX: f32 = 10.0;
+const DOCKED_PIP_GAP_LOGICAL_PX: f32 = 14.0;
+const DOCKED_TEXT_MIN_WIDTH_PX: f32 = 64.0;
 
-/// Per-frame parameters controlling webcam underlay / PiP placement and post-processing.
+/// Per-frame parameters controlling webcam underlay, docked PiP, or detached window placement.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WebcamDrawParams {
   pub mode: WebcamMode,
@@ -20,6 +23,7 @@ pub struct WebcamDrawParams {
   pub mirror_x: bool,
   pub dim_opacity: f32,
   pub blur_strength: f32,
+  pub pip_side: PipSide,
   pub pip_corner: PipCorner,
   pub pip_scale: f32,
 }
@@ -34,8 +38,88 @@ impl WebcamDrawParams {
       mirror_x: cfg.mirror_self_view,
       dim_opacity: cfg.dim_opacity,
       blur_strength: cfg.blur_strength,
+      pip_side: cfg.pip_side,
       pip_corner: cfg.pip_corner,
       pip_scale: cfg.pip_scale,
+    }
+  }
+}
+
+/// Non-overlapping side-by-side layout splitting the overlay into a docked PiP camera panel
+/// and a dedicated teleprompter text column.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DockedPipLayout {
+  /// `[x, y, width, height]` of the docked webcam panel in logical pixels.
+  pub pip_rect_logical: [f32; 4],
+  /// Logical left X coordinate of the teleprompter text column.
+  pub text_left_logical: f32,
+  /// Logical wrap width of the teleprompter text column (disjoint from `pip_rect_logical`).
+  pub text_wrap_width_logical: f32,
+}
+
+/// Computes a non-overlapping side-by-side layout for [`WebcamMode::Pip`] so scrolling script text
+/// wraps cleanly beside the camera panel on either [`PipSide::Left`] or [`PipSide::Right`].
+pub fn compute_docked_pip_layout(
+  logical_w: f32,
+  logical_h: f32,
+  pip_side: PipSide,
+  pip_scale: f32,
+  padding_x: f32,
+) -> DockedPipLayout {
+  let safe_w = if logical_w.is_finite() && logical_w > 0.0 {
+    logical_w
+  } else {
+    780.0
+  };
+  let safe_h = if logical_h.is_finite() && logical_h > 0.0 {
+    logical_h
+  } else {
+    260.0
+  };
+  let safe_pad = if padding_x.is_finite() && padding_x >= 0.0 {
+    padding_x
+  } else {
+    0.0
+  };
+  let safe_scale = if pip_scale.is_finite() {
+    pip_scale.clamp(0.18, 0.45)
+  } else {
+    0.32
+  };
+
+  let margin = DOCKED_PIP_MARGIN_LOGICAL_PX
+    .min(safe_w * 0.08)
+    .min(safe_h * 0.12);
+  let gap = DOCKED_PIP_GAP_LOGICAL_PX.min(safe_w * 0.06);
+  let max_pip_w = (safe_w - 2.0 * margin - gap - DOCKED_TEXT_MIN_WIDTH_PX).max(1.0);
+  let pip_w = (safe_w * safe_scale)
+    .clamp(96.0_f32.min(max_pip_w), max_pip_w)
+    .max(1.0);
+  let pip_h = (safe_h - 2.0 * margin).max(1.0);
+
+  match pip_side {
+    PipSide::Left => {
+      let pip_rect_logical = [margin, margin, pip_w, pip_h];
+      let text_left = margin + pip_w + gap;
+      let right_pad = safe_pad.min((safe_w - text_left - DOCKED_TEXT_MIN_WIDTH_PX).max(0.0));
+      let text_wrap = (safe_w - text_left - right_pad).max(DOCKED_TEXT_MIN_WIDTH_PX);
+      DockedPipLayout {
+        pip_rect_logical,
+        text_left_logical: text_left,
+        text_wrap_width_logical: text_wrap,
+      }
+    }
+    PipSide::Right => {
+      let pip_x = (safe_w - margin - pip_w).max(margin);
+      let pip_rect_logical = [pip_x, margin, pip_w, pip_h];
+      let max_left_pad = (pip_x - gap - DOCKED_TEXT_MIN_WIDTH_PX).max(0.0);
+      let text_left = safe_pad.min(max_left_pad);
+      let text_wrap = (pip_x - gap - text_left).max(DOCKED_TEXT_MIN_WIDTH_PX);
+      DockedPipLayout {
+        pip_rect_logical,
+        text_left_logical: text_left,
+        text_wrap_width_logical: text_wrap,
+      }
     }
   }
 }
@@ -495,17 +579,21 @@ impl WebcamRenderer {
           )
         }
         WebcamMode::Pip => {
-          let rect = compute_pip_rect_px(
-            params.surface_size_px,
-            (self.video_width, self.video_height),
-            params.pip_corner,
-            params.pip_scale,
-            safe_scale,
-          );
+          let logical_w = surf_w / safe_scale;
+          let logical_h = surf_h / safe_scale;
+          let layout =
+            compute_docked_pip_layout(logical_w, logical_h, params.pip_side, params.pip_scale, 0.0);
+          let rect = [
+            layout.pip_rect_logical[0] * safe_scale,
+            layout.pip_rect_logical[1] * safe_scale,
+            layout.pip_rect_logical[2] * safe_scale,
+            layout.pip_rect_logical[3] * safe_scale,
+          ];
           let max_r = rect[2].min(rect[3]) * 0.25;
           let radius = (PIP_CORNER_RADIUS_LOGICAL_PX * safe_scale).min(max_r);
           (rect, radius, 0.0, 0.0, 1u32)
         }
+        WebcamMode::Detached => ([0.0, 0.0, surf_w, surf_h], 0.0, 0.0, 0.0, 0u32),
       }
     };
 

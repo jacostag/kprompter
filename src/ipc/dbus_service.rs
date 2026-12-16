@@ -6,24 +6,26 @@ use crate::config::WebcamMode;
 use crate::ipc::{DBUS_OBJECT_PATH, DBUS_SERVICE_NAME, IpcError, IpcWorker, SharedAppStatus};
 use crate::ui::UiAction;
 
-/// Parses a webcam mode string (`"off"`, `"underlay"`, or `"pip"`) for D-Bus control calls.
+/// Parses a webcam mode string (`"off"`, `"underlay"`, `"pip"`, or `"detached"`) for D-Bus control calls.
 pub fn parse_webcam_mode(mode: &str) -> Result<WebcamMode, IpcError> {
   match mode {
     "off" => Ok(WebcamMode::Off),
     "underlay" => Ok(WebcamMode::Underlay),
     "pip" => Ok(WebcamMode::Pip),
+    "detached" => Ok(WebcamMode::Detached),
     other => Err(IpcError::InvalidArgument(format!(
-      "invalid webcam mode '{other}' (expected off, underlay, or pip)"
+      "invalid webcam mode '{other}' (expected off, underlay, pip, or detached)"
     ))),
   }
 }
 
-/// Formats a [`WebcamMode`] into its canonical wire string (`"off"`, `"underlay"`, or `"pip"`).
+/// Formats a [`WebcamMode`] into its canonical wire string (`"off"`, `"underlay"`, `"pip"`, or `"detached"`).
 pub fn webcam_mode_str(mode: WebcamMode) -> &'static str {
   match mode {
     WebcamMode::Off => "off",
     WebcamMode::Underlay => "underlay",
     WebcamMode::Pip => "pip",
+    WebcamMode::Detached => "detached",
   }
 }
 

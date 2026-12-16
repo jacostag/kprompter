@@ -1,8 +1,10 @@
-use kprompter::config::{AppConfig, PipCorner, ThemePreset, WebcamConfig, WebcamMode};
+use kprompter::config::{AppConfig, PipCorner, PipSide, ThemePreset, WebcamConfig, WebcamMode};
 use kprompter::playback::{PlaybackState, ProgressStats};
 use kprompter::render::WgpuContext;
 use kprompter::render::overlay::{OverlayFrameParams, OverlayRenderer};
-use kprompter::render::webcam::{WebcamDrawParams, WebcamRenderer, compute_pip_rect_px};
+use kprompter::render::webcam::{
+  WebcamDrawParams, WebcamRenderer, compute_docked_pip_layout, compute_pip_rect_px,
+};
 use kprompter::script::parse_markdown;
 use kprompter::video::{VideoFrameSlot, VideoPixelFormat};
 use kprompter::wayland::input_region::RectI32;
@@ -286,6 +288,7 @@ fn webcam_renderer_upload_deduplicates_seq_reallocates_and_renders_offscreen() {
       dim_opacity: 0.0,
       blur_strength: 0.0,
       pip_corner: PipCorner::BottomRight,
+      pip_side: PipSide::Right,
       pip_scale: 0.32,
     },
   );
@@ -314,6 +317,7 @@ fn webcam_renderer_upload_deduplicates_seq_reallocates_and_renders_offscreen() {
       dim_opacity: 0.5,
       blur_strength: 0.0,
       pip_corner: PipCorner::BottomRight,
+      pip_side: PipSide::Right,
       pip_scale: 0.32,
     },
   );
@@ -340,6 +344,7 @@ fn webcam_renderer_upload_deduplicates_seq_reallocates_and_renders_offscreen() {
       dim_opacity: 0.5,
       blur_strength: 1.0,
       pip_corner: PipCorner::BottomRight,
+      pip_side: PipSide::Right,
       pip_scale: 0.32,
     },
   );
@@ -366,10 +371,16 @@ fn webcam_renderer_upload_deduplicates_seq_reallocates_and_renders_offscreen() {
     dim_opacity: 0.35,
     blur_strength: 0.0,
     pip_corner: PipCorner::TopLeft,
+    pip_side: PipSide::Left,
     pip_scale: 0.40,
   };
   render_once(&renderer, pip_params);
-  let pip_rect = compute_pip_rect_px((surf_w, surf_h), (65, 49), PipCorner::TopLeft, 0.40, 1.0);
+  let docked = compute_docked_pip_layout(surf_w as f32, surf_h as f32, PipSide::Left, 0.40, 24.0);
+  let pip_rect = docked.pip_rect_logical;
+  assert!(
+    pip_rect[0] + pip_rect[2] < docked.text_left_logical,
+    "docked left PiP must never overlap script text column: {docked:?}"
+  );
   let pip_cx = (pip_rect[0] + pip_rect[2] * 0.5) as u32;
   let pip_cy = (pip_rect[1] + pip_rect[3] * 0.5) as u32;
   let pip_center = read_texture_pixel_bgra(&ctx, &target, surf_w, surf_h, pip_cx, pip_cy);
@@ -377,10 +388,33 @@ fn webcam_renderer_upload_deduplicates_seq_reallocates_and_renders_offscreen() {
     read_texture_pixel_bgra(&ctx, &target, surf_w, surf_h, surf_w - 10, surf_h - 10);
   assert!(
     pip_center[1] > 180 && pip_center[3] == 255,
-    "expected green NV12 inside PiP, got BGRA {:?}",
+    "expected green NV12 inside Docked PiP, got BGRA {:?}",
     pip_center
   );
   assert_eq!(outside_pip, [0, 0, 0, 0]);
+
+  // Verify Detached mode fills the standalone camera surface edge-to-edge without dimming.
+  render_once(
+    &renderer,
+    WebcamDrawParams {
+      mode: WebcamMode::Detached,
+      surface_size_px: (surf_w, surf_h),
+      scale: 1.0,
+      mirror_x: true,
+      dim_opacity: 0.85,
+      blur_strength: 1.0,
+      pip_corner: PipCorner::BottomRight,
+      pip_side: PipSide::Right,
+      pip_scale: 0.32,
+    },
+  );
+  let detached_corner =
+    read_texture_pixel_bgra(&ctx, &target, surf_w, surf_h, surf_w - 2, surf_h - 2);
+  assert!(
+    detached_corner[1] > 180 && detached_corner[3] == 255,
+    "expected full-bleed un-dimmed green frame in Detached mode, got BGRA {:?}",
+    detached_corner
+  );
 
   // Verify sRGB target format renders cleanly as well.
   let srgb_format = wgpu::TextureFormat::Bgra8UnormSrgb;
@@ -526,10 +560,10 @@ fn overlay_renderer_composites_underlay_before_scrim_and_pip_before_hud() {
     center_underlay
   );
 
-  // PiP pass: dark scrim at center, bright green PiP in BottomRight corner, HUD runs on top.
+  // Docked PiP pass: dark scrim on left text side, bright green docked PiP on Right side, HUD runs on top.
   let pip_cfg = WebcamConfig {
     mode: WebcamMode::Pip,
-    pip_corner: PipCorner::BottomRight,
+    pip_side: PipSide::Right,
     pip_scale: 0.35,
     ..WebcamConfig::default()
   };
@@ -555,26 +589,54 @@ fn overlay_renderer_composites_underlay_before_scrim_and_pip_before_hud() {
   ctx.queue.submit(cmds);
   let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
 
-  let center_pip = read_texture_pixel_bgra(&ctx, &target, width, height, 160, 100);
-  let pip_rect = compute_pip_rect_px(
-    (width, height),
-    (128, 72),
-    PipCorner::BottomRight,
-    0.35,
-    1.0,
+  let docked_right =
+    compute_docked_pip_layout(width as f32, height as f32, PipSide::Right, 0.35, 24.0);
+  assert!(
+    docked_right.text_left_logical + docked_right.text_wrap_width_logical
+      < docked_right.pip_rect_logical[0],
+    "docked right PiP must never overlap script text bounds: {docked_right:?}"
   );
+  let pip_rect = docked_right.pip_rect_logical;
   let pip_cx = (pip_rect[0] + pip_rect[2] * 0.5) as u32;
   let pip_cy = (pip_rect[1] + pip_rect[3] * 0.5) as u32;
+  let text_side_px = read_texture_pixel_bgra(&ctx, &target, width, height, 60, 100);
   let corner_pip = read_texture_pixel_bgra(&ctx, &target, width, height, pip_cx, pip_cy);
   assert!(
-    center_pip[1] < 15 && center_pip[3] >= 180,
-    "expected dark scrim outside PiP, got BGRA {:?}",
-    center_pip
+    text_side_px[1] < 15 && text_side_px[3] >= 180,
+    "expected dark scrim in script column beside Docked PiP, got BGRA {:?}",
+    text_side_px
   );
   assert!(
     corner_pip[1] > 180 && corner_pip[3] == 255,
-    "expected bright green PiP at BottomRight ({pip_cx},{pip_cy}), got BGRA {:?}",
+    "expected bright green Docked PiP at Right ({pip_cx},{pip_cy}), got BGRA {:?}",
     corner_pip
+  );
+
+  // Detached pass: overlay skips drawing webcam (Detached renders in its own standalone window).
+  let detached_cfg = WebcamConfig {
+    mode: WebcamMode::Detached,
+    ..WebcamConfig::default()
+  };
+  let cmds = overlay
+    .encode_frame_commands_with_webcam(
+      &ctx,
+      &view,
+      width,
+      height,
+      params,
+      Some((&webcam, &detached_cfg)),
+      |_| Vec::new(),
+      |_| {},
+    )
+    .expect("Detached encode_frame_commands_with_webcam must succeed");
+  ctx.queue.submit(cmds);
+  let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+
+  let corner_detached = read_texture_pixel_bgra(&ctx, &target, width, height, pip_cx, pip_cy);
+  assert!(
+    corner_detached[1] < 15 && corner_detached[3] >= 180,
+    "expected dark overlay scrim with WebcamMode::Detached, got BGRA {:?}",
+    corner_detached
   );
 
   // Off pass: webcam ignored even when frame is uploaded.
