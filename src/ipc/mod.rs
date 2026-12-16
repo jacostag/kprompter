@@ -309,17 +309,20 @@ mod tests {
   fn wake_control_delivers_configure_and_shutdown_without_hanging() {
     let control = Arc::new(WakeControl::default());
     let worker_control = Arc::clone(&control);
+    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<()>(0);
     let handle = std::thread::spawn(move || {
       zbus::block_on(async move {
         let first = worker_control.next_event().await;
         assert_eq!(first, WakeEvent::Configure);
+        let _ = ack_tx.send(());
         worker_control.wait_shutdown().await;
       });
     });
 
-    std::thread::sleep(Duration::from_millis(15));
     control.request_configure();
-    std::thread::sleep(Duration::from_millis(15));
+    ack_rx
+      .recv_timeout(Duration::from_secs(5))
+      .expect("worker must receive WakeEvent::Configure before shutdown");
     control.trigger_shutdown();
     handle.join().expect("WakeControl worker must join cleanly");
   }
