@@ -1029,6 +1029,14 @@ impl WaylandApp {
       UiAction::RemoveModel(model_id) => {
         self.remove_model(model_id);
       }
+      UiAction::ToggleWebcam
+      | UiAction::SetWebcamMode(_)
+      | UiAction::RefreshVideoDevices
+      | UiAction::JumpHeading(_)
+      | UiAction::LoadScriptFile(_)
+      | UiAction::ConfigureGlobalShortcuts => {
+        tracing::debug!("phase3 UiAction pending runtime wiring");
+      }
     }
     self.sync_tray();
   }

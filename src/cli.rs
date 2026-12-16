@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use clap::{Parser, Subcommand};
 
-use crate::config::{AppConfig, ShellMode};
+use crate::config::{AppConfig, ShellMode, WebcamMode};
 
 /// Resolved initial script input source from CLI arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +20,44 @@ pub enum CliCommand {
   /// List, download, verify, or remove local speech recognition and VAD models
   #[command(subcommand)]
   Models(ModelsSubcommand),
+  /// Send a live control command to a running Kprompter instance over D-Bus
+  #[command(subcommand)]
+  Ctl(CtlSubcommand),
+}
+
+/// Subcommands under `kprompter ctl`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum CtlSubcommand {
+  /// Start or resume teleprompter playback
+  Play,
+  /// Pause teleprompter playback
+  Pause,
+  /// Toggle between playing and paused states
+  TogglePlay,
+  /// Reset scroll position to the top of the script
+  Reset,
+  /// Toggle overlay pointer click-through mode
+  ToggleClickthrough,
+  /// Toggle overlay surface visibility
+  ToggleOverlay,
+  /// Toggle webcam feed visibility/mode
+  ToggleWebcam,
+  /// Set the active webcam mode (off, underlay, or pip)
+  Webcam {
+    #[arg(value_name = "MODE", value_parser = webcam_mode_parser())]
+    mode: WebcamMode,
+  },
+  /// Adjust manual scroll speed by a signed WPM delta (e.g. `15` or `-15`)
+  Speed {
+    #[arg(allow_hyphen_values = true)]
+    delta: i16,
+  },
+  /// Jump to a 1-based Markdown heading index
+  JumpHeading { index: usize },
+  /// Load a Markdown script file into the running instance
+  Load { path: PathBuf },
+  /// Print the current runtime status as JSON or key/value summary
+  Status,
 }
 
 /// Subcommands under `kprompter models`.
@@ -73,6 +111,10 @@ pub struct CliArgs {
   #[arg(long)]
   pub voice: bool,
 
+  /// Override the webcam mode (off, underlay, or pip)
+  #[arg(long, value_name = "MODE", value_parser = webcam_mode_parser())]
+  pub webcam: Option<WebcamMode>,
+
   /// Optional management subcommand
   #[command(subcommand)]
   pub command: Option<CliCommand>,
@@ -82,6 +124,15 @@ fn shell_mode_parser() -> impl clap::builder::TypedValueParser<Value = ShellMode
   PossibleValuesParser::new(["layer", "toplevel"]).map(|value| match value.as_str() {
     "layer" => ShellMode::LayerShell,
     "toplevel" => ShellMode::XdgToplevel,
+    _ => unreachable!("clap PossibleValuesParser restricts values"),
+  })
+}
+
+fn webcam_mode_parser() -> impl clap::builder::TypedValueParser<Value = WebcamMode> {
+  PossibleValuesParser::new(["off", "underlay", "pip"]).map(|value| match value.as_str() {
+    "off" => WebcamMode::Off,
+    "underlay" => WebcamMode::Underlay,
+    "pip" => WebcamMode::Pip,
     _ => unreachable!("clap PossibleValuesParser restricts values"),
   })
 }
@@ -103,6 +154,9 @@ impl CliArgs {
     }
     if let Some(wpm) = self.wpm {
       config.playback.manual_wpm = wpm.clamp(40, 320);
+    }
+    if let Some(webcam) = self.webcam {
+      config.webcam.mode = webcam;
     }
   }
 }

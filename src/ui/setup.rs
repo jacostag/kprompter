@@ -704,6 +704,17 @@ pub(crate) fn config_meaningfully_changed(a: &AppConfig, b: &AppConfig) -> bool 
     || a.playback != b.playback
     || a.audio != b.audio
     || a.speech != b.speech
+    || a.webcam.mode != b.webcam.mode
+    || a.webcam.source_node != b.webcam.source_node
+    || a.webcam.width != b.webcam.width
+    || a.webcam.height != b.webcam.height
+    || a.webcam.fps != b.webcam.fps
+    || a.webcam.mirror_self_view != b.webcam.mirror_self_view
+    || (a.webcam.dim_opacity - b.webcam.dim_opacity).abs() > EPS
+    || (a.webcam.blur_strength - b.webcam.blur_strength).abs() > EPS
+    || a.webcam.pip_corner != b.webcam.pip_corner
+    || (a.webcam.pip_scale - b.webcam.pip_scale).abs() > EPS
+    || a.shortcuts != b.shortcuts
 }
 
 fn theme_label(preset: ThemePreset) -> &'static str {

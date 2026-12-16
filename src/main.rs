@@ -187,9 +187,16 @@ fn main() -> ExitCode {
   let mut config = load_result.config;
   args.apply_overrides(&mut config);
 
-  if let Some(CliCommand::Models(subcmd)) = args.command {
-    let mgr = ModelManager::new(AppConfig::models_dir());
-    return run_models_subcommand(subcmd, &mgr, &config.speech.active_model);
+  match args.command {
+    Some(CliCommand::Models(subcmd)) => {
+      let mgr = ModelManager::new(AppConfig::models_dir());
+      return run_models_subcommand(subcmd, &mgr, &config.speech.active_model);
+    }
+    Some(CliCommand::Ctl(_cmd)) => {
+      eprintln!("kprompter: `ctl` IPC is not yet wired in this build");
+      return ExitCode::FAILURE;
+    }
+    None => {}
   }
 
   let initial_script = match load_initial_script(args.script_source()) {

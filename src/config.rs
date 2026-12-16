@@ -128,6 +128,73 @@ impl Default for SpeechConfig {
   }
 }
 
+/// Webcam background or Picture-in-Picture overlay mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebcamMode {
+  #[default]
+  Off,
+  Underlay,
+  Pip,
+}
+
+/// Screen corner where the Picture-in-Picture webcam feed is docked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipCorner {
+  TopLeft,
+  TopRight,
+  BottomLeft,
+  #[default]
+  BottomRight,
+}
+
+/// PipeWire / portal webcam capture and rendering configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebcamConfig {
+  pub mode: WebcamMode,
+  pub source_node: Option<String>,
+  pub width: u32,
+  pub height: u32,
+  pub fps: u32,
+  pub mirror_self_view: bool,
+  pub dim_opacity: f32,
+  pub blur_strength: f32,
+  pub pip_corner: PipCorner,
+  pub pip_scale: f32,
+}
+
+impl Default for WebcamConfig {
+  fn default() -> Self {
+    Self {
+      mode: WebcamMode::Off,
+      source_node: None,
+      width: 1280,
+      height: 720,
+      fps: 30,
+      mirror_self_view: true,
+      dim_opacity: 0.35,
+      blur_strength: 0.0,
+      pip_corner: PipCorner::BottomRight,
+      pip_scale: 0.32,
+    }
+  }
+}
+
+/// Wayland GlobalShortcuts portal integration configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutsConfig {
+  pub enabled: bool,
+}
+
+impl Default for ShortcutsConfig {
+  fn default() -> Self {
+    Self { enabled: true }
+  }
+}
+
 /// Result of loading configuration, preserving defaults alongside any non-fatal warning.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigLoadResult {
@@ -154,6 +221,8 @@ pub struct AppConfig {
   pub playback: PlaybackConfig,
   pub audio: AudioConfig,
   pub speech: SpeechConfig,
+  pub webcam: WebcamConfig,
+  pub shortcuts: ShortcutsConfig,
 }
 
 impl Default for AppConfig {
@@ -174,6 +243,8 @@ impl Default for AppConfig {
       playback: PlaybackConfig::default(),
       audio: AudioConfig::default(),
       speech: SpeechConfig::default(),
+      webcam: WebcamConfig::default(),
+      shortcuts: ShortcutsConfig::default(),
     }
   }
 }

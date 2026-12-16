@@ -16,6 +16,43 @@ pub struct ScriptDocument {
   pub spoken_word_count: usize,
 }
 
+impl ScriptDocument {
+  /// Returns `(start_token_index, heading_text)` pairs in document order for all Markdown headings.
+  pub fn headings(&self) -> Vec<(usize, String)> {
+    self
+      .blocks
+      .iter()
+      .filter(|block| matches!(block.kind, BlockKind::Heading(_)))
+      .filter_map(|block| {
+        let first_span = block
+          .spans
+          .iter()
+          .find(|span| !span.token_range.is_empty())
+          .or_else(|| block.spans.first())?;
+        let text = block
+          .spans
+          .iter()
+          .map(|span| span.text.as_str())
+          .collect::<String>()
+          .trim()
+          .to_string();
+        Some((first_span.token_range.start as usize, text))
+      })
+      .collect()
+  }
+
+  /// Resolves a 1-based heading index into its starting token index in `self.tokens`.
+  ///
+  /// Returns `None` for `0` or any index beyond the number of headings.
+  pub fn heading_token_index(&self, one_based_index: usize) -> Option<usize> {
+    let zero_based = one_based_index.checked_sub(1)?;
+    self
+      .headings()
+      .get(zero_based)
+      .map(|(token_idx, _)| *token_idx)
+  }
+}
+
 /// Structural Markdown block containing styled inline spans.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptBlock {

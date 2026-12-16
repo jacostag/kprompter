@@ -1,7 +1,9 @@
 pub mod hud;
 pub mod setup;
 
-use crate::config::{AppConfig, ThemePreset};
+use std::path::PathBuf;
+
+use crate::config::{AppConfig, ThemePreset, WebcamMode};
 use crate::playback::PlaybackMode;
 
 pub use hud::{HUD_BAR_HEIGHT, draw_overlay_hud};
@@ -32,6 +34,12 @@ pub enum UiAction {
   DownloadModel(String),
   VerifyModel(String),
   RemoveModel(String),
+  ToggleWebcam,
+  SetWebcamMode(WebcamMode),
+  RefreshVideoDevices,
+  JumpHeading(usize),
+  LoadScriptFile(PathBuf),
+  ConfigureGlobalShortcuts,
 }
 
 /// Read-only runtime snapshot passed to [`draw_overlay_hud`].
@@ -885,6 +893,20 @@ mod tests {
     assert!(super::setup::config_meaningfully_changed(
       &base,
       &speech_changed
+    ));
+
+    let mut webcam_changed = base.clone();
+    webcam_changed.webcam.mode = crate::config::WebcamMode::Underlay;
+    assert!(super::setup::config_meaningfully_changed(
+      &base,
+      &webcam_changed
+    ));
+
+    let mut shortcuts_changed = base.clone();
+    shortcuts_changed.shortcuts.enabled = false;
+    assert!(super::setup::config_meaningfully_changed(
+      &base,
+      &shortcuts_changed
     ));
   }
 }
