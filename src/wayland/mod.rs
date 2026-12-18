@@ -44,13 +44,14 @@ use smithay_client_toolkit::shell::xdg::XdgSurface as _;
 use smithay_client_toolkit::shell::xdg::window::{
   Window, WindowConfigure, WindowDecorations, WindowHandler,
 };
+use smithay_client_toolkit::shm::slot::{Buffer as ShmBuffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use thiserror::Error;
 use wayland_client::globals::{BindError, GlobalError, registry_queue_init};
 use wayland_client::protocol::wl_data_device::WlDataDevice;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, Dispatch, DispatchError, Proxy, QueueHandle};
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
@@ -59,6 +60,8 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1:
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_toplevel;
+use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
 
@@ -82,7 +85,7 @@ use crate::speech::{
   DownloadProgress, DownloadStage, ModelManager, SharedCursorState, SpeechCommand,
   SpeechWorkerHandle,
 };
-use crate::tray::{TrayHandle, TrayStateSnapshot};
+use crate::tray::{TrayHandle, TrayStateSnapshot, render_app_icon_argb8888_premul};
 use crate::ui::{
   HudSnapshot, SettingsSection, SetupUiState, UiAction, copy_clipboard_text, draw_overlay_hud,
   draw_setup_ui, file_uri_to_path, open_markdown_file_dialog, read_clipboard_text,
@@ -455,6 +458,8 @@ struct WaylandRuntime {
   viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
   fractional_scale_manager: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
   blur_manager: Option<SimpleGlobal<OrgKdeKwinBlurManager, 1>>,
+  toplevel_icon_manager: Option<SimpleGlobal<XdgToplevelIconManagerV1, 1>>,
+  app_toplevel_icon: Option<AppToplevelIcon>,
 
   tracked_outputs: Vec<TrackedOutput>,
   layer_lifecycle: LayerLifecycleState<wl_output::WlOutput>,
@@ -583,6 +588,12 @@ impl WaylandApp {
     let fractional_scale_manager =
       SimpleGlobal::<WpFractionalScaleManagerV1, 1>::bind(&globals, &qh).ok();
     let blur_manager = SimpleGlobal::<OrgKdeKwinBlurManager, 1>::bind(&globals, &qh).ok();
+    let toplevel_icon_manager =
+      SimpleGlobal::<XdgToplevelIconManagerV1, 1>::bind(&globals, &qh).ok();
+    let app_toplevel_icon = toplevel_icon_manager
+      .as_ref()
+      .and_then(|mgr| mgr.get().ok())
+      .map(|mgr| create_app_toplevel_icon(mgr, shm.as_ref(), &qh));
 
     let raw_display = wayland_display_handle(&conn);
     let wgpu = WgpuContext::new_with_display(raw_display)?;
@@ -684,6 +695,8 @@ impl WaylandApp {
       viewporter,
       fractional_scale_manager,
       blur_manager,
+      toplevel_icon_manager,
+      app_toplevel_icon,
       tracked_outputs: Vec::new(),
       layer_lifecycle: LayerLifecycleState::default(),
       active_output_name: None,
@@ -1047,7 +1060,16 @@ impl WaylandApp {
     true
   }
 
-  /// Dispatches an overlay keyboard shortcut (`Space`, `Up`/`Down`, `Left`/`Right`, `PageUp`/`PageDown`, `R`/`Home`, `C`, `S`, `Escape`).
+  /// Handles a key press with modifier state across any Kprompter window (`Ctrl+Q` always quits).
+  pub fn handle_key_press_with_modifiers(&mut self, keysym: Keysym, ctrl: bool) -> bool {
+    if ctrl && matches!(keysym, Keysym::q | Keysym::Q) {
+      self.handle_ui_action(UiAction::Quit);
+      return true;
+    }
+    false
+  }
+
+  /// Dispatches an overlay keyboard shortcut (`Space`, `Up`/`Down`, `Left`/`Right`, `PageUp`/`PageDown`, `[`/`]`, `1`-`9`, `R`/`Home`, `C`, `S`, `Escape`).
   pub fn handle_key_shortcut(&mut self, keysym: Keysym) {
     match keysym {
       Keysym::space => self.handle_ui_action(UiAction::TogglePlayPause),
@@ -1057,6 +1079,17 @@ impl WaylandApp {
       Keysym::Right => self.handle_ui_action(UiAction::StepScrollLines(3)),
       Keysym::Page_Up => self.handle_ui_action(UiAction::StepScrollLines(-6)),
       Keysym::Page_Down => self.handle_ui_action(UiAction::StepScrollLines(6)),
+      Keysym::bracketleft => self.handle_ui_action(UiAction::JumpPrevHeading),
+      Keysym::bracketright => self.handle_ui_action(UiAction::JumpNextHeading),
+      Keysym::_1 => self.handle_ui_action(UiAction::JumpHeading(1)),
+      Keysym::_2 => self.handle_ui_action(UiAction::JumpHeading(2)),
+      Keysym::_3 => self.handle_ui_action(UiAction::JumpHeading(3)),
+      Keysym::_4 => self.handle_ui_action(UiAction::JumpHeading(4)),
+      Keysym::_5 => self.handle_ui_action(UiAction::JumpHeading(5)),
+      Keysym::_6 => self.handle_ui_action(UiAction::JumpHeading(6)),
+      Keysym::_7 => self.handle_ui_action(UiAction::JumpHeading(7)),
+      Keysym::_8 => self.handle_ui_action(UiAction::JumpHeading(8)),
+      Keysym::_9 => self.handle_ui_action(UiAction::JumpHeading(9)),
       Keysym::r | Keysym::R | Keysym::Home => {
         self.handle_ui_action(UiAction::Reset {
           with_countdown: true,
@@ -1240,6 +1273,12 @@ impl WaylandApp {
       }
       UiAction::JumpHeading(index) => {
         self.jump_to_heading(index);
+      }
+      UiAction::JumpNextHeading => {
+        self.jump_next_heading();
+      }
+      UiAction::JumpPrevHeading => {
+        self.jump_prev_heading();
       }
       UiAction::LoadScriptFile(path) => {
         self.load_script_from_path(path);
@@ -1473,7 +1512,12 @@ impl WaylandApp {
     let cues_changed = new_cfg.blockquotes_are_cues != self.config.blockquotes_are_cues;
     let font_changed = new_cfg.font != self.config.font;
     let theme_changed = new_cfg.theme != self.config.theme;
-    let text_color_changed = new_cfg.text_color != self.config.text_color;
+    let text_color_changed = new_cfg.text_color != self.config.text_color
+      || new_cfg.heading_color != self.config.heading_color
+      || new_cfg.subheading_color != self.config.subheading_color
+      || new_cfg.bold_color != self.config.bold_color
+      || new_cfg.italic_color != self.config.italic_color
+      || new_cfg.bold_italic_color != self.config.bold_italic_color;
     let audio_source_changed = new_cfg.audio.source_node != self.config.audio.source_node;
     let audio_muted_changed = new_cfg.audio.muted != self.config.audio.muted;
     let speech_language_changed = new_cfg.speech.language != self.config.speech.language;
@@ -1875,6 +1919,28 @@ impl WaylandApp {
       tracing::debug!("ignoring out-of-range heading index {one_based_index}");
       return;
     };
+    self.jump_to_token_index(raw_token_idx);
+  }
+
+  fn jump_next_heading(&mut self) {
+    let current = self.playback.current_token_idx();
+    let Some(raw_token_idx) = self.script_doc.next_heading_token_index(current) else {
+      tracing::debug!("no next Markdown heading after token {current}");
+      return;
+    };
+    self.jump_to_token_index(raw_token_idx);
+  }
+
+  fn jump_prev_heading(&mut self) {
+    let current = self.playback.current_token_idx();
+    let Some(raw_token_idx) = self.script_doc.prev_heading_token_index(current) else {
+      tracing::debug!("no previous Markdown heading before token {current}");
+      return;
+    };
+    self.jump_to_token_index(raw_token_idx);
+  }
+
+  fn jump_to_token_index(&mut self, raw_token_idx: usize) {
     if self.script_doc.tokens.is_empty() {
       return;
     }
@@ -2085,9 +2151,11 @@ impl WaylandApp {
       }
       Err(err) => {
         tracing::info!("GlobalShortcuts portal unavailable; continuing without it: {err}");
-        self.shortcuts_status = Some(format!(
-          "Unavailable ({err}). Use `kprompter ctl` or compositor keybindings."
-        ));
+        let detail = match &err {
+          crate::ipc::IpcError::Portal(msg) => msg.clone(),
+          other => format!("{other}. Use `kprompter ctl` or compositor keybindings."),
+        };
+        self.shortcuts_status = Some(format!("Unavailable: {detail}"));
       }
     }
     self.sync_setup_voice_state();
@@ -3017,6 +3085,7 @@ impl WaylandApp {
       let xdg_shell = rt.xdg_shell.as_ref().expect("xdg_shell checked present");
       let window = xdg_shell.create_window(surface, WindowDecorations::RequestClient, &rt.qh);
       window.set_app_id(APP_ID);
+      apply_toplevel_icon(rt, &window);
       window.set_title(APP_TITLE);
       window.set_min_size(Some((
         DragResizeController::MIN_WIDTH,
@@ -3211,6 +3280,7 @@ impl WaylandApp {
 
       let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &rt.qh);
       window.set_app_id(APP_ID);
+      apply_toplevel_icon(rt, &window);
       window.set_title(SETUP_TITLE);
       window.set_min_size(Some((SETUP_MIN_WIDTH, SETUP_MIN_HEIGHT)));
       window.set_window_geometry(0, 0, SETUP_DEFAULT_WIDTH, SETUP_DEFAULT_HEIGHT);
@@ -3362,6 +3432,7 @@ impl WaylandApp {
 
       let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &rt.qh);
       window.set_app_id(APP_ID);
+      apply_toplevel_icon(rt, &window);
       window.set_title(CAMERA_TITLE);
       window.set_min_size(Some((CAMERA_MIN_WIDTH, CAMERA_MIN_HEIGHT)));
       window.set_window_geometry(0, 0, CAMERA_DEFAULT_WIDTH, CAMERA_DEFAULT_HEIGHT);
@@ -5657,6 +5728,14 @@ impl KeyboardHandler for WaylandApp {
     _serial: u32,
     event: KeyEvent,
   ) {
+    let ctrl_held = self
+      .wayland
+      .as_ref()
+      .is_some_and(|rt| rt.egui_modifiers.ctrl);
+    if self.handle_key_press_with_modifiers(event.keysym, ctrl_held) {
+      return;
+    }
+
     let setup_focused = self
       .wayland
       .as_ref()
@@ -6068,6 +6147,65 @@ wayland_client::delegate_noop!(WaylandApp: ignore WpViewport);
 wayland_client::delegate_noop!(WaylandApp: ignore WpFractionalScaleManagerV1);
 wayland_client::delegate_noop!(WaylandApp: ignore OrgKdeKwinBlurManager);
 wayland_client::delegate_noop!(WaylandApp: ignore OrgKdeKwinBlur);
+wayland_client::delegate_noop!(WaylandApp: ignore XdgToplevelIconManagerV1);
+wayland_client::delegate_noop!(WaylandApp: ignore XdgToplevelIconV1);
+
+struct AppToplevelIcon {
+  icon: XdgToplevelIconV1,
+  _pool: Option<SlotPool>,
+  _buffers: Vec<ShmBuffer>,
+}
+
+impl Drop for AppToplevelIcon {
+  fn drop(&mut self) {
+    self.icon.destroy();
+  }
+}
+
+fn create_app_toplevel_icon(
+  manager: &XdgToplevelIconManagerV1,
+  shm: Option<&Shm>,
+  qh: &QueueHandle<WaylandApp>,
+) -> AppToplevelIcon {
+  let icon = manager.create_icon(qh, ());
+  icon.set_name(APP_ID.to_string());
+
+  let mut pool_opt = None;
+  let mut buffers = Vec::new();
+  if let Some(shm) = shm {
+    // 64x64 (scale 1) + 128x128 (scale 2) ARGB8888 = 16 KiB + 64 KiB = 80 KiB.
+    if let Ok(mut pool) = SlotPool::new((64 * 64 + 128 * 128) * 4, shm) {
+      for (dim, scale) in [(64_u32, 1_i32), (128_u32, 2_i32)] {
+        let stride = (dim * 4) as i32;
+        if let Ok((buffer, canvas)) =
+          pool.create_buffer(dim as i32, dim as i32, stride, wl_shm::Format::Argb8888)
+        {
+          let pixels = render_app_icon_argb8888_premul(dim);
+          if canvas.len() >= pixels.len() {
+            canvas[..pixels.len()].copy_from_slice(&pixels);
+            icon.add_buffer(buffer.wl_buffer(), scale);
+            buffers.push(buffer);
+          }
+        }
+      }
+      pool_opt = Some(pool);
+    }
+  }
+
+  AppToplevelIcon {
+    icon,
+    _pool: pool_opt,
+    _buffers: buffers,
+  }
+}
+
+fn apply_toplevel_icon(rt: &WaylandRuntime, window: &Window) {
+  if let Some(mgr) = rt.toplevel_icon_manager.as_ref().and_then(|m| m.get().ok())
+    && let Some(app_icon) = rt.app_toplevel_icon.as_ref()
+  {
+    mgr.set_icon(window.xdg_toplevel(), Some(&app_icon.icon));
+  }
+}
 smithay_client_toolkit::delegate_dispatch2!(WaylandApp);
 
 #[cfg(test)]

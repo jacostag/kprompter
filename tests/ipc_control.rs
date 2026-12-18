@@ -18,8 +18,8 @@ use kprompter::playback::PlaybackMode;
 use kprompter::ui::UiAction;
 
 #[test]
-fn shortcut_id_to_action_maps_all_eight_registered_ids_and_rejects_unknown() {
-  assert_eq!(SHORTCUT_SPECS.len(), 8);
+fn shortcut_id_to_action_maps_all_registered_ids_and_rejects_unknown() {
+  assert_eq!(SHORTCUT_SPECS.len(), 10);
 
   let expected = [
     ("toggle-play", UiAction::TogglePlayPause),
@@ -35,6 +35,8 @@ fn shortcut_id_to_action_maps_all_eight_registered_ids_and_rejects_unknown() {
     ("toggle-click-through", UiAction::ToggleClickThrough),
     ("toggle-overlay", UiAction::ToggleOverlayVisible),
     ("toggle-webcam", UiAction::ToggleWebcam),
+    ("prev-heading", UiAction::JumpPrevHeading),
+    ("next-heading", UiAction::JumpNextHeading),
   ];
 
   for (id, action) in &expected {

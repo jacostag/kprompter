@@ -16,7 +16,7 @@ pub struct ShortcutSpec {
   pub preferred_trigger: &'static str,
 }
 
-/// The 8 global shortcuts registered by Kprompter with `org.freedesktop.portal.GlobalShortcuts`.
+/// The 10 global shortcuts registered by Kprompter with `org.freedesktop.portal.GlobalShortcuts`.
 pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
   ShortcutSpec {
     id: "toggle-play",
@@ -58,6 +58,16 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     description: "Toggle webcam feed overlay",
     preferred_trigger: "CTRL+ALT+W",
   },
+  ShortcutSpec {
+    id: "prev-heading",
+    description: "Jump to previous Markdown heading",
+    preferred_trigger: "CTRL+ALT+[",
+  },
+  ShortcutSpec {
+    id: "next-heading",
+    description: "Jump to next Markdown heading",
+    preferred_trigger: "CTRL+ALT+]",
+  },
 ];
 
 /// Translates a `GlobalShortcuts` portal shortcut ID into its corresponding [`UiAction`].
@@ -73,6 +83,8 @@ pub fn shortcut_id_to_action(id: &str) -> Option<UiAction> {
     "toggle-click-through" => Some(UiAction::ToggleClickThrough),
     "toggle-overlay" => Some(UiAction::ToggleOverlayVisible),
     "toggle-webcam" => Some(UiAction::ToggleWebcam),
+    "prev-heading" => Some(UiAction::JumpPrevHeading),
+    "next-heading" => Some(UiAction::JumpNextHeading),
     _ => None,
   }
 }
@@ -88,11 +100,27 @@ pub enum GlobalShortcutsEvent {
   ConfigureFailed(String),
 }
 
-/// Enriches raw XDG GlobalShortcuts portal errors with actionable guidance for unsandboxed runs.
+/// Enriches raw XDG GlobalShortcuts portal errors with actionable, desktop-aware guidance.
 pub fn format_shortcuts_portal_error(raw: &str) -> String {
-  if raw.to_ascii_lowercase().contains("app id") {
+  let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+  format_shortcuts_portal_error_for_desktop(raw, &desktop)
+}
+
+/// Pure helper formatting XDG GlobalShortcuts portal errors for a given `XDG_CURRENT_DESKTOP` value.
+pub fn format_shortcuts_portal_error_for_desktop(raw: &str, current_desktop: &str) -> String {
+  let lower = raw.to_ascii_lowercase();
+  let desktop_upper = current_desktop.to_ascii_uppercase();
+  if lower.contains("no such interface") && lower.contains("globalshortcuts") {
+    if desktop_upper.contains("KDE") || desktop_upper.contains("PLASMA") {
+      "KDE GlobalShortcuts portal backend is not running. Run `systemctl --user restart plasma-xdg-desktop-portal-kde xdg-desktop-portal` and restart Kprompter, or bind `kprompter ctl` commands in System Settings.".to_string()
+    } else if desktop_upper.contains("HYPRLAND") {
+      "GlobalShortcuts portal is not exposed. Ensure `xdg-desktop-portal-hyprland` is running, or bind `kprompter ctl` commands in hyprland.conf.".to_string()
+    } else {
+      "This desktop session does not expose org.freedesktop.portal.GlobalShortcuts. Use `kprompter ctl` commands or compositor keybindings below.".to_string()
+    }
+  } else if lower.contains("app id") {
     format!(
-      "{raw} — install assets/org.kprompter.Kprompter.desktop into ~/.local/share/applications/ or bind `kprompter ctl` shortcuts in Plasma System Settings"
+      "{raw} — install org.kprompter.Kprompter.desktop into ~/.local/share/applications/ or bind `kprompter ctl` shortcuts in System Settings."
     )
   } else {
     raw.to_string()

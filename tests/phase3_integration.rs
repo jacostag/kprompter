@@ -504,3 +504,127 @@ fn phase3_setup_hud_and_tray_render_expected_controls_and_constraints() {
   });
   assert!(tray_on.webcam_checked);
 }
+
+#[test]
+fn ctrl_q_exits_and_heading_jump_shortcuts_navigate_headings() {
+  use smithay_client_toolkit::seat::keyboard::Keysym;
+
+  let mut app = WaylandApp::new_headless(AppConfig::default());
+  let md = "# First\n\nIntro words.\n\n## Second\n\nMiddle section.\n\n### Third\n\nClosing words.";
+  app.load_script_text(md.to_string(), None);
+
+  let h1 = app.script_document().heading_token_index(1).unwrap();
+  let h2 = app.script_document().heading_token_index(2).unwrap();
+  let h3 = app.script_document().heading_token_index(3).unwrap();
+
+  // Direct jump with number keys `1`..`9` and relative jump with `[` / `]`.
+  app.handle_key_shortcut(Keysym::_2);
+  assert_eq!(app.playback().current_token_idx(), h2);
+
+  app.handle_key_shortcut(Keysym::bracketright);
+  assert_eq!(app.playback().current_token_idx(), h3);
+
+  app.handle_key_shortcut(Keysym::bracketleft);
+  assert_eq!(app.playback().current_token_idx(), h2);
+
+  app.handle_key_shortcut(Keysym::_1);
+  assert_eq!(app.playback().current_token_idx(), h1);
+
+  // `q` without Ctrl does not exit; `Ctrl+Q` always exits immediately.
+  assert!(!app.handle_key_press_with_modifiers(Keysym::q, false));
+  assert!(!app.should_exit());
+  assert!(app.handle_key_press_with_modifiers(Keysym::q, true));
+  assert!(app.should_exit());
+}
+
+#[test]
+fn markdown_style_colors_precedence_and_portal_error_and_window_icon() {
+  use kprompter::ipc::global_shortcuts::format_shortcuts_portal_error_for_desktop;
+  use kprompter::render::overlay::{resolve_span_color, theme_palette_for_config};
+  use kprompter::script::StyleFlags;
+  use kprompter::tray::render_app_icon_argb8888_premul;
+
+  let cfg = AppConfig {
+    text_color: Some([0xEE, 0xEE, 0xEE]),
+    heading_color: Some([0xFF, 0x11, 0x22]),
+    subheading_color: Some([0x22, 0xCC, 0x88]),
+    bold_color: Some([0xFF, 0xAA, 0x00]),
+    italic_color: Some([0x66, 0xCC, 0xFF]),
+    bold_italic_color: Some([0xCC, 0x66, 0xFF]),
+    ..Default::default()
+  };
+
+  let palette = theme_palette_for_config(&cfg);
+  // Precedence: Cue > Heading (H1) / Subheading (H2-H6) > Bold-Italic > Bold / Italic > Body.
+  let cue = StyleFlags {
+    bold: true,
+    italic: true,
+    is_cue: true,
+    is_heading: false,
+  };
+  assert_eq!(resolve_span_color(cue, None, &palette), palette.cue_rgba);
+
+  let bold_heading = StyleFlags {
+    bold: true,
+    italic: true,
+    is_cue: false,
+    is_heading: true,
+  };
+  assert_eq!(
+    resolve_span_color(bold_heading, Some(1), &palette),
+    [0xFF, 0x11, 0x22, 0xFF]
+  );
+  assert_eq!(
+    resolve_span_color(bold_heading, Some(2), &palette),
+    [0x22, 0xCC, 0x88, 0xFF]
+  );
+
+  let body_bi = StyleFlags {
+    bold: true,
+    italic: true,
+    is_cue: false,
+    is_heading: false,
+  };
+  let body_b = StyleFlags {
+    bold: true,
+    italic: false,
+    is_cue: false,
+    is_heading: false,
+  };
+  let body_i = StyleFlags {
+    bold: false,
+    italic: true,
+    is_cue: false,
+    is_heading: false,
+  };
+  assert_eq!(
+    resolve_span_color(body_bi, None, &palette),
+    [0xCC, 0x66, 0xFF, 0xFF]
+  );
+  assert_eq!(
+    resolve_span_color(body_b, None, &palette),
+    [0xFF, 0xAA, 0x00, 0xFF]
+  );
+  assert_eq!(
+    resolve_span_color(body_i, None, &palette),
+    [0x66, 0xCC, 0xFF, 0xFF]
+  );
+  assert_eq!(
+    resolve_span_color(StyleFlags::default(), None, &palette),
+    [0xEE, 0xEE, 0xEE, 0xFF]
+  );
+
+  // Desktop-aware portal error formatting.
+  let raw = r#"ZBus Error: org.freedesktop.DBus.Error.InvalidArgs: No such interface "org.freedesktop.portal.GlobalShortcuts""#;
+  let kde_msg = format_shortcuts_portal_error_for_desktop(raw, "KDE");
+  assert!(kde_msg.contains("plasma-xdg-desktop-portal-kde"));
+  assert!(!kde_msg.contains("ZBus Error"));
+
+  let hypr_msg = format_shortcuts_portal_error_for_desktop(raw, "Hyprland");
+  assert!(hypr_msg.contains("xdg-desktop-portal-hyprland"));
+
+  // Premultiplied ARGB8888 window icon buffer has expected byte length and non-zero pixels.
+  let icon_buf = render_app_icon_argb8888_premul(64);
+  assert_eq!(icon_buf.len(), 64 * 64 * 4);
+  assert!(icon_buf.iter().any(|&b| b != 0));
+}

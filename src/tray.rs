@@ -343,6 +343,31 @@ pub(crate) fn build_tray_icon_pixmaps() -> Vec<ksni::Icon> {
   TRAY_ICONS.clone()
 }
 
+/// Renders the Prompter Glass app icon as premultiplied `wl_shm::Format::Argb8888` pixels
+/// (native-endian `0xAARRGGBB`) for Wayland `xdg_toplevel_icon_v1` window icons.
+pub fn render_app_icon_argb8888_premul(size: u32) -> Vec<u8> {
+  let dim = size.max(1) as usize;
+  let mut data = Vec::with_capacity(dim * dim * 4);
+  let inv = 1.0 / (dim as f32);
+  let aa = inv;
+
+  for py in 0..dim {
+    let ny = (py as f32 + 0.5) * inv;
+    for px in 0..dim {
+      let nx = (px as f32 + 0.5) * inv;
+      let (a, r, g, b) = sample_tray_icon_pixel(nx, ny, aa);
+      let af = f32::from(a) / 255.0;
+      let r_pm = (f32::from(r) * af).round().clamp(0.0, 255.0) as u32;
+      let g_pm = (f32::from(g) * af).round().clamp(0.0, 255.0) as u32;
+      let b_pm = (f32::from(b) * af).round().clamp(0.0, 255.0) as u32;
+      let pixel = (u32::from(a) << 24) | (r_pm << 16) | (g_pm << 8) | b_pm;
+      data.extend_from_slice(&pixel.to_ne_bytes());
+    }
+  }
+
+  data
+}
+
 fn render_tray_icon_pixmap(size: i32) -> ksni::Icon {
   let dim = size.max(1) as usize;
   let mut data = Vec::with_capacity(dim * dim * 4);

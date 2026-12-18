@@ -27,8 +27,16 @@ pub struct ThemePalette {
   pub bg_rgba: [f32; 4],
   /// Body text color in straight `[r, g, b, a]` bytes.
   pub text_rgba: [u8; 4],
-  /// Heading accent color in straight `[r, g, b, a]` bytes.
+  /// Primary heading (`H1`) color in straight `[r, g, b, a]` bytes.
   pub heading_rgba: [u8; 4],
+  /// Subheading (`H2`–`H6`) color in straight `[r, g, b, a]` bytes.
+  pub subheading_rgba: [u8; 4],
+  /// Body bold (`**text**`) color in straight `[r, g, b, a]` bytes.
+  pub bold_rgba: [u8; 4],
+  /// Body italic (`*text*`) color in straight `[r, g, b, a]` bytes.
+  pub italic_rgba: [u8; 4],
+  /// Body bold-italic (`***text***`) color in straight `[r, g, b, a]` bytes.
+  pub bold_italic_rgba: [u8; 4],
   /// Stage cue (`[...]`, cue blockquotes) color in straight `[r, g, b, a]` bytes.
   pub cue_rgba: [u8; 4],
   /// Muted UI text (progress/ETA, empty prompt, rules) in straight `[r, g, b, a]` bytes.
@@ -51,7 +59,33 @@ pub fn theme_palette_with_text_color(
 ) -> ThemePalette {
   let mut palette = theme_palette(preset, opacity);
   if let Some([r, g, b]) = text_color {
-    palette.text_rgba = [r, g, b, 0xFF];
+    let rgba = [r, g, b, 0xFF];
+    palette.text_rgba = rgba;
+    palette.bold_rgba = rgba;
+    palette.italic_rgba = rgba;
+    palette.bold_italic_rgba = rgba;
+  }
+  palette
+}
+
+/// Computes the full text and Markdown style palette from [`AppConfig`].
+pub fn theme_palette_for_config(cfg: &AppConfig) -> ThemePalette {
+  let mut palette =
+    theme_palette_with_text_color(cfg.theme, cfg.background_opacity, cfg.text_color);
+  if let Some([r, g, b]) = cfg.heading_color {
+    palette.heading_rgba = [r, g, b, 0xFF];
+  }
+  if let Some([r, g, b]) = cfg.subheading_color {
+    palette.subheading_rgba = [r, g, b, 0xFF];
+  }
+  if let Some([r, g, b]) = cfg.bold_color {
+    palette.bold_rgba = [r, g, b, 0xFF];
+  }
+  if let Some([r, g, b]) = cfg.italic_color {
+    palette.italic_rgba = [r, g, b, 0xFF];
+  }
+  if let Some([r, g, b]) = cfg.bold_italic_color {
+    palette.bold_italic_rgba = [r, g, b, 0xFF];
   }
   palette
 }
@@ -69,6 +103,10 @@ pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
       bg_rgba: premul([0.0, 0.0, 0.0], alpha),
       text_rgba: [0xF5, 0xF5, 0xF5, 0xFF],
       heading_rgba: [0xFF, 0xD1, 0x66, 0xFF],
+      subheading_rgba: [0xFF, 0xD1, 0x66, 0xFF],
+      bold_rgba: [0xF5, 0xF5, 0xF5, 0xFF],
+      italic_rgba: [0xF5, 0xF5, 0xF5, 0xFF],
+      bold_italic_rgba: [0xF5, 0xF5, 0xF5, 0xFF],
       cue_rgba: [0x7D, 0xD3, 0xFC, 0xEE],
       muted_rgba: [0xB8, 0xC0, 0xCC, 0xD8],
       countdown_rgba: [0xEF, 0x44, 0x44, 0xFF],
@@ -80,6 +118,10 @@ pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
       bg_rgba: premul([0.9725, 0.9804, 0.9882], alpha),
       text_rgba: [0x11, 0x18, 0x27, 0xFF],
       heading_rgba: [0xB4, 0x53, 0x09, 0xFF],
+      subheading_rgba: [0xB4, 0x53, 0x09, 0xFF],
+      bold_rgba: [0x11, 0x18, 0x27, 0xFF],
+      italic_rgba: [0x11, 0x18, 0x27, 0xFF],
+      bold_italic_rgba: [0x11, 0x18, 0x27, 0xFF],
       cue_rgba: [0x03, 0x69, 0xA1, 0xFF],
       muted_rgba: [0x4B, 0x55, 0x63, 0xE0],
       countdown_rgba: [0xDC, 0x26, 0x26, 0xFF],
@@ -91,6 +133,10 @@ pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
       bg_rgba: premul([0.0, 0.6941, 0.2510], alpha),
       text_rgba: [0xFF, 0xFF, 0xFF, 0xFF],
       heading_rgba: [0xFF, 0xD1, 0x66, 0xFF],
+      subheading_rgba: [0xFF, 0xD1, 0x66, 0xFF],
+      bold_rgba: [0xFF, 0xFF, 0xFF, 0xFF],
+      italic_rgba: [0xFF, 0xFF, 0xFF, 0xFF],
+      bold_italic_rgba: [0xFF, 0xFF, 0xFF, 0xFF],
       cue_rgba: [0xBA, 0xE6, 0xFD, 0xFF],
       muted_rgba: [0xF1, 0xF5, 0xF9, 0xE6],
       countdown_rgba: [0xEF, 0x44, 0x44, 0xFF],
@@ -102,6 +148,10 @@ pub fn theme_palette(preset: ThemePreset, opacity: f32) -> ThemePalette {
       bg_rgba: premul([0.0, 0.2784, 0.7333], alpha),
       text_rgba: [0xFF, 0xFF, 0xFF, 0xFF],
       heading_rgba: [0xFF, 0xD1, 0x66, 0xFF],
+      subheading_rgba: [0xFF, 0xD1, 0x66, 0xFF],
+      bold_rgba: [0xFF, 0xFF, 0xFF, 0xFF],
+      italic_rgba: [0xFF, 0xFF, 0xFF, 0xFF],
+      bold_italic_rgba: [0xFF, 0xFF, 0xFF, 0xFF],
       cue_rgba: [0x99, 0xF6, 0xE4, 0xFF],
       muted_rgba: [0xE2, 0xE8, 0xF0, 0xE6],
       countdown_rgba: [0xEF, 0x44, 0x44, 0xFF],
@@ -263,7 +313,7 @@ fn shape_document_into_buffer(
     return 0.0;
   }
 
-  let palette = theme_palette_with_text_color(cfg.theme, cfg.background_opacity, cfg.text_color);
+  let palette = theme_palette_for_config(cfg);
   let mut rich_spans: Vec<(String, Attrs<'_>)> = Vec::new();
 
   // Leading spacer keeps line 0 clear of the top 10% fade zone at scroll_y = 0.0
@@ -295,13 +345,19 @@ fn shape_document_into_buffer(
         let h_size = (base_size * heading_scale(level)).max(10.0);
         let h_metrics = Metrics::new(h_size, h_size * line_height_mult);
         for span in &block.spans {
-          let attrs = build_span_attrs(&default_attrs, span.style, &palette, Some(h_metrics));
+          let attrs = build_span_attrs(
+            &default_attrs,
+            span.style,
+            Some(level),
+            &palette,
+            Some(h_metrics),
+          );
           push_token_split_spans(&mut rich_spans, &span.text, &span.token_range, doc, &attrs);
         }
       }
       BlockKind::Paragraph => {
         for span in &block.spans {
-          let attrs = build_span_attrs(&default_attrs, span.style, &palette, None);
+          let attrs = build_span_attrs(&default_attrs, span.style, None, &palette, None);
           push_token_split_spans(&mut rich_spans, &span.text, &span.token_range, doc, &attrs);
         }
       }
@@ -319,7 +375,7 @@ fn shape_document_into_buffer(
             .weight(Weight::BOLD),
         ));
         for span in &block.spans {
-          let attrs = build_span_attrs(&default_attrs, span.style, &palette, None);
+          let attrs = build_span_attrs(&default_attrs, span.style, None, &palette, None);
           push_token_split_spans(&mut rich_spans, &span.text, &span.token_range, doc, &attrs);
         }
       }
@@ -337,7 +393,7 @@ fn shape_document_into_buffer(
             .weight(Weight::BOLD),
         ));
         for span in &block.spans {
-          let attrs = build_span_attrs(&default_attrs, span.style, &palette, None);
+          let attrs = build_span_attrs(&default_attrs, span.style, None, &palette, None);
           push_token_split_spans(&mut rich_spans, &span.text, &span.token_range, doc, &attrs);
         }
       }
@@ -399,19 +455,42 @@ fn shape_document_into_buffer(
   content_height
 }
 
+/// Resolves the straight RGBA color for a Markdown span following Kprompter's precedence:
+/// Cues -> Heading (H1) / Subheading (H2-H6) -> Body inline styles (Bold-Italic > Bold / Italic) -> Body text.
+pub fn resolve_span_color(
+  style: StyleFlags,
+  heading_level: Option<u8>,
+  palette: &ThemePalette,
+) -> [u8; 4] {
+  if style.is_cue {
+    palette.cue_rgba
+  } else if let Some(level) = heading_level {
+    if level <= 1 {
+      palette.heading_rgba
+    } else {
+      palette.subheading_rgba
+    }
+  } else if style.is_heading {
+    palette.heading_rgba
+  } else if style.bold && style.italic {
+    palette.bold_italic_rgba
+  } else if style.bold {
+    palette.bold_rgba
+  } else if style.italic {
+    palette.italic_rgba
+  } else {
+    palette.text_rgba
+  }
+}
+
 fn build_span_attrs<'a>(
   base: &Attrs<'a>,
   style: StyleFlags,
+  heading_level: Option<u8>,
   palette: &ThemePalette,
   metrics_opt: Option<Metrics>,
 ) -> Attrs<'a> {
-  let color = if style.is_cue {
-    palette.cue_rgba
-  } else if style.is_heading {
-    palette.heading_rgba
-  } else {
-    palette.text_rgba
-  };
+  let color = resolve_span_color(style, heading_level, palette);
 
   let mut attrs = base.clone().color(to_glyphon_color(color));
   if style.bold || style.is_heading {

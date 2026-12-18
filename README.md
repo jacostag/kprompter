@@ -147,10 +147,13 @@ kprompter models download zipformer-en-int8
 | `Left` / `Right` | Rewind / Forward 3 lines |
 | `PageUp` / `PageDown` | Rewind / Forward 6 lines |
 | `Up` / `Down` | Adjust manual speed (±10 WPM) |
+| `[` / `]` | Jump to Previous / Next Markdown heading |
+| `1`–`9` | Jump directly to Markdown heading 1–9 |
 | `R` / `Home` | Restart from top with countdown |
 | `C` | Toggle Click-Through mode |
 | `S` | Open Settings |
 | `Esc` | Hide overlay |
+| `Ctrl+Q` | Quit Kprompter |
 | **Tray Left-Click** | Show / Hide overlay |
 | **Tray Middle-Click** | Open Settings |
 
@@ -162,6 +165,8 @@ Bind any of these in **KDE System Settings → Keyboard → Shortcuts**, Stream 
 kprompter ctl toggle-play
 kprompter ctl reset
 kprompter ctl speed +10
+kprompter ctl prev-heading
+kprompter ctl next-heading
 kprompter ctl jump-heading 2
 kprompter ctl webcam detached
 kprompter ctl load /path/to/script.md
@@ -172,4 +177,4 @@ kprompter ctl status
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+GPL-3.0-or-later — see [LICENSE](LICENSE).

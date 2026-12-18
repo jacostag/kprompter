@@ -265,7 +265,7 @@ jobs:
           Version:        ${VERSION}
           Release:        1%{?dist}
           Summary:        Native Wayland voice-synced teleprompter overlay
-          License:        MIT
+          License:        GPL-3.0-or-later
           URL:            https://github.com/jacostag/kprompter
           Requires:       pipewire-libs, libxkbcommon, libwayland-client, vulkan-loader
 
@@ -341,7 +341,7 @@ jobs:
           pkgdesc="Native Wayland voice-synced teleprompter overlay (prebuilt release binary)"
           arch=('x86_64')
           url="https://github.com/jacostag/kprompter"
-          license=('MIT')
+          license=('GPL-3.0-or-later')
           depends=('pipewire' 'libxkbcommon' 'wayland' 'vulkan-icd-loader')
           provides=('kprompter')
           conflicts=('kprompter')
@@ -424,7 +424,7 @@ jobs:
           pkgdesc="Native Wayland voice-synced teleprompter overlay"
           arch=('x86_64')
           url="https://github.com/jacostag/kprompter"
-          license=('MIT')
+          license=('GPL-3.0-or-later')
           depends=('pipewire' 'libxkbcommon' 'wayland' 'vulkan-icd-loader')
           makedepends=('rust' 'clang' 'cmake' 'pkgconf')
           options=('!lto' '!debug' 'strip')
@@ -543,3 +543,12 @@ jobs:
               --notes-file /tmp/release-notes.md \
               --latest
           fi
+
+          if gh api "repos/${GH_REPO}/git/ref/tags/latest" >/dev/null 2>&1; then
+            gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/latest" \
+              -f sha="${GITHUB_SHA}" -F force=true >/dev/null
+          else
+            gh api --method POST "repos/${GH_REPO}/git/refs" \
+              -f ref="refs/tags/latest" -f sha="${GITHUB_SHA}" >/dev/null
+          fi
+          echo "Updated lightweight git tag 'latest' -> ${GITHUB_SHA}"

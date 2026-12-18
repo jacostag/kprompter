@@ -54,6 +54,10 @@ pub enum CtlSubcommand {
   },
   /// Jump to a 1-based Markdown heading index
   JumpHeading { index: usize },
+  /// Jump to the next Markdown heading
+  NextHeading,
+  /// Jump to the previous Markdown heading
+  PrevHeading,
   /// Load a Markdown script file into the running instance
   Load { path: PathBuf },
   /// Print the current runtime status as JSON or key/value summary

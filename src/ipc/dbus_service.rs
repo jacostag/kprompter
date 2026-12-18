@@ -137,6 +137,16 @@ impl ControlInterface {
     self.dispatch(action)
   }
 
+  /// Jumps scroll position to the next Markdown heading.
+  pub fn next_heading(&self) -> zbus::fdo::Result<()> {
+    self.dispatch(UiAction::JumpNextHeading)
+  }
+
+  /// Jumps scroll position to the previous Markdown heading.
+  pub fn prev_heading(&self) -> zbus::fdo::Result<()> {
+    self.dispatch(UiAction::JumpPrevHeading)
+  }
+
   /// Loads a Markdown script file from disk into the running instance.
   pub fn load_script(&self, path: &str) -> zbus::fdo::Result<()> {
     let action = translate_load_script(path).map_err(ipc_error_to_fdo)?;
@@ -167,6 +177,8 @@ trait Control {
   async fn set_webcam_mode(&self, mode: &str) -> zbus::Result<()>;
   async fn adjust_wpm(&self, delta: i16) -> zbus::Result<()>;
   async fn jump_heading(&self, index: u32) -> zbus::Result<()>;
+  async fn next_heading(&self) -> zbus::Result<()>;
+  async fn prev_heading(&self) -> zbus::Result<()>;
   async fn load_script(&self, path: &str) -> zbus::Result<()>;
   async fn status(&self) -> zbus::Result<String>;
 }
@@ -289,6 +301,14 @@ pub fn run_ctl_command_with_service(
         proxy.jump_heading(index).await.map_err(map_zbus_error)?;
         Ok(format!("Jumped to heading {index}"))
       }
+      PreparedCtlCommand::NextHeading => {
+        proxy.next_heading().await.map_err(map_zbus_error)?;
+        Ok("Jumped to next heading".to_string())
+      }
+      PreparedCtlCommand::PrevHeading => {
+        proxy.prev_heading().await.map_err(map_zbus_error)?;
+        Ok("Jumped to previous heading".to_string())
+      }
       PreparedCtlCommand::Load(path) => {
         proxy.load_script(&path).await.map_err(map_zbus_error)?;
         Ok(format!("Loaded script {path}"))
@@ -312,6 +332,8 @@ enum PreparedCtlCommand {
   Webcam(WebcamMode),
   Speed(i16),
   JumpHeading(u32),
+  NextHeading,
+  PrevHeading,
   Load(String),
   Status,
 }
@@ -338,6 +360,8 @@ fn prepare_ctl_command(cmd: CtlSubcommand) -> Result<PreparedCtlCommand, IpcErro
       })?;
       PreparedCtlCommand::JumpHeading(index_u32)
     }
+    CtlSubcommand::NextHeading => PreparedCtlCommand::NextHeading,
+    CtlSubcommand::PrevHeading => PreparedCtlCommand::PrevHeading,
     CtlSubcommand::Load { path } => {
       if path.to_string_lossy().trim().is_empty() {
         return Err(IpcError::InvalidArgument(

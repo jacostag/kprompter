@@ -51,6 +51,25 @@ impl ScriptDocument {
       .get(zero_based)
       .map(|(token_idx, _)| *token_idx)
   }
+
+  /// Returns the starting token index of the next Markdown heading strictly after `current_token_idx`.
+  pub fn next_heading_token_index(&self, current_token_idx: usize) -> Option<usize> {
+    self
+      .headings()
+      .into_iter()
+      .find(|(token_idx, _)| *token_idx > current_token_idx)
+      .map(|(token_idx, _)| token_idx)
+  }
+
+  /// Returns the starting token index of the previous Markdown heading strictly before `current_token_idx`.
+  pub fn prev_heading_token_index(&self, current_token_idx: usize) -> Option<usize> {
+    self
+      .headings()
+      .into_iter()
+      .rev()
+      .find(|(token_idx, _)| *token_idx < current_token_idx)
+      .map(|(token_idx, _)| token_idx)
+  }
 }
 
 /// Structural Markdown block containing styled inline spans.

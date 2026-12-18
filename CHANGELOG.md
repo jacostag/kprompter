@@ -2,6 +2,15 @@
 
 All notable user-facing changes to Kprompter are documented in this file.
 
+## [v0.1.1] - 2026-12-18
+
+- **Custom Markdown & Heading Colors:** Configure separate colors for Headings (`H1`), Subheadings (`H2`–`H6`), Bold, Italic, and Bold-Italic text in Settings → Appearance.
+- **Heading Jump Shortcuts:** Press `[` / `]` to jump to the previous/next Markdown heading and `1`–`9` to jump directly to headings 1–9 in the overlay. Added `CTRL+ALT+[` and `CTRL+ALT+]` global shortcuts plus `kprompter ctl prev-heading` and `kprompter ctl next-heading`.
+- **Quick Quit (`Ctrl+Q`):** Press `Ctrl+Q` from any Kprompter window (Overlay, Settings, or Detached Camera) to exit the application immediately.
+- **Wayland Window App Icon:** Kprompter windows now attach the app icon directly via Wayland `xdg_toplevel_icon_v1` so it displays reliably in taskbars, docks, and Alt-Tab switchers.
+- **Clearer GlobalShortcuts Guidance:** Replaced raw D-Bus portal errors in Settings with plain-English, desktop-specific tips and one-click copyable KDE, Hyprland, and Sway keybind snippets.
+- **License & Release Tagging:** Switched license to `GPL-3.0-or-later` and added an automatic `latest` git tag pointing to the newest release.
+
 ## [v0.1.0] - 2026-12-16
 
 - **Native Wayland Teleprompter Overlay:** Always-on-top translucent overlay anchored right below your webcam (`wlr-layer-shell` with floating window fallback), with KWin frosted glass blur, custom text colors, themes, mirror modes for beam-splitter rigs, and click-through mode.

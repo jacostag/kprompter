@@ -1,9 +1,9 @@
 [package]
 name = "kprompter"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Native Wayland voice-synced teleprompter overlay for podcasts and video"
-license = "MIT"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/jacostag/kprompter"
 
 [dependencies]

@@ -869,6 +869,66 @@ fn draw_appearance_section(
         }
       });
 
+      let base_palette = theme_palette(state.draft_config.theme, 1.0);
+      let body_fallback = state.draft_config.text_color.unwrap_or([
+        base_palette.text_rgba[0],
+        base_palette.text_rgba[1],
+        base_palette.text_rgba[2],
+      ]);
+      let heading_fallback = [
+        base_palette.heading_rgba[0],
+        base_palette.heading_rgba[1],
+        base_palette.heading_rgba[2],
+      ];
+
+      egui::Grid::new("markdown_style_colors_grid")
+        .num_columns(3)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+          type StyleColorRow<'a> = (&'static str, &'a mut Option<[u8; 3]>, [u8; 3]);
+          let rows: [StyleColorRow<'_>; 5] = [
+            (
+              "Heading (H1)",
+              &mut state.draft_config.heading_color,
+              heading_fallback,
+            ),
+            (
+              "Subheading (H2–H6)",
+              &mut state.draft_config.subheading_color,
+              heading_fallback,
+            ),
+            (
+              "Bold (**text**)",
+              &mut state.draft_config.bold_color,
+              body_fallback,
+            ),
+            (
+              "Italic (*text*)",
+              &mut state.draft_config.italic_color,
+              body_fallback,
+            ),
+            (
+              "Bold-Italic (***text***)",
+              &mut state.draft_config.bold_italic_color,
+              body_fallback,
+            ),
+          ];
+          for (label, color_opt, fallback) in rows {
+            ui.label(label);
+            let mut rgb = color_opt.unwrap_or(fallback);
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+              *color_opt = Some(rgb);
+            }
+            if ui
+              .add_enabled(color_opt.is_some(), egui::Button::new("Default"))
+              .clicked()
+            {
+              *color_opt = None;
+            }
+            ui.end_row();
+          }
+        });
+
       ui.horizontal(|ui| {
         ui.label("Font Family:");
         ui.text_edit_singleline(&mut state.draft_config.font.family);
@@ -1538,6 +1598,8 @@ fn draw_shortcuts_ipc_section(
             ("kprompter ctl reset", "Restart script with countdown"),
             ("kprompter ctl speed +10", "Increase speed by 10 WPM"),
             ("kprompter ctl speed -10", "Decrease speed by 10 WPM"),
+            ("kprompter ctl prev-heading", "Jump to previous Markdown heading"),
+            ("kprompter ctl next-heading", "Jump to next Markdown heading"),
             ("kprompter ctl jump-heading 1", "Jump to 1st Markdown heading"),
             ("kprompter ctl toggle-webcam", "Toggle camera On / Off"),
             (
@@ -1571,6 +1633,41 @@ fn draw_shortcuts_ipc_section(
               }
             });
         });
+
+        ui.add_space(12.0);
+        kirigami_form_card(ui, "In-App Shortcuts & Compositor Snippets", |ui| {
+          ui.label(
+            egui::RichText::new(
+              "In-App: Space (play/pause) • ↑/↓ (speed) • ←/→ (scroll) • [ / ] (prev/next heading) • 1–9 (heading 1–9) • R (reset) • C (click-through) • S (settings) • Ctrl+Q (quit)",
+            )
+            .size(11.5)
+            .color(BREEZE_SUBTEXT),
+          );
+          ui.add_space(6.0);
+          let snippets = [
+            (
+              "KDE Portal Fix",
+              "systemctl --user restart plasma-xdg-desktop-portal-kde xdg-desktop-portal",
+            ),
+            (
+              "Hyprland",
+              "bind = CTRL ALT, SPACE, exec, kprompter ctl toggle-play\nbind = CTRL ALT, bracketleft, exec, kprompter ctl prev-heading\nbind = CTRL ALT, bracketright, exec, kprompter ctl next-heading",
+            ),
+            (
+              "Sway",
+              "bindsym Ctrl+Mod1+space exec kprompter ctl toggle-play\nbindsym Ctrl+Mod1+bracketleft exec kprompter ctl prev-heading\nbindsym Ctrl+Mod1+bracketright exec kprompter ctl next-heading",
+            ),
+          ];
+          ui.horizontal_wrapped(|ui| {
+            for (label, snippet) in snippets {
+              if ui.button(format!("Copy {label} Snippet")).clicked() {
+                ui.ctx().copy_text(snippet.to_string());
+                state.status_message = Some(format!("Copied {label} snippet to clipboard"));
+                state.status_message_expires_at = Some(Instant::now() + STATUS_BANNER_TIMEOUT);
+              }
+            }
+          });
+        });
       });
   });
 }
@@ -1583,6 +1680,11 @@ pub(crate) fn config_meaningfully_changed(a: &AppConfig, b: &AppConfig) -> bool 
     || a.geometry != b.geometry
     || a.theme != b.theme
     || a.text_color != b.text_color
+    || a.heading_color != b.heading_color
+    || a.subheading_color != b.subheading_color
+    || a.bold_color != b.bold_color
+    || a.italic_color != b.italic_color
+    || a.bold_italic_color != b.bold_italic_color
     || (a.background_opacity - b.background_opacity).abs() > EPS
     || (a.reading_line_ratio - b.reading_line_ratio).abs() > EPS
     || a.frosted_blur != b.frosted_blur

@@ -40,6 +40,8 @@ pub enum UiAction {
   SetWebcamMode(WebcamMode),
   RefreshVideoDevices,
   JumpHeading(usize),
+  JumpNextHeading,
+  JumpPrevHeading,
   LoadScriptFile(PathBuf),
   ConfigureGlobalShortcuts,
 }
