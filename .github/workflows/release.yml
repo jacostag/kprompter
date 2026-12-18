@@ -3,7 +3,18 @@ name: Release Linux Packages
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   workflow_dispatch:
+    inputs:
+      rebuild_existing:
+        description: Rebuild and replace assets on an already-published version tag
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
   group: release-packages
@@ -205,6 +216,12 @@ jobs:
           mkdir -p out
           dpkg-deb --build --root-owner-group "${ROOT}" "out/kprompter_${VERSION}_amd64.deb"
 
+          sudo apt-get update
+          sudo apt-get install -y "./out/kprompter_${VERSION}_amd64.deb"
+          kprompter --version
+          ldd "$(command -v kprompter)" | tee /tmp/ldd.txt
+          ! grep -q "not found" /tmp/ldd.txt
+
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v7
         with:
@@ -239,8 +256,9 @@ jobs:
           ! echo "$FILE_OUT" | grep -q "not stripped"
           ! readelf -S "${SRC}/bin/kprompter" | grep -Eq '\.debug_|\.symtab'
 
-          mkdir -p /root/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-          cat > /root/rpmbuild/SPECS/kprompter.spec <<EOF
+          RPMBUILD="/tmp/rpmbuild"
+          mkdir -p "${RPMBUILD}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cat > "${RPMBUILD}/SPECS/kprompter.spec" <<EOF
           %global debug_package %{nil}
 
           Name:           kprompter
@@ -273,11 +291,16 @@ jobs:
           /usr/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png
           /usr/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png
           EOF
-          sed -i 's/^          //' /root/rpmbuild/SPECS/kprompter.spec
+          sed -i 's/^          //' "${RPMBUILD}/SPECS/kprompter.spec"
 
-          rpmbuild -bb /root/rpmbuild/SPECS/kprompter.spec
+          rpmbuild --define "_topdir ${RPMBUILD}" -bb "${RPMBUILD}/SPECS/kprompter.spec"
           mkdir -p out
-          cp /root/rpmbuild/RPMS/x86_64/kprompter-*.rpm out/
+          cp "${RPMBUILD}"/RPMS/x86_64/kprompter-*.rpm out/
+
+          dnf install -y out/kprompter-*.rpm
+          kprompter --version
+          ldd "$(command -v kprompter)" | tee /tmp/ldd.txt
+          ! grep -q "not found" /tmp/ldd.txt
 
       - name: Upload .rpm artifact
         uses: actions/upload-artifact@v7
@@ -349,6 +372,11 @@ jobs:
 
           mkdir -p out
           cp /tmp/arch-bin/kprompter-bin-*.pkg.tar.zst out/
+
+          pacman -U --noconfirm out/kprompter-bin-*.pkg.tar.zst
+          kprompter --version
+          ldd "$(command -v kprompter)" | tee /tmp/ldd.txt
+          ! grep -q "not found" /tmp/ldd.txt
 
       - name: Upload Arch -bin artifact
         uses: actions/upload-artifact@v7
@@ -430,6 +458,11 @@ jobs:
           mkdir -p out
           cp /tmp/arch-src/kprompter-*.pkg.tar.zst out/
 
+          pacman -U --noconfirm out/kprompter-*.pkg.tar.zst
+          kprompter --version
+          ldd "$(command -v kprompter)" | tee /tmp/ldd.txt
+          ! grep -q "not found" /tmp/ldd.txt
+
       - name: Upload Arch source artifact
         uses: actions/upload-artifact@v7
         with:
@@ -461,7 +494,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd release-packages
-          sha256sum * > /tmp/SHA256SUMS.txt
+          sha256sum -- * > /tmp/SHA256SUMS.txt
           mv /tmp/SHA256SUMS.txt SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -479,9 +512,16 @@ jobs:
           cat /tmp/release-notes.md
 
       - name: Publish single versioned Latest GitHub Release
+        env:
+          REBUILD_EXISTING: ${{ inputs.rebuild_existing || false }}
         run: |
           TAG="v${VERSION}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
+            IS_DRAFT="$(gh release view "${TAG}" --json isDraft --jq '.isDraft')"
+            if [ "${IS_DRAFT}" != "true" ] && [ "${REBUILD_EXISTING}" != "true" ]; then
+              echo "Release ${TAG} is already published. Bump Cargo.toml version or dispatch with rebuild_existing=true."
+              exit 0
+            fi
             EXISTING="$(gh release view "${TAG}" --json assets --jq '.assets[].name')"
             for asset in $EXISTING; do
               if [ ! -f "release-packages/${asset}" ]; then
