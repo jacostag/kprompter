@@ -214,8 +214,13 @@ impl SetupUiState {
   }
 }
 
-/// Applies KDE Plasma 6 Breeze Dark visual styling to `egui_ctx`.
+/// Applies KDE Plasma 6 Breeze Dark visual styling once per `egui_ctx`.
 fn apply_plasma_breeze_visuals(egui_ctx: &egui::Context) {
+  let flag_id = egui::Id::NULL.with("kprompter_breeze_visuals_applied");
+  let already_applied = egui_ctx.data(|d| d.get_temp::<bool>(flag_id).unwrap_or(false));
+  if already_applied {
+    return;
+  }
   let mut visuals = egui::Visuals::dark();
   visuals.panel_fill = BREEZE_WINDOW_BG;
   visuals.window_fill = BREEZE_WINDOW_BG;
@@ -261,6 +266,7 @@ fn apply_plasma_breeze_visuals(egui_ctx: &egui::Context) {
   visuals.widgets.open.corner_radius = corner;
 
   egui_ctx.set_visuals(visuals);
+  egui_ctx.data_mut(|d| d.insert_temp(flag_id, true));
 }
 
 /// Kirigami-inspired `FormCardPage` scroll container: centered column capped at 680px on wide

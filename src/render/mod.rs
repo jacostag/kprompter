@@ -124,6 +124,28 @@ impl WgpuContext {
       raw_window,
       phys_w,
       phys_h,
+      false,
+    )
+  }
+
+  /// Creates and configures an opaque interactive `wgpu` surface (Opaque alpha, Mailbox preferred,
+  /// `desired_maximum_frame_latency = 1`) for low-latency resizing of Settings and Camera windows.
+  pub fn create_opaque_surface(
+    &self,
+    raw_display: RawDisplayHandle,
+    raw_window: RawWindowHandle,
+    phys_w: u32,
+    phys_h: u32,
+  ) -> Result<ConfiguredSurface, RenderError> {
+    Self::create_surface_on(
+      &self.instance,
+      &self.adapter,
+      &self.device,
+      raw_display,
+      raw_window,
+      phys_w,
+      phys_h,
+      true,
     )
   }
 
@@ -178,6 +200,7 @@ impl WgpuContext {
             raw_window,
             phys_w,
             phys_h,
+            false,
           ) {
             Ok(configured) => {
               tracing::info!(
@@ -209,6 +232,7 @@ impl WgpuContext {
     }
   }
 
+  #[allow(clippy::too_many_arguments)]
   fn create_surface_on(
     instance: &wgpu::Instance,
     adapter: &wgpu::Adapter,
@@ -217,6 +241,7 @@ impl WgpuContext {
     raw_window: RawWindowHandle,
     phys_w: u32,
     phys_h: u32,
+    opaque_interactive: bool,
   ) -> Result<ConfiguredSurface, RenderError> {
     // SAFETY: Caller guarantees raw Wayland display and window handles outlive ConfiguredSurface.
     let surface = unsafe {
@@ -232,8 +257,19 @@ impl WgpuContext {
     }
 
     let format = select_surface_format(&caps.formats);
-    let alpha_mode = select_alpha_mode(&caps.alpha_modes);
-    let present_mode = select_present_mode(&caps.present_modes);
+    let (alpha_mode, present_mode, desired_maximum_frame_latency) = if opaque_interactive {
+      (
+        select_opaque_alpha_mode(&caps.alpha_modes),
+        select_interactive_present_mode(&caps.present_modes),
+        1,
+      )
+    } else {
+      (
+        select_alpha_mode(&caps.alpha_modes),
+        select_present_mode(&caps.present_modes),
+        2,
+      )
+    };
 
     let config = wgpu::SurfaceConfiguration {
       usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -242,7 +278,7 @@ impl WgpuContext {
       width: phys_w.max(1),
       height: phys_h.max(1),
       present_mode,
-      desired_maximum_frame_latency: 2,
+      desired_maximum_frame_latency,
       alpha_mode,
       view_formats: vec![],
     };
@@ -264,6 +300,9 @@ impl ConfiguredSurface {
   }
 
   /// Resizes and reconfigures the surface if `phys_w` or `phys_h` changed (ignoring zeros).
+  ///
+  /// Uses a direct non-blocking `surface.configure` on the already-validated adapter/surface to
+  /// avoid per-frame `push_error_scope`/`block_on` GPU sync stalls during interactive mouse resize.
   pub fn resize(&mut self, ctx: &WgpuContext, phys_w: u32, phys_h: u32) {
     if phys_w == 0 || phys_h == 0 {
       return;
@@ -273,16 +312,12 @@ impl ConfiguredSurface {
     }
     self.config.width = phys_w;
     self.config.height = phys_h;
-    if let Err(err) = configure_surface_checked(&ctx.device, &self.surface, &self.config) {
-      tracing::warn!("surface resize configure failed: {err}");
-    }
+    self.surface.configure(&ctx.device, &self.config);
   }
 
   /// Re-applies the stored surface configuration (e.g. after `Outdated` or `Suboptimal`).
   pub fn reconfigure(&self, ctx: &WgpuContext) {
-    if let Err(err) = configure_surface_checked(&ctx.device, &self.surface, &self.config) {
-      tracing::warn!("surface reconfigure failed: {err}");
-    }
+    self.surface.configure(&ctx.device, &self.config);
   }
 }
 
@@ -375,9 +410,34 @@ pub(crate) fn select_alpha_mode(modes: &[wgpu::CompositeAlphaMode]) -> wgpu::Com
   }
 }
 
+/// Explicitly prefers `Opaque` alpha compositing so KWin uses its opaque fast path for solid windows.
+pub(crate) fn select_opaque_alpha_mode(
+  modes: &[wgpu::CompositeAlphaMode],
+) -> wgpu::CompositeAlphaMode {
+  if modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+    wgpu::CompositeAlphaMode::Opaque
+  } else if modes.contains(&wgpu::CompositeAlphaMode::Inherit) {
+    wgpu::CompositeAlphaMode::Inherit
+  } else {
+    modes[0]
+  }
+}
+
 /// Explicitly selects `PresentMode::Fifo` for vsync-locked frame pacing.
 pub(crate) fn select_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
   if modes.contains(&wgpu::PresentMode::Fifo) {
+    wgpu::PresentMode::Fifo
+  } else {
+    modes[0]
+  }
+}
+
+/// Prefers non-blocking `PresentMode::Mailbox` for low-latency interactive window resizing,
+/// falling back cleanly to `PresentMode::Fifo`.
+pub(crate) fn select_interactive_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+  if modes.contains(&wgpu::PresentMode::Mailbox) {
+    wgpu::PresentMode::Mailbox
+  } else if modes.contains(&wgpu::PresentMode::Fifo) {
     wgpu::PresentMode::Fifo
   } else {
     modes[0]
@@ -451,6 +511,40 @@ mod tests {
       wgpu::PresentMode::Fifo,
     ];
     assert_eq!(select_present_mode(&presents), wgpu::PresentMode::Fifo);
+  }
+
+  #[test]
+  fn opaque_interactive_surface_selection_prefers_opaque_and_mailbox_with_fallbacks() {
+    let alphas = [
+      wgpu::CompositeAlphaMode::PreMultiplied,
+      wgpu::CompositeAlphaMode::Opaque,
+      wgpu::CompositeAlphaMode::Inherit,
+    ];
+    assert_eq!(
+      select_opaque_alpha_mode(&alphas),
+      wgpu::CompositeAlphaMode::Opaque
+    );
+    assert_eq!(
+      select_opaque_alpha_mode(&[
+        wgpu::CompositeAlphaMode::PreMultiplied,
+        wgpu::CompositeAlphaMode::Inherit,
+      ]),
+      wgpu::CompositeAlphaMode::Inherit
+    );
+
+    let presents = [
+      wgpu::PresentMode::Immediate,
+      wgpu::PresentMode::Fifo,
+      wgpu::PresentMode::Mailbox,
+    ];
+    assert_eq!(
+      select_interactive_present_mode(&presents),
+      wgpu::PresentMode::Mailbox
+    );
+    assert_eq!(
+      select_interactive_present_mode(&[wgpu::PresentMode::Immediate, wgpu::PresentMode::Fifo]),
+      wgpu::PresentMode::Fifo
+    );
   }
 
   #[test]

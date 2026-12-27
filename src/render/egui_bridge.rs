@@ -284,7 +284,59 @@ impl EguiSurfaceBridge {
     }
   }
 
+  /// Runs `ui_fn`, stages GPU uploads, and draws `egui` directly into `view` on `encoder`
+  /// in a single render pass with `clear_color`.
+  ///
+  /// When `settle_layout` is `true` (e.g. on a window resize frame) and `egui` requests an
+  /// immediate layout follow-up pass, runs one extra pass before tessellating so width-dependent
+  /// widgets settle in the same frame without 1-frame layout jitter.
+  #[allow(clippy::too_many_arguments)]
+  pub fn paint_with_clear(
+    &mut self,
+    ctx: &WgpuContext,
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    phys_size: (u32, u32),
+    ppp: f32,
+    clear_color: wgpu::Color,
+    settle_layout: bool,
+    mut ui_fn: impl FnMut(&egui::Context),
+  ) {
+    let mut prepared =
+      self.prepare_frame_inner(ctx, encoder, phys_size, ppp, settle_layout, &mut ui_fn);
+    let extra_cmds = prepared.take_extra_cmds();
+    if !extra_cmds.is_empty() {
+      ctx.queue.submit(extra_cmds);
+    }
+
+    {
+      let mut rpass = encoder
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+          label: Some("kprompter_egui_pass"),
+          color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+              load: wgpu::LoadOp::Clear(clear_color),
+              store: wgpu::StoreOp::Store,
+            },
+          })],
+          depth_stencil_attachment: None,
+          timestamp_writes: None,
+          occlusion_query_set: None,
+          multiview_mask: None,
+        })
+        .forget_lifetime();
+
+      self.render_prepared(&mut rpass, &prepared);
+    }
+
+    self.finish_prepared(prepared);
+  }
+
   /// Runs `ui_fn`, stages GPU uploads, and draws `egui` directly into `view` on `encoder`.
+  #[cfg(test)]
   pub fn paint(
     &mut self,
     ctx: &WgpuContext,
@@ -324,6 +376,105 @@ impl EguiSurfaceBridge {
     }
 
     self.finish_prepared(prepared);
+  }
+
+  fn prepare_frame_inner(
+    &mut self,
+    ctx: &WgpuContext,
+    encoder: &mut wgpu::CommandEncoder,
+    phys_size: (u32, u32),
+    ppp: f32,
+    settle_layout: bool,
+    ui_fn: &mut impl FnMut(&egui::Context),
+  ) -> PreparedEguiFrame {
+    let safe_ppp = if ppp.is_finite() && ppp > 0.0 {
+      ppp
+    } else {
+      1.0
+    };
+    let phys_w = phys_size.0.max(1);
+    let phys_h = phys_size.1.max(1);
+    let logical_w = phys_w as f32 / safe_ppp;
+    let logical_h = phys_h as f32 / safe_ppp;
+    let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(logical_w, logical_h));
+
+    let make_raw_input = |events: Vec<egui::Event>, elapsed: f64, focused: bool| {
+      let mut raw = egui::RawInput {
+        screen_rect: Some(screen_rect),
+        time: Some(elapsed),
+        events,
+        focused,
+        ..Default::default()
+      };
+      raw
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .native_pixels_per_point = Some(safe_ppp);
+      raw
+    };
+
+    let elapsed = self.start_time.elapsed().as_secs_f64();
+    let events = std::mem::take(&mut self.pending_events);
+    let mut full_output = self
+      .egui_ctx
+      .run_pass(make_raw_input(events, elapsed, self.focused), |ctx| {
+        ui_fn(ctx)
+      });
+
+    let needs_settle = settle_layout
+      && full_output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .is_some_and(|v| v.repaint_delay.is_zero());
+    if needs_settle {
+      let prev_textures = std::mem::take(&mut full_output.textures_delta);
+      let mut second = self
+        .egui_ctx
+        .run_pass(make_raw_input(Vec::new(), elapsed, self.focused), |ctx| {
+          ui_fn(ctx)
+        });
+      let mut merged_textures = prev_textures;
+      merged_textures.append(std::mem::take(&mut second.textures_delta));
+      second.textures_delta = merged_textures;
+      full_output = second;
+    }
+
+    for (id, deltas) in std::mem::take(&mut full_output.textures_delta.set) {
+      for delta in deltas {
+        self
+          .renderer
+          .update_texture(&ctx.device, &ctx.queue, id, &delta);
+      }
+    }
+
+    let paint_jobs = self
+      .egui_ctx
+      .tessellate(full_output.shapes, full_output.pixels_per_point);
+    let screen_desc = egui_wgpu::ScreenDescriptor {
+      size_in_pixels: [phys_w, phys_h],
+      pixels_per_point: full_output.pixels_per_point,
+    };
+
+    let extra_cmds =
+      self
+        .renderer
+        .update_buffers(&ctx.device, &ctx.queue, encoder, &paint_jobs, &screen_desc);
+
+    self.last_platform_output = full_output.platform_output;
+    self.last_repaint_delay = full_output
+      .viewport_output
+      .get(&egui::ViewportId::ROOT)
+      .map_or(Duration::MAX, |v| v.repaint_delay);
+
+    PreparedEguiFrame {
+      paint_jobs,
+      screen_desc,
+      textures_to_free: std::mem::take(&mut full_output.textures_delta.free)
+        .into_iter()
+        .collect(),
+      extra_cmds,
+    }
   }
 
   /// Takes the ephemeral [`egui::PlatformOutput`] produced by the latest frame.

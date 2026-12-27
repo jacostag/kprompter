@@ -362,6 +362,8 @@ pub struct SetupWindow {
   scale_tag: u64,
   logical_size: (u32, u32),
   configured: bool,
+  size_dirty: bool,
+  is_resizing: bool,
   frame_pending: bool,
   frame_callback_queued: bool,
   needs_redraw: bool,
@@ -395,6 +397,8 @@ pub struct CameraWindow {
   scale_tag: u64,
   logical_size: (u32, u32),
   configured: bool,
+  size_dirty: bool,
+  is_resizing: bool,
   frame_pending: bool,
   frame_callback_queued: bool,
   needs_redraw: bool,
@@ -3291,7 +3295,7 @@ impl WaylandApp {
       let raw_window = wayland_window_handle(window.wl_surface());
       let gpu_surface = match rt
         .wgpu
-        .create_surface(raw_display, raw_window, phys_w, phys_h)
+        .create_opaque_surface(raw_display, raw_window, phys_w, phys_h)
       {
         Ok(surface) => surface,
         Err(err) => {
@@ -3343,6 +3347,8 @@ impl WaylandApp {
         scale_tag,
         logical_size: (SETUP_DEFAULT_WIDTH, SETUP_DEFAULT_HEIGHT),
         configured: false,
+        size_dirty: false,
+        is_resizing: false,
         frame_pending: false,
         frame_callback_queued: false,
         needs_redraw: true,
@@ -3443,7 +3449,7 @@ impl WaylandApp {
       let raw_window = wayland_window_handle(window.wl_surface());
       let gpu_surface = match rt
         .wgpu
-        .create_surface(raw_display, raw_window, phys_w, phys_h)
+        .create_opaque_surface(raw_display, raw_window, phys_w, phys_h)
       {
         Ok(surface) => surface,
         Err(err) => {
@@ -3465,6 +3471,8 @@ impl WaylandApp {
         scale_tag,
         logical_size: (CAMERA_DEFAULT_WIDTH, CAMERA_DEFAULT_HEIGHT),
         configured: false,
+        size_dirty: false,
+        is_resizing: false,
         frame_pending: false,
         frame_callback_queued: false,
         needs_redraw: true,
@@ -3638,9 +3646,19 @@ impl WaylandApp {
     }
   }
 
+  fn setup_vu_meter_visible(&self) -> bool {
+    self.setup_open
+      && self.audio_capture.is_some()
+      && self.wayland.as_ref().is_some_and(|rt| {
+        rt.setup_window
+          .as_ref()
+          .is_some_and(|s| s.state.active_section == SettingsSection::Microphone)
+      })
+  }
+
   fn needs_event_timer(&self) -> bool {
     self.is_animating()
-      || (self.setup_open && self.audio_capture.is_some())
+      || self.setup_vu_meter_visible()
       || self.status_message_expires_at.is_some()
       || (((self.overlay_visible
         && matches!(
@@ -3737,8 +3755,7 @@ impl WaylandApp {
       return TimeoutAction::Drop;
     }
 
-    if self.setup_open
-      && self.audio_capture.is_some()
+    if self.setup_vu_meter_visible()
       && let Some(rt) = &mut self.wayland
       && let Some(setup) = &mut rt.setup_window
     {
@@ -3800,7 +3817,8 @@ impl WaylandApp {
         let retry_due = s.render_retry_after.is_some_and(|t| now >= t);
         let ready = s.render_retry_after.is_none_or(|t| now >= t);
         let not_blocked = !s.frame_pending
-          || now.saturating_duration_since(s.last_render_at) >= OCCLUDED_FRAME_TIMEOUT;
+          || (!s.is_resizing
+            && now.saturating_duration_since(s.last_render_at) >= OCCLUDED_FRAME_TIMEOUT);
         s.configured && not_blocked && (retry_due || (s.needs_redraw && ready))
       })
     });
@@ -3814,7 +3832,8 @@ impl WaylandApp {
         let retry_due = c.render_retry_after.is_some_and(|t| now >= t);
         let ready = c.render_retry_after.is_none_or(|t| now >= t);
         let not_blocked = !c.frame_pending
-          || now.saturating_duration_since(c.last_render_at) >= OCCLUDED_FRAME_TIMEOUT;
+          || (!c.is_resizing
+            && now.saturating_duration_since(c.last_render_at) >= OCCLUDED_FRAME_TIMEOUT);
         c.configured
           && not_blocked
           && (retry_due || ((c.needs_redraw || has_new_camera_frame) && ready))
@@ -4200,10 +4219,11 @@ impl WaylandApp {
         let raw_window = wayland_window_handle(setup.window.wl_surface());
         match rt
           .wgpu
-          .create_surface(raw_display, raw_window, phys_w, phys_h)
+          .create_opaque_surface(raw_display, raw_window, phys_w, phys_h)
         {
           Ok(recreated) => {
             setup.gpu_surface = Some(recreated);
+            setup.size_dirty = true;
           }
           Err(err) => {
             tracing::warn!("failed to recreate wgpu Setup window surface: {err}");
@@ -4215,61 +4235,94 @@ impl WaylandApp {
         }
       }
 
-      let gpu_surface = setup
+      let mut resized_this_frame = false;
+      if setup.size_dirty {
+        let (target_w, target_h) = setup
+          .scale
+          .logical_to_physical(setup.logical_size.0, setup.logical_size.1);
+        if let Some(surface) = &mut setup.gpu_surface {
+          surface.resize(&rt.wgpu, target_w, target_h);
+        }
+        setup
+          .window
+          .set_window_geometry(0, 0, setup.logical_size.0, setup.logical_size.1);
+        if let Some(viewport) = &setup.viewport {
+          viewport
+            .0
+            .set_destination(setup.logical_size.0 as i32, setup.logical_size.1 as i32);
+        } else {
+          let int_scale = setup.scale.scale_factor().round().max(1.0) as u32;
+          let _ = setup.window.set_buffer_scale(int_scale);
+        }
+        setup.size_dirty = false;
+        resized_this_frame = true;
+      }
+
+      let (phys_w, phys_h) = setup
         .gpu_surface
         .as_ref()
-        .expect("setup gpu_surface ensured present");
-      let (phys_w, phys_h) = gpu_surface.size();
+        .expect("setup gpu_surface ensured present")
+        .size();
       if phys_w == 0 || phys_h == 0 {
         return;
       }
 
-      if let Some(viewport) = &setup.viewport {
-        viewport
-          .0
-          .set_destination(setup.logical_size.0 as i32, setup.logical_size.1 as i32);
-      }
-
-      let frame = match gpu_surface.surface.get_current_texture() {
-        wgpu::CurrentSurfaceTexture::Success(frame)
-        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-        wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-          setup.frame_pending = false;
-          setup.render_retry_after = Some(now + TIMER_INTERVAL);
-          setup.needs_redraw = true;
-          return;
-        }
-        wgpu::CurrentSurfaceTexture::Outdated => {
-          gpu_surface.reconfigure(&rt.wgpu);
-          setup.frame_pending = false;
-          setup.render_retry_after = Some(now + TIMER_INTERVAL);
-          setup.needs_redraw = true;
-          return;
-        }
-        wgpu::CurrentSurfaceTexture::Lost => {
-          tracing::warn!("wgpu Setup window surface lost; recreating");
-          let raw_display = wayland_display_handle(&rt.conn);
-          let raw_window = wayland_window_handle(setup.window.wl_surface());
-          // Drop the old `ConfiguredSurface` before creating a replacement on the same `wl_surface`.
-          setup.gpu_surface = None;
-          if let Ok(recreated) = rt
-            .wgpu
-            .create_surface(raw_display, raw_window, phys_w, phys_h)
-          {
-            setup.gpu_surface = Some(recreated);
+      let frame = {
+        let mut acquired = None;
+        for attempt in 0..2 {
+          let gpu_surface = setup
+            .gpu_surface
+            .as_ref()
+            .expect("setup gpu_surface ensured present");
+          match gpu_surface.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+              acquired = Some(frame);
+              break;
+            }
+            wgpu::CurrentSurfaceTexture::Outdated if attempt == 0 => {
+              gpu_surface.reconfigure(&rt.wgpu);
+              continue;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Outdated => {
+              setup.frame_pending = false;
+              setup.render_retry_after = Some(now + TIMER_INTERVAL);
+              setup.needs_redraw = true;
+              return;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+              tracing::warn!("wgpu Setup window surface lost; recreating");
+              let raw_display = wayland_display_handle(&rt.conn);
+              let raw_window = wayland_window_handle(setup.window.wl_surface());
+              // Drop the old `ConfiguredSurface` before creating a replacement on the same `wl_surface`.
+              setup.gpu_surface = None;
+              if let Ok(recreated) =
+                rt.wgpu
+                  .create_opaque_surface(raw_display, raw_window, phys_w, phys_h)
+              {
+                setup.gpu_surface = Some(recreated);
+                setup.size_dirty = true;
+              }
+              setup.frame_pending = false;
+              setup.render_retry_after = Some(now + TIMER_INTERVAL);
+              setup.needs_redraw = true;
+              return;
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+              tracing::warn!("wgpu Setup window validation error");
+              setup.frame_pending = false;
+              setup.render_retry_after = Some(now + TIMER_INTERVAL);
+              setup.needs_redraw = true;
+              return;
+            }
           }
-          setup.frame_pending = false;
-          setup.render_retry_after = Some(now + TIMER_INTERVAL);
-          setup.needs_redraw = true;
-          return;
         }
-        wgpu::CurrentSurfaceTexture::Validation => {
-          tracing::warn!("wgpu Setup window validation error");
-          setup.frame_pending = false;
-          setup.render_retry_after = Some(now + TIMER_INTERVAL);
-          setup.needs_redraw = true;
+        let Some(frame) = acquired else {
           return;
-        }
+        };
+        frame
       };
 
       if !setup.frame_callback_queued {
@@ -4288,38 +4341,21 @@ impl WaylandApp {
           label: Some("kprompter_setup_frame_encoder"),
         });
 
-      {
-        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-          label: Some("kprompter_setup_clear_pass"),
-          color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: &view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-              load: wgpu::LoadOp::Clear(wgpu::Color {
-                r: 0.137,
-                g: 0.149,
-                b: 0.161,
-                a: 1.0,
-              }),
-              store: wgpu::StoreOp::Store,
-            },
-          })],
-          depth_stencil_attachment: None,
-          timestamp_writes: None,
-          occlusion_query_set: None,
-          multiview_mask: None,
-        });
-      }
-
       let ppp = setup.scale.scale_factor();
       let state = &mut setup.state;
-      setup.bridge.paint(
+      setup.bridge.paint_with_clear(
         &rt.wgpu,
         &mut encoder,
         &view,
         (phys_w, phys_h),
         ppp,
+        wgpu::Color {
+          r: 0.137,
+          g: 0.149,
+          b: 0.161,
+          a: 1.0,
+        },
+        resized_this_frame,
         |egui_ctx| {
           actions.extend(draw_setup_ui(egui_ctx, state, &outputs_snapshot));
         },
@@ -4355,30 +4391,6 @@ impl WaylandApp {
     self.ensure_playback_timer();
   }
 
-  fn apply_setup_scale_and_size(&mut self, logical_w: u32, logical_h: u32) {
-    let Some(rt) = &mut self.wayland else {
-      return;
-    };
-    let Some(setup) = &mut rt.setup_window else {
-      return;
-    };
-    setup.logical_size = (logical_w.max(1), logical_h.max(1));
-    let (phys_w, phys_h) = setup
-      .scale
-      .logical_to_physical(setup.logical_size.0, setup.logical_size.1);
-    if let Some(surface) = &mut setup.gpu_surface {
-      surface.resize(&rt.wgpu, phys_w, phys_h);
-    }
-    if let Some(viewport) = &setup.viewport {
-      viewport
-        .0
-        .set_destination(setup.logical_size.0 as i32, setup.logical_size.1 as i32);
-    } else {
-      let int_scale = setup.scale.scale_factor().round().max(1.0) as u32;
-      let _ = setup.window.set_buffer_scale(int_scale);
-    }
-  }
-
   fn render_camera_window(&mut self) {
     let now = Instant::now();
     let Some(rt) = &mut self.wayland else {
@@ -4398,11 +4410,12 @@ impl WaylandApp {
       let raw_window = wayland_window_handle(cam.window.wl_surface());
       match rt
         .wgpu
-        .create_surface(raw_display, raw_window, phys_w, phys_h)
+        .create_opaque_surface(raw_display, raw_window, phys_w, phys_h)
       {
         Ok(recreated) => {
           cam.webcam_renderer = Some(WebcamRenderer::new(&rt.wgpu, recreated.format()));
           cam.gpu_surface = Some(recreated);
+          cam.size_dirty = true;
         }
         Err(err) => {
           tracing::warn!("failed to recreate wgpu Camera window surface: {err}");
@@ -4414,12 +4427,35 @@ impl WaylandApp {
       }
     }
 
-    let gpu_surface = cam
-      .gpu_surface
-      .as_ref()
-      .expect("camera gpu_surface ensured present");
-    let surface_format = gpu_surface.format();
-    let (phys_w, phys_h) = gpu_surface.size();
+    if cam.size_dirty {
+      let (target_w, target_h) = cam
+        .scale
+        .logical_to_physical(cam.logical_size.0, cam.logical_size.1);
+      if let Some(surface) = &mut cam.gpu_surface {
+        surface.resize(&rt.wgpu, target_w, target_h);
+      }
+      cam
+        .window
+        .set_window_geometry(0, 0, cam.logical_size.0, cam.logical_size.1);
+      if let Some(viewport) = &cam.viewport {
+        viewport
+          .0
+          .set_destination(cam.logical_size.0 as i32, cam.logical_size.1 as i32);
+      } else {
+        let int_scale = cam.scale.scale_factor().round().max(1.0) as u32;
+        let _ = cam.window.set_buffer_scale(int_scale);
+      }
+      cam.size_dirty = false;
+    }
+
+    let (surface_format, phys_w, phys_h) = {
+      let gpu_surface = cam
+        .gpu_surface
+        .as_ref()
+        .expect("camera gpu_surface ensured present");
+      let (w, h) = gpu_surface.size();
+      (gpu_surface.format(), w, h)
+    };
     if phys_w == 0 || phys_h == 0 {
       return;
     }
@@ -4438,53 +4474,63 @@ impl WaylandApp {
       webcam_renderer.prepare_uniforms(&rt.wgpu, draw_params);
     }
 
-    if let Some(viewport) = &cam.viewport {
-      viewport
-        .0
-        .set_destination(cam.logical_size.0 as i32, cam.logical_size.1 as i32);
-    }
-
-    let frame = match gpu_surface.surface.get_current_texture() {
-      wgpu::CurrentSurfaceTexture::Success(frame)
-      | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-      wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-        cam.frame_pending = false;
-        cam.render_retry_after = Some(now + TIMER_INTERVAL);
-        cam.needs_redraw = true;
-        return;
-      }
-      wgpu::CurrentSurfaceTexture::Outdated => {
-        gpu_surface.reconfigure(&rt.wgpu);
-        cam.frame_pending = false;
-        cam.render_retry_after = Some(now + TIMER_INTERVAL);
-        cam.needs_redraw = true;
-        return;
-      }
-      wgpu::CurrentSurfaceTexture::Lost => {
-        tracing::warn!("wgpu Camera window surface lost; recreating");
-        let raw_display = wayland_display_handle(&rt.conn);
-        let raw_window = wayland_window_handle(cam.window.wl_surface());
-        cam.webcam_renderer = None;
-        cam.gpu_surface = None;
-        if let Ok(recreated) = rt
-          .wgpu
-          .create_surface(raw_display, raw_window, phys_w, phys_h)
-        {
-          cam.webcam_renderer = Some(WebcamRenderer::new(&rt.wgpu, recreated.format()));
-          cam.gpu_surface = Some(recreated);
+    let frame = {
+      let mut acquired = None;
+      for attempt in 0..2 {
+        let gpu_surface = cam
+          .gpu_surface
+          .as_ref()
+          .expect("camera gpu_surface ensured present");
+        match gpu_surface.surface.get_current_texture() {
+          wgpu::CurrentSurfaceTexture::Success(frame)
+          | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+            acquired = Some(frame);
+            break;
+          }
+          wgpu::CurrentSurfaceTexture::Outdated if attempt == 0 => {
+            gpu_surface.reconfigure(&rt.wgpu);
+            continue;
+          }
+          wgpu::CurrentSurfaceTexture::Timeout
+          | wgpu::CurrentSurfaceTexture::Occluded
+          | wgpu::CurrentSurfaceTexture::Outdated => {
+            cam.frame_pending = false;
+            cam.render_retry_after = Some(now + TIMER_INTERVAL);
+            cam.needs_redraw = true;
+            return;
+          }
+          wgpu::CurrentSurfaceTexture::Lost => {
+            tracing::warn!("wgpu Camera window surface lost; recreating");
+            let raw_display = wayland_display_handle(&rt.conn);
+            let raw_window = wayland_window_handle(cam.window.wl_surface());
+            cam.webcam_renderer = None;
+            cam.gpu_surface = None;
+            if let Ok(recreated) =
+              rt.wgpu
+                .create_opaque_surface(raw_display, raw_window, phys_w, phys_h)
+            {
+              cam.webcam_renderer = Some(WebcamRenderer::new(&rt.wgpu, recreated.format()));
+              cam.gpu_surface = Some(recreated);
+              cam.size_dirty = true;
+            }
+            cam.frame_pending = false;
+            cam.render_retry_after = Some(now + TIMER_INTERVAL);
+            cam.needs_redraw = true;
+            return;
+          }
+          wgpu::CurrentSurfaceTexture::Validation => {
+            tracing::warn!("wgpu Camera window validation error");
+            cam.frame_pending = false;
+            cam.render_retry_after = Some(now + TIMER_INTERVAL);
+            cam.needs_redraw = true;
+            return;
+          }
         }
-        cam.frame_pending = false;
-        cam.render_retry_after = Some(now + TIMER_INTERVAL);
-        cam.needs_redraw = true;
-        return;
       }
-      wgpu::CurrentSurfaceTexture::Validation => {
-        tracing::warn!("wgpu Camera window validation error");
-        cam.frame_pending = false;
-        cam.render_retry_after = Some(now + TIMER_INTERVAL);
-        cam.needs_redraw = true;
+      let Some(frame) = acquired else {
         return;
-      }
+      };
+      frame
     };
 
     if !cam.frame_callback_queued {
@@ -4537,30 +4583,6 @@ impl WaylandApp {
     cam.last_render_at = now;
     cam.render_retry_after = None;
     cam.needs_redraw = false;
-  }
-
-  fn apply_camera_scale_and_size(&mut self, logical_w: u32, logical_h: u32) {
-    let Some(rt) = &mut self.wayland else {
-      return;
-    };
-    let Some(cam) = &mut rt.camera_window else {
-      return;
-    };
-    cam.logical_size = (logical_w.max(1), logical_h.max(1));
-    let (phys_w, phys_h) = cam
-      .scale
-      .logical_to_physical(cam.logical_size.0, cam.logical_size.1);
-    if let Some(surface) = &mut cam.gpu_surface {
-      surface.resize(&rt.wgpu, phys_w, phys_h);
-    }
-    if let Some(viewport) = &cam.viewport {
-      viewport
-        .0
-        .set_destination(cam.logical_size.0 as i32, cam.logical_size.1 as i32);
-    } else {
-      let int_scale = cam.scale.scale_factor().round().max(1.0) as u32;
-      let _ = cam.window.set_buffer_scale(int_scale);
-    }
   }
 
   fn apply_cursor_to_seats(&mut self, icon: CursorIcon) {
@@ -5075,9 +5097,8 @@ impl CompositorHandler for WaylandApp {
         && next != setup.scale
       {
         setup.scale = next;
-        let logical = setup.logical_size;
+        setup.size_dirty = true;
         setup.needs_redraw = true;
-        self.apply_setup_scale_and_size(logical.0, logical.1);
       }
       return;
     }
@@ -5102,9 +5123,8 @@ impl CompositorHandler for WaylandApp {
         && next != cam.scale
       {
         cam.scale = next;
-        let logical = cam.logical_size;
+        cam.size_dirty = true;
         cam.needs_redraw = true;
-        self.apply_camera_scale_and_size(logical.0, logical.1);
       }
       return;
     }
@@ -5410,12 +5430,10 @@ impl WindowHandler for WaylandApp {
       .and_then(|rt| rt.setup_window.as_ref())
       .is_some_and(|s| &s.window == window);
     if matches_setup {
-      let (w, h, was_configured, size_changed) = {
-        let setup = self
-          .wayland
-          .as_ref()
-          .and_then(|rt| rt.setup_window.as_ref())
-          .expect("setup window matched");
+      let resizing = configure.is_resizing();
+      let was_configured = if let Some(rt) = &mut self.wayland
+        && let Some(setup) = &mut rt.setup_window
+      {
         let w = configure
           .new_size
           .0
@@ -5424,29 +5442,23 @@ impl WindowHandler for WaylandApp {
           .new_size
           .1
           .map_or(setup.logical_size.1, |v| v.get().max(SETUP_MIN_HEIGHT));
-        (
-          w,
-          h,
-          setup.configured,
-          w != setup.logical_size.0 || h != setup.logical_size.1,
-        )
-      };
-
-      if !was_configured || size_changed {
-        window.set_window_geometry(0, 0, w, h);
-        self.apply_setup_scale_and_size(w, h);
-      }
-
-      if let Some(rt) = &mut self.wayland
-        && let Some(setup) = &mut rt.setup_window
-      {
+        let was_configured = setup.configured;
+        let size_changed = w != setup.logical_size.0 || h != setup.logical_size.1;
         setup.configured = true;
+        setup.is_resizing = resizing;
         if !was_configured || size_changed {
-          setup.frame_pending = false;
+          setup.logical_size = (w, h);
+          setup.size_dirty = true;
           setup.render_retry_after = None;
           setup.needs_redraw = true;
         }
-      }
+        if !was_configured {
+          setup.frame_pending = false;
+        }
+        was_configured
+      } else {
+        true
+      };
       if !was_configured {
         self.render_setup_window();
       }
@@ -5459,12 +5471,10 @@ impl WindowHandler for WaylandApp {
       .and_then(|rt| rt.camera_window.as_ref())
       .is_some_and(|c| &c.window == window);
     if matches_camera {
-      let (w, h) = {
-        let cam = self
-          .wayland
-          .as_ref()
-          .and_then(|rt| rt.camera_window.as_ref())
-          .expect("camera window matched");
+      let resizing = configure.is_resizing();
+      let was_configured = if let Some(rt) = &mut self.wayland
+        && let Some(cam) = &mut rt.camera_window
+      {
         let w = configure
           .new_size
           .0
@@ -5473,21 +5483,26 @@ impl WindowHandler for WaylandApp {
           .new_size
           .1
           .map_or(cam.logical_size.1, |v| v.get().max(1));
-        (w, h)
-      };
-
-      window.set_window_geometry(0, 0, w, h);
-      self.apply_camera_scale_and_size(w, h);
-
-      if let Some(rt) = &mut self.wayland
-        && let Some(cam) = &mut rt.camera_window
-      {
+        let was_configured = cam.configured;
+        let size_changed = w != cam.logical_size.0 || h != cam.logical_size.1;
         cam.configured = true;
-        cam.frame_pending = false;
-        cam.render_retry_after = None;
-        cam.needs_redraw = true;
+        cam.is_resizing = resizing;
+        if !was_configured || size_changed {
+          cam.logical_size = (w, h);
+          cam.size_dirty = true;
+          cam.render_retry_after = None;
+          cam.needs_redraw = true;
+        }
+        if !was_configured {
+          cam.frame_pending = false;
+        }
+        was_configured
+      } else {
+        true
+      };
+      if !was_configured {
+        self.render_camera_window();
       }
-      self.render_camera_window();
       return;
     }
 
@@ -6100,9 +6115,8 @@ impl Dispatch<WpFractionalScaleV1, SurfaceScaleTag> for WaylandApp {
         && next != setup.scale
       {
         setup.scale = next;
-        let logical = setup.logical_size;
+        setup.size_dirty = true;
         setup.needs_redraw = true;
-        state.apply_setup_scale_and_size(logical.0, logical.1);
       }
       return;
     }
@@ -6118,9 +6132,8 @@ impl Dispatch<WpFractionalScaleV1, SurfaceScaleTag> for WaylandApp {
         && next != cam.scale
       {
         cam.scale = next;
-        let logical = cam.logical_size;
+        cam.size_dirty = true;
         cam.needs_redraw = true;
-        state.apply_camera_scale_and_size(logical.0, logical.1);
       }
       return;
     }
