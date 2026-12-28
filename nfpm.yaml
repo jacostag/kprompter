@@ -1,0 +1,68 @@
+name: "kprompter"
+arch: "amd64"
+platform: "linux"
+version: "${VERSION}"
+release: "1"
+section: "video"
+priority: "optional"
+maintainer: "jacostag <5092159+jacostag@users.noreply.github.com>"
+description: |
+  Native Wayland voice-synced teleprompter overlay
+  Fast, lightweight native Wayland teleprompter for podcast and video
+  recording with offline voice sync, OBS-safe PipeWire webcam preview,
+  and KDE Plasma 6 integration.
+homepage: "https://github.com/jacostag/kprompter"
+license: "GPL-3.0-or-later"
+
+contents:
+  - src: "./kprompter-${VERSION}-linux-x86_64/bin/kprompter"
+    dst: "/usr/bin/kprompter"
+    file_info:
+      mode: 0755
+  - src: "./kprompter-${VERSION}-linux-x86_64/share/applications/org.kprompter.Kprompter.desktop"
+    dst: "/usr/share/applications/org.kprompter.Kprompter.desktop"
+    file_info:
+      mode: 0644
+  - src: "./kprompter-${VERSION}-linux-x86_64/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg"
+    dst: "/usr/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg"
+    file_info:
+      mode: 0644
+  - src: "./kprompter-${VERSION}-linux-x86_64/share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png"
+    dst: "/usr/share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png"
+    file_info:
+      mode: 0644
+  - src: "./kprompter-${VERSION}-linux-x86_64/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png"
+    dst: "/usr/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png"
+    file_info:
+      mode: 0644
+  - src: "./kprompter-${VERSION}-linux-x86_64/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png"
+    dst: "/usr/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png"
+    file_info:
+      mode: 0644
+  - src: "./kprompter-${VERSION}-linux-x86_64/LICENSE"
+    dst: "/usr/share/doc/kprompter/copyright"
+    packager: "deb"
+    file_info:
+      mode: 0644
+  - src: "./kprompter-${VERSION}-linux-x86_64/LICENSE"
+    dst: "/usr/share/licenses/kprompter/LICENSE"
+    packager: "rpm"
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - libc6
+      - libstdc++6
+      - libgcc-s1
+      - "libpipewire-0.3-0t64 | libpipewire-0.3-0"
+      - libxkbcommon0
+      - libwayland-client0
+      - libvulkan1
+  rpm:
+    depends:
+      - pipewire-libs
+      - libxkbcommon
+      - libwayland-client
+      - vulkan-loader

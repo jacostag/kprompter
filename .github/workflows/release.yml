@@ -174,11 +174,25 @@ jobs:
     needs: [test, build-tarball]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout nfpm.yaml
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: nfpm.yaml
+
       - name: Download release tarball
         uses: actions/download-artifact@v8
         with:
           name: pkg-tarball
           path: dist
+
+      - name: Install nFPM
+        run: |
+          NFPM_VER="2.49.2"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /tmp nfpm
+          sudo install -Dm755 /tmp/nfpm /usr/local/bin/nfpm
+          nfpm --version
 
       - name: Build and verify .deb package
         env:
@@ -186,35 +200,14 @@ jobs:
         run: |
           tar -xf "dist/kprompter-${VERSION}-linux-x86_64.tar.gz"
           SRC="kprompter-${VERSION}-linux-x86_64"
-          ROOT="deb-root"
-          mkdir -p "${ROOT}/DEBIAN" "${ROOT}/usr/bin" "${ROOT}/usr/share/applications" "${ROOT}/usr/share/icons" "${ROOT}/usr/share/doc/kprompter"
-          install -Dm755 "${SRC}/bin/kprompter" "${ROOT}/usr/bin/kprompter"
-          install -Dm644 "${SRC}/share/applications/org.kprompter.Kprompter.desktop" "${ROOT}/usr/share/applications/org.kprompter.Kprompter.desktop"
-          cp -r "${SRC}/share/icons/hicolor" "${ROOT}/usr/share/icons/"
-          install -Dm644 "${SRC}/LICENSE" "${ROOT}/usr/share/doc/kprompter/copyright"
 
-          FILE_OUT="$(file "${ROOT}/usr/bin/kprompter")"
+          FILE_OUT="$(file "${SRC}/bin/kprompter")"
           echo "$FILE_OUT" | grep -q "stripped"
           ! echo "$FILE_OUT" | grep -q "not stripped"
-          ! readelf -S "${ROOT}/usr/bin/kprompter" | grep -Eq '\.debug_|\.symtab'
-
-          cat > "${ROOT}/DEBIAN/control" <<EOF
-          Package: kprompter
-          Version: ${VERSION}
-          Section: video
-          Priority: optional
-          Architecture: amd64
-          Maintainer: jacostag <5092159+jacostag@users.noreply.github.com>
-          Depends: libc6, libstdc++6, libgcc-s1, libpipewire-0.3-0t64 | libpipewire-0.3-0, libxkbcommon0, libwayland-client0, libvulkan1
-          Description: Native Wayland voice-synced teleprompter overlay
-           Fast, lightweight native Wayland teleprompter for podcast and video
-           recording with offline voice sync, OBS-safe PipeWire webcam preview,
-           and KDE Plasma 6 integration.
-          EOF
-          sed -i 's/^          //' "${ROOT}/DEBIAN/control"
+          ! readelf -S "${SRC}/bin/kprompter" | grep -Eq '\.debug_|\.symtab'
 
           mkdir -p out
-          dpkg-deb --build --root-owner-group "${ROOT}" "out/kprompter_${VERSION}_amd64.deb"
+          nfpm package --config nfpm.yaml --packager deb --target "out/kprompter_${VERSION}_amd64.deb"
 
           sudo apt-get update
           sudo apt-get install -y "./out/kprompter_${VERSION}_amd64.deb"
@@ -235,67 +228,41 @@ jobs:
     container:
       image: fedora:latest
     steps:
+      - name: Checkout nfpm.yaml
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: nfpm.yaml
+
       - name: Download release tarball
         uses: actions/download-artifact@v8
         with:
           name: pkg-tarball
           path: dist
 
-      - name: Install rpm-build tools
-        run: dnf install -y rpm-build file binutils
+      - name: Install tools and nFPM
+        run: |
+          dnf install -y curl tar gzip file binutils
+          NFPM_VER="2.49.2"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /tmp nfpm
+          install -Dm755 /tmp/nfpm /usr/local/bin/nfpm
+          nfpm --version
 
       - name: Build and verify .rpm package
         env:
           VERSION: ${{ needs.test.outputs.version }}
         run: |
           tar -xf "dist/kprompter-${VERSION}-linux-x86_64.tar.gz"
-          SRC="$(pwd)/kprompter-${VERSION}-linux-x86_64"
+          SRC="kprompter-${VERSION}-linux-x86_64"
 
           FILE_OUT="$(file "${SRC}/bin/kprompter")"
           echo "$FILE_OUT" | grep -q "stripped"
           ! echo "$FILE_OUT" | grep -q "not stripped"
           ! readelf -S "${SRC}/bin/kprompter" | grep -Eq '\.debug_|\.symtab'
 
-          RPMBUILD="/tmp/rpmbuild"
-          mkdir -p "${RPMBUILD}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-          cat > "${RPMBUILD}/SPECS/kprompter.spec" <<EOF
-          %global debug_package %{nil}
-
-          Name:           kprompter
-          Version:        ${VERSION}
-          Release:        1%{?dist}
-          Summary:        Native Wayland voice-synced teleprompter overlay
-          License:        GPL-3.0-or-later
-          URL:            https://github.com/jacostag/kprompter
-          Requires:       pipewire-libs, libxkbcommon, libwayland-client, vulkan-loader
-
-          %description
-          Fast, lightweight native Wayland teleprompter for podcast and video recording
-          with offline voice sync, OBS-safe PipeWire webcam preview, and KDE Plasma 6 integration.
-
-          %install
-          install -Dm755 "${SRC}/bin/kprompter" %{buildroot}/usr/bin/kprompter
-          install -Dm644 "${SRC}/share/applications/org.kprompter.Kprompter.desktop" %{buildroot}/usr/share/applications/org.kprompter.Kprompter.desktop
-          install -Dm644 "${SRC}/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg
-          install -Dm644 "${SRC}/share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png" %{buildroot}/usr/share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png
-          install -Dm644 "${SRC}/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png" %{buildroot}/usr/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png
-          install -Dm644 "${SRC}/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png" %{buildroot}/usr/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png
-          install -Dm644 "${SRC}/LICENSE" %{buildroot}/usr/share/licenses/kprompter/LICENSE
-
-          %files
-          %license /usr/share/licenses/kprompter/LICENSE
-          /usr/bin/kprompter
-          /usr/share/applications/org.kprompter.Kprompter.desktop
-          /usr/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg
-          /usr/share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png
-          /usr/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png
-          /usr/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png
-          EOF
-          sed -i 's/^          //' "${RPMBUILD}/SPECS/kprompter.spec"
-
-          rpmbuild --define "_topdir ${RPMBUILD}" -bb "${RPMBUILD}/SPECS/kprompter.spec"
           mkdir -p out
-          cp "${RPMBUILD}"/RPMS/x86_64/kprompter-*.rpm out/
+          nfpm package --config nfpm.yaml --packager rpm --target "out/kprompter-${VERSION}-1.x86_64.rpm"
 
           dnf install -y out/kprompter-*.rpm
           kprompter --version
