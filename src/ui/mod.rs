@@ -42,6 +42,7 @@ pub enum UiAction {
   JumpHeading(usize),
   JumpNextHeading,
   JumpPrevHeading,
+  RewindSentence,
   LoadScriptFile(PathBuf),
   ConfigureGlobalShortcuts,
 }
@@ -58,6 +59,7 @@ pub struct HudSnapshot {
   pub playback_mode: PlaybackMode,
   pub mic_muted: bool,
   pub voice_speaking: bool,
+  pub voice_locked: bool,
   pub voice_ready: bool,
   pub webcam_mode: WebcamMode,
 }
@@ -133,6 +135,7 @@ mod tests {
       playback_mode: PlaybackMode::ManualWpm,
       mic_muted: false,
       voice_speaking: false,
+      voice_locked: true,
       voice_ready: false,
       webcam_mode: crate::config::WebcamMode::Off,
     };
@@ -161,8 +164,8 @@ mod tests {
       "expected WPM readout in: {texts_a}"
     );
     assert!(
-      texts_a.contains("Click-Through"),
-      "expected Click-Through button in: {texts_a}"
+      texts_a.contains("Pass"),
+      "expected Pass (Click-Through) button in: {texts_a}"
     );
     assert!(
       texts_a.contains("Settings"),
@@ -223,6 +226,7 @@ mod tests {
       playback_mode: PlaybackMode::ManualWpm,
       mic_muted: false,
       voice_speaking: false,
+      voice_locked: true,
       voice_ready: false,
       webcam_mode: crate::config::WebcamMode::Off,
     };
@@ -542,6 +546,7 @@ mod tests {
         playback_mode: PlaybackMode::ManualWpm,
         mic_muted: false,
         voice_speaking: false,
+        voice_locked: true,
         voice_ready: false,
         webcam_mode: crate::config::WebcamMode::Off,
       };
@@ -600,6 +605,7 @@ mod tests {
       playback_mode: PlaybackMode::ManualWpm,
       mic_muted: false,
       voice_speaking: false,
+      voice_locked: true,
       voice_ready: false,
       webcam_mode: crate::config::WebcamMode::Off,
     };
@@ -655,6 +661,7 @@ mod tests {
       playback_mode: PlaybackMode::VoiceSync,
       mic_muted: false,
       voice_speaking: true,
+      voice_locked: true,
       voice_ready: true,
       webcam_mode: crate::config::WebcamMode::Off,
     };

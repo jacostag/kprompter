@@ -524,17 +524,34 @@ pub fn draw_setup_ui(
       )
       .show(ui, |ui| {
         // Kirigami page header.
-        ui.label(
-          egui::RichText::new(state.active_section.label())
-            .size(19.0)
-            .strong()
-            .color(BREEZE_TEXT),
-        );
-        ui.label(
-          egui::RichText::new(state.active_section.subtitle())
-            .size(12.0)
-            .color(BREEZE_SUBTEXT),
-        );
+        ui.horizontal(|ui| {
+          ui.vertical(|ui| {
+            ui.label(
+              egui::RichText::new(state.active_section.label())
+                .size(19.0)
+                .strong()
+                .color(BREEZE_TEXT),
+            );
+            ui.label(
+              egui::RichText::new(state.active_section.subtitle())
+                .size(12.0)
+                .color(BREEZE_SUBTEXT),
+            );
+          });
+          ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+              .button("Reset Defaults")
+              .on_hover_text("Restore recommended studio defaults (keeps recent scripts)")
+              .clicked()
+            {
+              let recent = std::mem::take(&mut state.draft_config.recent_scripts);
+              state.draft_config = AppConfig::default();
+              state.draft_config.recent_scripts = recent;
+              state.status_message = Some("Restored recommended default settings.".to_string());
+              state.status_message_expires_at = Some(Instant::now() + STATUS_BANNER_TIMEOUT);
+            }
+          });
+        });
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(8.0);
@@ -586,6 +603,12 @@ fn draw_script_section(ui: &mut egui::Ui, state: &mut SetupUiState, actions: &mu
     .map(|p| p.display().to_string())
     .unwrap_or_else(|| "Buffer (no backing file)".to_string());
 
+  let word_count = state.script_text.split_whitespace().count();
+  let wpm = state.draft_config.playback.manual_wpm.max(1) as usize;
+  let est_secs = ((word_count as f32 / wpm as f32) * 60.0).round() as u32;
+  let est_mm = est_secs / 60;
+  let est_ss = est_secs % 60;
+
   egui::Frame::NONE
     .fill(BREEZE_CARD_BG)
     .stroke(egui::Stroke::new(1.0, BREEZE_BORDER))
@@ -599,6 +622,13 @@ fn draw_script_section(ui: &mut egui::Ui, state: &mut SetupUiState, actions: &mu
             .size(12.5)
             .color(BREEZE_SUBTEXT),
         );
+        ui.label(
+          egui::RichText::new(format!(
+            "• {word_count} words • ~{est_mm}:{est_ss:02} @ {wpm} WPM"
+          ))
+          .size(12.0)
+          .color(BREEZE_SUBTEXT),
+        );
         if state.script_dirty {
           ui.colored_label(BREEZE_NEUTRAL, "(unsaved)");
         }
@@ -608,6 +638,26 @@ fn draw_script_section(ui: &mut egui::Ui, state: &mut SetupUiState, actions: &mu
       ui.horizontal_wrapped(|ui| {
         if ui.button("Open .md…").clicked() {
           actions.push(UiAction::OpenFileDialog);
+        }
+        if !state.draft_config.recent_scripts.is_empty() {
+          egui::ComboBox::from_id_salt("kprompter_recent_scripts")
+            .selected_text("Recent…")
+            .show_ui(ui, |ui| {
+              let recents = state.draft_config.recent_scripts.clone();
+              for p in recents {
+                let label = p
+                  .file_name()
+                  .map(|n| n.to_string_lossy().into_owned())
+                  .unwrap_or_else(|| p.display().to_string());
+                if ui
+                  .selectable_label(false, label)
+                  .on_hover_text(p.display().to_string())
+                  .clicked()
+                {
+                  actions.push(UiAction::LoadScriptFile(p));
+                }
+              }
+            });
         }
         if ui.button("Paste from Clipboard").clicked() {
           actions.push(UiAction::PasteFromClipboard);
@@ -631,6 +681,21 @@ fn draw_script_section(ui: &mut egui::Ui, state: &mut SetupUiState, actions: &mu
             text: state.script_text.clone(),
             save_to_disk: true,
           });
+        }
+        ui.separator();
+        if ui
+          .button("Prev Section")
+          .on_hover_text("Jump to previous heading ([ or Ctrl+Up)")
+          .clicked()
+        {
+          actions.push(UiAction::JumpPrevHeading);
+        }
+        if ui
+          .button("Next Section")
+          .on_hover_text("Jump to next heading (] or Ctrl+Down)")
+          .clicked()
+        {
+          actions.push(UiAction::JumpNextHeading);
         }
       });
     });
@@ -684,6 +749,10 @@ fn draw_playback_section(ui: &mut egui::Ui, state: &mut SetupUiState) {
         egui::Slider::new(&mut state.draft_config.playback.countdown_seconds, 1..=10)
           .text("Countdown Seconds"),
       );
+      ui.checkbox(
+        &mut state.draft_config.playback.countdown_flash,
+        "Flash border when countdown ends",
+      );
       ui.separator();
       ui.checkbox(
         &mut state.draft_config.playback.show_progress_eta,
@@ -696,8 +765,12 @@ fn draw_playback_section(ui: &mut egui::Ui, state: &mut SetupUiState) {
       let bindings = [
         ("Space", "Play / Pause"),
         ("Left / Right", "Rewind / Forward 3 lines"),
-        ("PageUp / PageDown", "Rewind / Forward 6 lines"),
         ("Up / Down", "Adjust Manual WPM (±10)"),
+        ("Backspace", "Rewind previous sentence"),
+        ("[ / ] or Ctrl+Up/Down", "Previous / Next heading"),
+        ("Ctrl+Scroll / Ctrl±", "Adjust font size"),
+        ("Alt+Scroll", "Adjust background opacity"),
+        ("PageUp / PageDown", "Rewind / Forward 6 lines"),
         ("R / Home", "Restart from top with countdown"),
         ("C", "Toggle Click-Through"),
         ("S", "Open Settings"),
@@ -956,6 +1029,11 @@ fn draw_appearance_section(
           .text("Horizontal Padding (px)"),
       );
       ui.add(
+        egui::Slider::new(&mut state.draft_config.reading_max_width_px, 0..=1400)
+          .step_by(20.0)
+          .text("Max Reading Width (0 = Full)"),
+      );
+      ui.add(
         egui::Slider::new(&mut state.draft_config.background_opacity, 0.1..=1.0)
           .step_by(0.02)
           .text("Background Opacity"),
@@ -972,9 +1050,45 @@ fn draw_appearance_section(
           &mut state.draft_config.blockquotes_are_cues,
           "Blockquotes as cues",
         );
+        ui.checkbox(&mut state.draft_config.eyeline_guide, "Eyeline guide");
         ui.checkbox(&mut state.draft_config.mirror_horizontal, "Mirror H");
         ui.checkbox(&mut state.draft_config.mirror_vertical, "Mirror V");
       });
+
+      ui.add_space(6.0);
+      let preview_alpha = (state.draft_config.background_opacity.clamp(0.1, 1.0) * 255.0) as u8;
+      let preview_bg = egui::Color32::from_rgba_unmultiplied(15, 23, 42, preview_alpha);
+      let preview_fg = state
+        .draft_config
+        .text_color
+        .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
+        .unwrap_or(BREEZE_TEXT);
+      let preview_heading = state
+        .draft_config
+        .heading_color
+        .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
+        .unwrap_or(egui::Color32::from_rgb(248, 250, 252));
+      egui::Frame::NONE
+        .fill(preview_bg)
+        .stroke(egui::Stroke::new(1.0, BREEZE_BORDER))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+          ui.set_min_width(ui.available_width());
+          ui.label(
+            egui::RichText::new("Preview — Episode Intro")
+              .size((state.draft_config.font.base_size_px * 0.55).clamp(13.0, 24.0))
+              .strong()
+              .color(preview_heading),
+          );
+          ui.label(
+            egui::RichText::new(
+              "Speak naturally toward the lens [PAUSE 1s] and keep your pace steady.",
+            )
+            .size((state.draft_config.font.base_size_px * 0.45).clamp(11.0, 18.0))
+            .color(preview_fg),
+          );
+        });
     });
   });
 }
@@ -1161,6 +1275,49 @@ fn draw_voice_models_section(
   actions: &mut Vec<UiAction>,
 ) {
   kirigami_page_scroll(ui, "kprompter_settings_voice_scroll", |ui| {
+    let mic_ok = !state.audio_sources.is_empty();
+    let vad_ok = state.installed_models.contains("silero-vad");
+    let asr_ok = state
+      .installed_models
+      .contains(&state.draft_config.speech.active_model);
+    let ready_color = if mic_ok && vad_ok && asr_ok {
+      BREEZE_POSITIVE
+    } else {
+      BREEZE_NEUTRAL
+    };
+    breeze_banner(ui, ready_color, |ui| {
+      ui.horizontal_wrapped(|ui| {
+        ui.colored_label(
+          if vad_ok && asr_ok {
+            BREEZE_POSITIVE
+          } else {
+            BREEZE_NEUTRAL
+          },
+          if vad_ok && asr_ok {
+            "Models ready"
+          } else {
+            "Models missing"
+          },
+        );
+        ui.label("•");
+        ui.colored_label(
+          if mic_ok {
+            BREEZE_POSITIVE
+          } else {
+            BREEZE_NEUTRAL
+          },
+          if mic_ok {
+            "Mic ready"
+          } else {
+            "No mic detected"
+          },
+        );
+        if !mic_ok && ui.small_button("Open Microphone").clicked() {
+          state.active_section = SettingsSection::Microphone;
+        }
+      });
+    });
+    ui.add_space(8.0);
     kirigami_form_card(ui, "Voice Sync Engine", |ui| {
       let mut mode = state.playback_mode;
       ui.horizontal(|ui| {
@@ -1697,6 +1854,9 @@ pub(crate) fn config_meaningfully_changed(a: &AppConfig, b: &AppConfig) -> bool 
     || a.blockquotes_are_cues != b.blockquotes_are_cues
     || a.mirror_horizontal != b.mirror_horizontal
     || a.mirror_vertical != b.mirror_vertical
+    || a.eyeline_guide != b.eyeline_guide
+    || a.reading_max_width_px != b.reading_max_width_px
+    || a.recent_scripts != b.recent_scripts
     || a.font.family != b.font.family
     || (a.font.base_size_px - b.font.base_size_px).abs() > EPS
     || (a.font.line_height - b.font.line_height).abs() > EPS

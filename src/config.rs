@@ -72,6 +72,7 @@ pub struct PlaybackConfig {
   pub countdown_enabled: bool,
   pub countdown_after_pause: bool,
   pub countdown_seconds: u8,
+  pub countdown_flash: bool,
   pub show_progress_eta: bool,
 }
 
@@ -82,6 +83,7 @@ impl Default for PlaybackConfig {
       countdown_enabled: true,
       countdown_after_pause: false,
       countdown_seconds: 3,
+      countdown_flash: true,
       show_progress_eta: true,
     }
   }
@@ -222,6 +224,9 @@ pub struct AppConfig {
   pub blockquotes_are_cues: bool,
   pub mirror_horizontal: bool,
   pub mirror_vertical: bool,
+  pub eyeline_guide: bool,
+  pub reading_max_width_px: u32,
+  pub recent_scripts: Vec<PathBuf>,
   pub font: FontConfig,
   pub playback: PlaybackConfig,
   pub audio: AudioConfig,
@@ -250,6 +255,9 @@ impl Default for AppConfig {
       blockquotes_are_cues: false,
       mirror_horizontal: false,
       mirror_vertical: false,
+      eyeline_guide: false,
+      reading_max_width_px: 0,
+      recent_scripts: Vec::new(),
       font: FontConfig::default(),
       playback: PlaybackConfig::default(),
       audio: AudioConfig::default(),
@@ -261,6 +269,13 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+  /// Records `path` as the most recently opened script, deduplicating and capping to 8 entries.
+  pub fn push_recent_script(&mut self, path: PathBuf) {
+    self.recent_scripts.retain(|p| p != &path);
+    self.recent_scripts.insert(0, path);
+    self.recent_scripts.truncate(8);
+  }
+
   /// Returns the XDG-compliant configuration file path (`~/.config/kprompter/config.toml`).
   pub fn default_path() -> PathBuf {
     directories::BaseDirs::new()
@@ -334,5 +349,31 @@ impl AppConfig {
       return Err(err);
     }
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn push_recent_script_deduplicates_and_caps_at_eight() {
+    let mut cfg = AppConfig::default();
+    for i in 0..10 {
+      cfg.push_recent_script(PathBuf::from(format!("/tmp/script-{i}.md")));
+    }
+    assert_eq!(cfg.recent_scripts.len(), 8);
+    assert_eq!(cfg.recent_scripts[0], PathBuf::from("/tmp/script-9.md"));
+    cfg.push_recent_script(PathBuf::from("/tmp/script-5.md"));
+    assert_eq!(cfg.recent_scripts.len(), 8);
+    assert_eq!(cfg.recent_scripts[0], PathBuf::from("/tmp/script-5.md"));
+    assert_eq!(
+      cfg
+        .recent_scripts
+        .iter()
+        .filter(|p| **p == Path::new("/tmp/script-5.md"))
+        .count(),
+      1
+    );
   }
 }

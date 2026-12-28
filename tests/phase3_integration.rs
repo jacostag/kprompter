@@ -464,6 +464,7 @@ fn phase3_setup_hud_and_tray_render_expected_controls_and_constraints() {
     playback_mode: PlaybackMode::ManualWpm,
     mic_muted: false,
     voice_speaking: false,
+    voice_locked: true,
     voice_ready: false,
     webcam_mode: WebcamMode::Underlay,
   };

@@ -586,6 +586,9 @@ pub struct OverlayFrameParams {
   pub background_opacity: f32,
   pub reading_line_ratio: f32,
   pub padding_x: f32,
+  pub reading_max_width_px: u32,
+  pub eyeline_guide: bool,
+  pub countdown_flash: f32,
   pub mirror_horizontal: bool,
   pub mirror_vertical: bool,
   pub show_progress_eta: bool,
@@ -623,6 +626,9 @@ impl OverlayFrameParams {
       background_opacity: cfg.background_opacity,
       reading_line_ratio: cfg.reading_line_ratio,
       padding_x: cfg.font.padding_x,
+      reading_max_width_px: cfg.reading_max_width_px,
+      eyeline_guide: cfg.eyeline_guide,
+      countdown_flash: 0.0,
       mirror_horizontal: cfg.mirror_horizontal,
       mirror_vertical: cfg.mirror_vertical,
       show_progress_eta: cfg.playback.show_progress_eta,
@@ -647,6 +653,16 @@ impl OverlayFrameParams {
     self.voice_sync_active = active;
     self.voice_speaking = speaking && !mic_muted && self.playback_state == PlaybackState::Playing;
     self.mic_muted = mic_muted;
+    self
+  }
+
+  /// Sets the countdown-end visual border flash intensity (`0.0..=1.0`).
+  pub fn with_countdown_flash(mut self, flash: f32) -> Self {
+    self.countdown_flash = if flash.is_finite() {
+      flash.clamp(0.0, 1.0)
+    } else {
+      0.0
+    };
     self
   }
 }
@@ -1051,7 +1067,7 @@ impl OverlayRenderer {
     } else {
       (params.pip_side, params.pip_scale)
     };
-    let (text_left_logical, wrap_w) = if pip_active {
+    let (base_left, base_wrap_w) = if pip_active {
       let layout = compute_docked_pip_layout(logical_w, logical_h, pip_side, pip_scale, padding_x);
       (
         layout.text_left_logical,
@@ -1062,6 +1078,14 @@ impl OverlayRenderer {
         padding_x,
         (logical_w - 2.0 * padding_x).max(MIN_TEXT_WRAP_WIDTH),
       )
+    };
+    let (text_left_logical, wrap_w) = if params.reading_max_width_px > 0 {
+      let max_w = (params.reading_max_width_px as f32).max(MIN_TEXT_WRAP_WIDTH);
+      let clamped_w = base_wrap_w.min(max_w);
+      let extra = (base_wrap_w - clamped_w) * 0.5;
+      (base_left + extra, clamped_w)
+    } else {
+      (base_left, base_wrap_w)
     };
     if let Some((webcam_renderer, webcam_cfg)) = active_webcam {
       webcam_renderer.prepare_uniforms(
@@ -1089,11 +1113,22 @@ impl OverlayRenderer {
       }
     };
 
+    let mut border_rgba = palette.border_rgba;
+    if params.countdown_flash > 0.0 {
+      let f = params.countdown_flash.clamp(0.0, 1.0);
+      border_rgba = [
+        border_rgba[0] + (0.94 - border_rgba[0]) * f,
+        border_rgba[1] + (0.27 - border_rgba[1]) * f,
+        border_rgba[2] + (0.27 - border_rgba[2]) * f,
+        border_rgba[3] + (1.0 - border_rgba[3]) * f,
+      ];
+    }
+
     let uniforms = OverlayUniforms {
       bg_rgba: convert(palette.bg_rgba),
       reading_line_rgba: convert(palette.reading_line_rgba),
       corner_pill_rgba: convert(palette.corner_pill_rgba),
-      border_rgba: convert(palette.border_rgba),
+      border_rgba: convert(border_rgba),
       corner_pill_rect_px: [
         params.corner_pill.x as f32 * scale,
         params.corner_pill.y as f32 * scale,
@@ -1107,7 +1142,7 @@ impl OverlayRenderer {
         u32::from(params.click_through),
         u32::from(params.mirror_horizontal),
         u32::from(params.mirror_vertical),
-        0,
+        u32::from(params.eyeline_guide),
       ],
     };
     ctx

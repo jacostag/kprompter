@@ -7,7 +7,7 @@ struct OverlayUniforms {
   surface_size_px: vec2<f32>,
   reading_line_y_px: f32,
   corner_radius_px: f32,
-  // x: click_through (0/1), y: mirror_h (0/1), z: mirror_v (0/1), w: reserved
+  // x: click_through (0/1), y: mirror_h (0/1), z: mirror_v (0/1), w: eyeline_guide (0/1)
   flags: vec4<u32>,
 };
 
@@ -87,6 +87,16 @@ fn fs_scrim(in: FullscreenOut) -> @location(0) vec4<f32> {
       let pill_mask = 1.0 - smoothstep(-0.75, 0.75, pill_dist);
       out = over_premul(u.corner_pill_rgba * pill_mask, out);
     }
+  }
+
+  // Optional subtle top-center camera-lens eyeline notch.
+  if u.flags.w != 0u {
+    let dx = abs(px.x - u.surface_size_px.x * 0.5);
+    let dy = px.y;
+    let notch_h = max(8.0, u.surface_size_px.y * 0.035);
+    let half_w = max(0.0, (notch_h - dy) * 0.9);
+    let in_notch = select(0.0, 1.0 - smoothstep(half_w - 1.0, half_w + 0.5, dx), dy >= 0.0 && dy <= notch_h);
+    out = over_premul(u.reading_line_rgba * (in_notch * 0.85 * mask), out);
   }
 
   return out;

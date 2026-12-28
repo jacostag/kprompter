@@ -39,8 +39,8 @@ pub fn draw_overlay_hud(egui_ctx: &egui::Context, snapshot: &HudSnapshot) -> Vec
       .show_separator_line(false)
       .frame(frame)
       .show(ui, |ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-        ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+        ui.spacing_mut().button_padding = egui::vec2(5.0, 3.0);
 
         egui::ScrollArea::horizontal()
           .id_salt("kprompter_hud_scroll")
@@ -59,13 +59,17 @@ pub fn draw_overlay_hud(egui_ctx: &egui::Context, snapshot: &HudSnapshot) -> Vec
 
               if ui
                 .button("<<")
-                .on_hover_text("Rewind 3 lines (Left / PageUp or scroll wheel)")
+                .on_hover_text("Rewind sentence (Backspace)")
                 .clicked()
               {
-                actions.push(UiAction::StepScrollLines(-3));
+                actions.push(UiAction::RewindSentence);
               }
 
-              if ui.button("Reset").clicked() {
+              if ui
+                .button("Reset")
+                .on_hover_text("Restart from top with countdown (R / Home)")
+                .clicked()
+              {
                 actions.push(UiAction::Reset {
                   with_countdown: true,
                 });
@@ -95,17 +99,26 @@ pub fn draw_overlay_hud(egui_ctx: &egui::Context, snapshot: &HudSnapshot) -> Vec
               }
 
               if is_voice {
-                let (dot_rect, _) =
-                  ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                let dot_color = if snapshot.mic_muted {
-                  egui::Color32::from_rgb(239, 68, 68)
+                let (dot_color, dot_tip) = if snapshot.mic_muted {
+                  (egui::Color32::from_rgb(239, 68, 68), "Microphone muted")
+                } else if snapshot.voice_speaking && snapshot.voice_locked {
+                  (
+                    egui::Color32::from_rgb(52, 211, 153),
+                    "Voice Sync locked to script",
+                  )
                 } else if snapshot.voice_speaking {
-                  egui::Color32::from_rgb(52, 211, 153)
+                  (
+                    egui::Color32::from_rgb(245, 158, 11),
+                    "Speaking — holding / searching script",
+                  )
                 } else {
-                  egui::Color32::from_rgb(148, 163, 184)
+                  (egui::Color32::from_rgb(148, 163, 184), "Listening (idle)")
                 };
+                let (dot_rect, dot_resp) =
+                  ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                 ui.painter()
                   .circle_filled(dot_rect.center(), 4.0, dot_color);
+                dot_resp.on_hover_text(dot_tip);
               }
 
               let mic_label = if snapshot.mic_muted { "Muted" } else { "Mic" };
@@ -146,12 +159,17 @@ pub fn draw_overlay_hud(egui_ctx: &egui::Context, snapshot: &HudSnapshot) -> Vec
               }
 
               let ct_label = if snapshot.click_through {
-                "Click-Through (On)"
+                "Pass*"
               } else {
-                "Click-Through"
+                "Pass"
               };
               if ui
                 .selectable_label(snapshot.click_through, ct_label)
+                .on_hover_text(if snapshot.click_through {
+                  "Click-Through ON — click to make overlay interactive (C)"
+                } else {
+                  "Click-Through OFF — click to let clicks pass through (C)"
+                })
                 .clicked()
               {
                 actions.push(UiAction::ToggleClickThrough);

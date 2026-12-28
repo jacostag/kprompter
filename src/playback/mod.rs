@@ -62,6 +62,7 @@ pub struct PlaybackController {
   velocity: f32,
   current_token_idx: usize,
   voice_is_speaking: bool,
+  voice_confidence: f32,
   voice_wpm: f32,
   voice_anchor_y: f32,
   voice_lead_px: f32,
@@ -84,6 +85,7 @@ impl PlaybackController {
       velocity: 0.0,
       current_token_idx: 0,
       voice_is_speaking: false,
+      voice_confidence: 1.0,
       voice_wpm: 0.0,
       voice_anchor_y: 0.0,
       voice_lead_px: 0.0,
@@ -120,6 +122,11 @@ impl PlaybackController {
   /// Returns whether voice activity is currently active in voice-sync playback.
   pub fn is_voice_speaking(&self) -> bool {
     self.voice_is_speaking
+  }
+
+  /// Returns the latest alignment confidence reported by the speech worker (`0.0..=1.0`).
+  pub fn voice_confidence(&self) -> f32 {
+    self.voice_confidence
   }
 
   /// Clears active voice-speaking state without altering scroll position or target token.
@@ -322,6 +329,11 @@ impl PlaybackController {
     content_height: f32,
   ) {
     self.voice_is_speaking = cursor.is_speaking;
+    self.voice_confidence = if cursor.confidence.is_finite() {
+      cursor.confidence.clamp(0.0, 1.0)
+    } else {
+      0.0
+    };
     if cursor.speaking_rate_wpm.is_finite() && cursor.speaking_rate_wpm > 0.0 {
       self.voice_wpm = cursor.speaking_rate_wpm.clamp(VOICE_MIN_WPM, VOICE_MAX_WPM);
     }

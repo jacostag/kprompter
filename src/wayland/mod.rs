@@ -516,6 +516,8 @@ pub struct WaylandApp {
   config_save_after: Option<Instant>,
   last_tick: Instant,
   spring_settling_until: Option<Instant>,
+  countdown_flash_until: Option<Instant>,
+  last_camera_click_at: Option<Instant>,
   // Voice pipeline handles ordered strictly so speech worker stops before audio capture drops.
   speech_worker: Option<SpeechWorkerHandle>,
   audio_capture: Option<AudioCaptureHandle>,
@@ -749,6 +751,8 @@ impl WaylandApp {
       config_save_after: None,
       last_tick: Instant::now(),
       spring_settling_until: None,
+      countdown_flash_until: None,
+      last_camera_click_at: None,
       speech_worker: None,
       audio_capture: None,
       audio_consumer: None,
@@ -971,9 +975,13 @@ impl WaylandApp {
 
   /// Returns true when the scroll spring is still in its post-jump settling window.
   pub fn is_spring_settling(&self) -> bool {
+    let now = Instant::now();
     self
       .spring_settling_until
-      .is_some_and(|deadline| Instant::now() < deadline)
+      .is_some_and(|deadline| now < deadline)
+      || self
+        .countdown_flash_until
+        .is_some_and(|deadline| now < deadline)
   }
 
   /// Returns a shared reference to the parsed [`ScriptDocument`].
@@ -1070,7 +1078,59 @@ impl WaylandApp {
       self.handle_ui_action(UiAction::Quit);
       return true;
     }
+    if ctrl {
+      match keysym {
+        Keysym::Up => {
+          self.handle_ui_action(UiAction::JumpPrevHeading);
+          return true;
+        }
+        Keysym::Down => {
+          self.handle_ui_action(UiAction::JumpNextHeading);
+          return true;
+        }
+        Keysym::plus | Keysym::equal | Keysym::KP_Add => {
+          self.adjust_font_size(2.0);
+          return true;
+        }
+        Keysym::minus | Keysym::KP_Subtract => {
+          self.adjust_font_size(-2.0);
+          return true;
+        }
+        _ => {}
+      }
+    }
     false
+  }
+
+  fn adjust_font_size(&mut self, delta: f32) {
+    let next = (self.config.font.base_size_px + delta).clamp(16.0, 96.0);
+    if (next - self.config.font.base_size_px).abs() > f32::EPSILON {
+      self.config.font.base_size_px = next;
+      self.needs_relayout = true;
+      self.needs_redraw = true;
+      self.mark_config_dirty();
+    }
+  }
+
+  fn adjust_background_opacity(&mut self, delta: f32) {
+    let next = (self.config.background_opacity + delta).clamp(0.15, 1.0);
+    if (next - self.config.background_opacity).abs() > f32::EPSILON {
+      self.config.background_opacity = next;
+      self.needs_redraw = true;
+      self.mark_config_dirty();
+    }
+  }
+
+  fn mark_config_dirty(&mut self) {
+    self.config_dirty = true;
+    self.config_save_after = Some(Instant::now() + CONFIG_SAVE_DEBOUNCE);
+    if let Some(rt) = &mut self.wayland
+      && let Some(setup) = &mut rt.setup_window
+    {
+      setup.state.draft_config = self.config.clone();
+      setup.needs_redraw = true;
+    }
+    self.ensure_config_save_timer();
   }
 
   /// Dispatches an overlay keyboard shortcut (`Space`, `Up`/`Down`, `Left`/`Right`, `PageUp`/`PageDown`, `[`/`]`, `1`-`9`, `R`/`Home`, `C`, `S`, `Escape`).
@@ -1085,6 +1145,7 @@ impl WaylandApp {
       Keysym::Page_Down => self.handle_ui_action(UiAction::StepScrollLines(6)),
       Keysym::bracketleft => self.handle_ui_action(UiAction::JumpPrevHeading),
       Keysym::bracketright => self.handle_ui_action(UiAction::JumpNextHeading),
+      Keysym::BackSpace => self.handle_ui_action(UiAction::RewindSentence),
       Keysym::_1 => self.handle_ui_action(UiAction::JumpHeading(1)),
       Keysym::_2 => self.handle_ui_action(UiAction::JumpHeading(2)),
       Keysym::_3 => self.handle_ui_action(UiAction::JumpHeading(3)),
@@ -1284,6 +1345,21 @@ impl WaylandApp {
       UiAction::JumpPrevHeading => {
         self.jump_prev_heading();
       }
+      UiAction::RewindSentence => {
+        if let Some(target) = self
+          .script_doc
+          .prev_sentence_token_index(self.playback.current_token_idx())
+        {
+          self.pending_reanchor_token = None;
+          let reading_line_y = self.reading_line_y();
+          self
+            .playback
+            .set_target_token(target, &self.script_doc.tokens, reading_line_y);
+          self.notify_speech_manual_jump(target);
+          self.mark_spring_settling();
+          self.needs_redraw = true;
+        }
+      }
       UiAction::LoadScriptFile(path) => {
         self.load_script_from_path(path);
       }
@@ -1389,6 +1465,8 @@ impl WaylandApp {
     self.needs_relayout = true;
     self.needs_redraw = true;
     if let Some(file_path) = path.clone() {
+      self.config.push_recent_script(file_path.clone());
+      self.mark_config_dirty();
       self.start_script_watcher(file_path);
     } else if let Some(rt) = &mut self.wayland {
       rt.script_watcher = None;
@@ -2781,6 +2859,8 @@ impl WaylandApp {
       config_save_after: None,
       last_tick: Instant::now(),
       spring_settling_until: None,
+      countdown_flash_until: None,
+      last_camera_click_at: None,
       speech_worker: None,
       audio_capture: None,
       audio_consumer: None,
@@ -2927,9 +3007,13 @@ impl WaylandApp {
     if self.drag.is_active() || self.playback.is_settling() || self.has_new_video_frame() {
       return true;
     }
+    let now = Instant::now();
     self
       .spring_settling_until
-      .is_some_and(|deadline| Instant::now() < deadline)
+      .is_some_and(|deadline| now < deadline)
+      || self
+        .countdown_flash_until
+        .is_some_and(|deadline| now < deadline)
   }
 
   fn mark_spring_settling(&mut self) {
@@ -3739,6 +3823,9 @@ impl WaylandApp {
       self.content_height,
     );
     if was_countdown && self.playback.state() == PlaybackState::Playing {
+      if self.config.playback.countdown_flash {
+        self.countdown_flash_until = Some(Instant::now() + Duration::from_millis(450));
+      }
       self.sync_speech_worker_paused();
       self.notify_speech_manual_jump(self.playback.current_token_idx());
     }
@@ -3972,6 +4059,15 @@ impl WaylandApp {
       InputRegionState::corner_pill_rect(self.logical_size.0 as i32, self.logical_size.1 as i32);
     let voice_active = self.playback.mode() == PlaybackMode::VoiceSync;
     let voice_speaking = self.effective_voice_speaking();
+    let flash = self
+      .countdown_flash_until
+      .map(|until| {
+        let rem = until
+          .saturating_duration_since(Instant::now())
+          .as_secs_f32();
+        (rem / 0.45).clamp(0.0, 1.0)
+      })
+      .unwrap_or(0.0);
     OverlayFrameParams::from_config(
       &self.config,
       self.scale.scale_factor(),
@@ -3983,6 +4079,7 @@ impl WaylandApp {
       corner_pill,
     )
     .with_voice_status(voice_active, voice_speaking, self.config.audio.muted)
+    .with_countdown_flash(flash)
   }
 
   fn build_hud_snapshot(&self) -> HudSnapshot {
@@ -4003,6 +4100,7 @@ impl WaylandApp {
       playback_mode: self.playback.mode(),
       mic_muted: self.config.audio.muted,
       voice_speaking,
+      voice_locked: self.playback.voice_confidence() >= 0.45,
       voice_ready: self.voice_ready(),
       webcam_mode: self.config.webcam.mode,
     }
@@ -4895,6 +4993,19 @@ impl WaylandApp {
           0.0
         };
         if dy_px.abs() > f32::EPSILON {
+          let (ctrl, alt) = self
+            .wayland
+            .as_ref()
+            .map(|rt| (rt.egui_modifiers.ctrl, rt.egui_modifiers.alt))
+            .unwrap_or((false, false));
+          if ctrl {
+            self.adjust_font_size(if dy_px < 0.0 { 2.0 } else { -2.0 });
+            return;
+          }
+          if alt {
+            self.adjust_background_opacity(if dy_px < 0.0 { 0.05 } else { -0.05 });
+            return;
+          }
           self.pending_reanchor_token = None;
           let reading_line_y = self.reading_line_y();
           self.playback.manual_scroll_delta(
@@ -5853,6 +5964,44 @@ impl KeyboardHandler for WaylandApp {
   }
 }
 
+impl WaylandApp {
+  fn handle_camera_pointer_event(&mut self, event: &PointerEvent) {
+    let PointerEventKind::Press { button, .. } = event.kind else {
+      return;
+    };
+    const BTN_RIGHT: u32 = 273;
+    if button == BTN_LEFT {
+      let now = Instant::now();
+      let is_double = self
+        .last_camera_click_at
+        .is_some_and(|prev| now.saturating_duration_since(prev) <= Duration::from_millis(400));
+      if is_double {
+        self.last_camera_click_at = None;
+        self.config.webcam.mirror_self_view = !self.config.webcam.mirror_self_view;
+        self.mark_config_dirty();
+        if let Some(rt) = &mut self.wayland
+          && let Some(cam) = &mut rt.camera_window
+        {
+          cam.needs_redraw = true;
+        }
+      } else {
+        self.last_camera_click_at = Some(now);
+      }
+    } else if button == BTN_RIGHT
+      && let Some(rt) = &mut self.wayland
+      && let Some(cam) = &mut rt.camera_window
+    {
+      let w = cam.logical_size.0.max(CAMERA_MIN_WIDTH);
+      let h = ((w as f32 * 9.0 / 16.0).round() as u32).max(CAMERA_MIN_HEIGHT);
+      if (w, h) != cam.logical_size {
+        cam.logical_size = (w, h);
+        cam.size_dirty = true;
+        cam.needs_redraw = true;
+      }
+    }
+  }
+}
+
 impl PointerHandler for WaylandApp {
   fn pointer_frame(
     &mut self,
@@ -5867,10 +6016,19 @@ impl PointerHandler for WaylandApp {
       .as_ref()
       .and_then(|rt| rt.setup_window.as_ref())
       .map(|s| s.wl_surface().clone());
+    let camera_surface = self
+      .wayland
+      .as_ref()
+      .and_then(|rt| rt.camera_window.as_ref())
+      .map(|c| c.wl_surface().clone());
 
     for event in events {
       if setup_surface.as_ref() == Some(&event.surface) {
         self.handle_setup_pointer_event(event);
+        continue;
+      }
+      if camera_surface.as_ref() == Some(&event.surface) {
+        self.handle_camera_pointer_event(event);
         continue;
       }
       if overlay_surface.as_ref() == Some(&event.surface) {

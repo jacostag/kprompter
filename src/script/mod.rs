@@ -70,6 +70,24 @@ impl ScriptDocument {
       .find(|(token_idx, _)| *token_idx < current_token_idx)
       .map(|(token_idx, _)| token_idx)
   }
+
+  /// Returns the token index at the start of the previous sentence before `current_token_idx`.
+  pub fn prev_sentence_token_index(&self, current_token_idx: usize) -> Option<usize> {
+    if self.tokens.is_empty() || current_token_idx == 0 {
+      return Some(0);
+    }
+    let end = current_token_idx.min(self.tokens.len());
+    // Step back at least two tokens so being right at a sentence start rewinds to the one before it.
+    let mut i = end.saturating_sub(2);
+    while i > 0 {
+      let prev = self.tokens[i - 1].raw_text.trim_end();
+      if prev.ends_with('.') || prev.ends_with('!') || prev.ends_with('?') {
+        return Some(i);
+      }
+      i -= 1;
+    }
+    Some(0)
+  }
 }
 
 /// Structural Markdown block containing styled inline spans.
@@ -199,4 +217,18 @@ pub fn reanchor_cursor(
   }
 
   best.map_or(0, |(_, _, _, idx)| idx)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn prev_sentence_token_index_rewinds_across_punctuation() {
+    let doc = parse_markdown("First sentence. Second sentence! Third line?", false);
+    assert_eq!(doc.prev_sentence_token_index(0), Some(0));
+    assert_eq!(doc.prev_sentence_token_index(1), Some(0));
+    assert_eq!(doc.prev_sentence_token_index(3), Some(0));
+    assert_eq!(doc.prev_sentence_token_index(5), Some(2));
+  }
 }
