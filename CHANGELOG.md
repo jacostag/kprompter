@@ -2,6 +2,15 @@
 
 All notable user-facing changes to Kprompter are documented in this file.
 
+## [v0.2.0] - 2026-12-27
+
+- **Smoother Window Resizing:** Dragging to resize the Settings window and the detached Camera window is now smooth and responsive instead of choppy.
+- **Eyeline Guide & Reading Width:** Added a subtle top-center eyeline notch to keep your gaze near the webcam, plus a configurable maximum reading width with a live 3-line preview in Settings → Appearance.
+- **Easier Navigation & Quick Adjustments:** Press `Backspace` to rewind one sentence, `Ctrl+Up`/`Ctrl+Down` to jump between sections, `Ctrl+Scroll` or `Ctrl+±` to resize text, and `Alt+Scroll` to adjust background opacity on the fly.
+- **Better Script & Camera Controls:** Settings now shows word count and estimated read time, a Recent Scripts dropdown, Prev/Next Section buttons, a Reset Defaults button, and a quick link when Voice Sync needs mic setup. Double-click the detached Camera window to mirror it, or right-click to snap it to 16:9.
+- **Clearer Status Feedback:** The overlay status dot now shows voice-sync lock confidence (green = locked, amber = speaking/searching, grey = idle, red = muted), and an optional subtle border flash signals the end of the countdown.
+- **Smaller Download & Faster Footprint:** Optimized the Linux release binary from 56 MB down to 46 MB.
+
 ## [v0.1.1] - 2026-12-18
 
 - **Custom Markdown & Heading Colors:** Configure separate colors for Headings (`H1`), Subheadings (`H2`–`H6`), Bold, Italic, and Bold-Italic text in Settings → Appearance.

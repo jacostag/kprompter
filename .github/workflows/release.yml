@@ -506,9 +506,7 @@ jobs:
             /^## / && found { exit }
             found { print }
           ' CHANGELOG.md > /tmp/release-notes.md
-          if [ ! -s /tmp/release-notes.md ]; then
-            echo "Kprompter ${TAG} Linux release packages." > /tmp/release-notes.md
-          fi
+          test -s /tmp/release-notes.md || { echo "Missing CHANGELOG.md section for ${TAG}" >&2; exit 1; }
           cat /tmp/release-notes.md
 
       - name: Publish single versioned Latest GitHub Release
