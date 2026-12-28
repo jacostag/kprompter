@@ -207,7 +207,8 @@ jobs:
           ! readelf -S "${SRC}/bin/kprompter" | grep -Eq '\.debug_|\.symtab'
 
           mkdir -p out
-          nfpm package --config nfpm.yaml --packager deb --target "out/kprompter_${VERSION}_amd64.deb"
+          sed "s/\${VERSION}/${VERSION}/g" nfpm.yaml > /tmp/nfpm.yaml
+          nfpm package --config /tmp/nfpm.yaml --packager deb --target "out/kprompter_${VERSION}_amd64.deb"
 
           sudo apt-get update
           sudo apt-get install -y "./out/kprompter_${VERSION}_amd64.deb"
@@ -262,7 +263,8 @@ jobs:
           ! readelf -S "${SRC}/bin/kprompter" | grep -Eq '\.debug_|\.symtab'
 
           mkdir -p out
-          nfpm package --config nfpm.yaml --packager rpm --target "out/kprompter-${VERSION}-1.x86_64.rpm"
+          sed "s/\${VERSION}/${VERSION}/g" nfpm.yaml > /tmp/nfpm.yaml
+          nfpm package --config /tmp/nfpm.yaml --packager rpm --target "out/kprompter-${VERSION}-1.x86_64.rpm"
 
           dnf install -y out/kprompter-*.rpm
           kprompter --version
