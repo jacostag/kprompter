@@ -22,8 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  test:
-    name: Test & Derive Version
+  version:
+    name: Derive Version
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -42,6 +42,13 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Detected Kprompter version: ${VERSION}"
 
+  test:
+    name: Format, Clippy & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
@@ -49,13 +56,20 @@ jobs:
             build-essential clang cmake pkg-config \
             libpipewire-0.3-dev libclang-dev libwayland-dev libxkbcommon-dev libvulkan-dev
 
-      - name: Ensure Rust toolchain is up to date
-        run: |
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup component add rustfmt clippy
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache sherpa-onnx static archive
+        id: sherpa-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/sherpa-archive
+          key: sherpa-onnx-v2.0.4-linux-x64-static-lib
 
       - name: Pre-fetch sherpa-onnx static archive with retries
+        if: steps.sherpa-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p /tmp/sherpa-archive
           curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
@@ -64,19 +78,25 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: true
+          shared-key: linux-x86_64
 
       - name: Format, Clippy & Test
         env:
           SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
         run: |
-          cargo clean -p sherpa-onnx-sys
+          if [ ! -f target/sherpa-onnx-prebuilt/sherpa-onnx-v2.0.4-linux-x64-static-lib/lib/libsherpa-onnx-c-api.a ]; then
+            rm -rf target/sherpa-onnx-prebuilt
+            cargo clean -p sherpa-onnx-sys
+          fi
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
 
   build-tarball:
     name: Release Tarball (x86_64)
-    needs: test
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -89,12 +109,18 @@ jobs:
             build-essential clang cmake pkg-config file binutils \
             libpipewire-0.3-dev libclang-dev libwayland-dev libxkbcommon-dev libvulkan-dev
 
-      - name: Ensure Rust toolchain is up to date
-        run: |
-          rustup update stable --no-self-update
-          rustup default stable
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache sherpa-onnx static archive
+        id: sherpa-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/sherpa-archive
+          key: sherpa-onnx-v2.0.4-linux-x64-static-lib
 
       - name: Pre-fetch sherpa-onnx static archive with retries
+        if: steps.sherpa-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p /tmp/sherpa-archive
           curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
@@ -103,12 +129,18 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: true
+          shared-key: linux-x86_64
 
       - name: Build stripped Release binary (no debug info)
         env:
           SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
         run: |
-          cargo clean --release -p sherpa-onnx-sys
+          if [ ! -f target/sherpa-onnx-prebuilt/sherpa-onnx-v2.0.4-linux-x64-static-lib/lib/libsherpa-onnx-c-api.a ]; then
+            rm -rf target/sherpa-onnx-prebuilt
+            cargo clean --release -p sherpa-onnx-sys
+          fi
           cargo build --release --locked
 
       - name: Verify stripped Release binary
@@ -129,7 +161,7 @@ jobs:
 
       - name: Package portable tar.gz with install/uninstall scripts
         env:
-          VERSION: ${{ needs.test.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           PKG_DIR="kprompter-${VERSION}-linux-x86_64"
           mkdir -p "${PKG_DIR}/bin" "${PKG_DIR}/share/applications" "${PKG_DIR}/share/icons"
@@ -182,7 +214,7 @@ jobs:
 
   package-deb:
     name: Debian / Ubuntu (.deb)
-    needs: [test, build-tarball]
+    needs: [version, build-tarball]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout nfpm.yaml
@@ -208,7 +240,7 @@ jobs:
       - name: Build and verify .deb package
         shell: bash
         env:
-          VERSION: ${{ needs.test.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           tar -xf "dist/kprompter-${VERSION}-linux-x86_64.tar.gz"
           SRC="kprompter-${VERSION}-linux-x86_64"
@@ -245,7 +277,7 @@ jobs:
 
   package-rpm:
     name: Fedora (.rpm)
-    needs: [test, build-tarball]
+    needs: [version, build-tarball]
     runs-on: ubuntu-latest
     container:
       image: fedora:latest
@@ -274,7 +306,7 @@ jobs:
       - name: Build and verify .rpm package
         shell: bash
         env:
-          VERSION: ${{ needs.test.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           tar -xf "dist/kprompter-${VERSION}-linux-x86_64.tar.gz"
           SRC="kprompter-${VERSION}-linux-x86_64"
@@ -310,7 +342,7 @@ jobs:
 
   package-arch-bin:
     name: Arch Linux -bin (.pkg.tar.zst)
-    needs: [test, build-tarball]
+    needs: [version, build-tarball]
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
@@ -339,7 +371,7 @@ jobs:
       - name: Build and verify Arch -bin package
         shell: bash
         env:
-          VERSION: ${{ needs.test.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           tar -xf "dist/kprompter-${VERSION}-linux-x86_64.tar.gz"
           SRC="kprompter-${VERSION}-linux-x86_64"
@@ -375,7 +407,7 @@ jobs:
 
   package-arch-source:
     name: Arch Linux Source (.pkg.tar.zst)
-    needs: test
+    needs: version
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
@@ -401,7 +433,7 @@ jobs:
       - name: Build and verify Arch source package
         shell: bash
         env:
-          VERSION: ${{ needs.test.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           mkdir -p /tmp/arch-src/src/kprompter
           cp -a Cargo.toml Cargo.lock LICENSE src assets /tmp/arch-src/src/kprompter/
@@ -440,7 +472,7 @@ jobs:
 
   package-appimage:
     name: AppImage (x86_64)
-    needs: [test, build-tarball]
+    needs: [version, build-tarball]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout AppImage AppRun
@@ -463,7 +495,7 @@ jobs:
 
       - name: Build thin AppImage
         env:
-          VERSION: ${{ needs.test.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
           ARCH: x86_64
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
@@ -504,7 +536,7 @@ jobs:
 
   package-flatpak:
     name: Flatpak (.flatpak)
-    needs: [test, build-tarball]
+    needs: [version, build-tarball]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Flatpak manifest and metainfo
@@ -527,7 +559,7 @@ jobs:
 
       - name: Build and bundle Flatpak
         env:
-          VERSION: ${{ needs.test.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           mkdir -p /tmp/flatpak out
           tar -xf "dist/kprompter-${VERSION}-linux-x86_64.tar.gz" -C /tmp/flatpak
@@ -546,7 +578,7 @@ jobs:
 
   package-snap:
     name: Snap (.snap)
-    needs: [test, build-tarball]
+    needs: [version, build-tarball]
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout Snap manifest
@@ -567,7 +599,7 @@ jobs:
 
       - name: Build strict Snap package
         env:
-          VERSION: ${{ needs.test.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           mkdir -p /tmp/snap/snap out
           tar -xf "dist/kprompter-${VERSION}-linux-x86_64.tar.gz" -C /tmp/snap
@@ -584,7 +616,7 @@ jobs:
 
   check-nix:
     name: Nix Flake Check & Build (x86_64-linux)
-    needs: [test]
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -600,14 +632,14 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [test, build-tarball, package-deb, package-rpm, package-arch-bin, package-arch-source, package-appimage, package-flatpak, package-snap, check-nix]
+    needs: [version, test, build-tarball, package-deb, package-rpm, package-arch-bin, package-arch-source, package-appimage, package-flatpak, package-snap, check-nix]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
-      VERSION: ${{ needs.test.outputs.version }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout CHANGELOG.md
         uses: actions/checkout@v7
