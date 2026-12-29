@@ -41,6 +41,8 @@
         LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
 
         preBuild = ''
+          unset AWS_LC_SYS_USE_SYSTEM
+          export AWS_LC_SYS_STATIC=1
           mkdir -p "$TMPDIR/sherpa-archive"
           cp "${sherpaOnnxArchive}" "$TMPDIR/sherpa-archive/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2"
           export SHERPA_ONNX_ARCHIVE_DIR="$TMPDIR/sherpa-archive"

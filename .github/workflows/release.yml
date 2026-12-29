@@ -508,7 +508,9 @@ jobs:
           path: dist
 
       - name: Install snapcraft
-        run: sudo snap install snapcraft --classic
+        run: |
+          sudo apt-get update
+          sudo snap install snapcraft --classic
 
       - name: Build strict Snap package
         env:
