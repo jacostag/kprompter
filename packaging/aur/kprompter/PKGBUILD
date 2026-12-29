@@ -1,0 +1,27 @@
+# Maintainer: jacostag <5092159+jacostag@users.noreply.github.com>
+pkgname=kprompter
+pkgver=${VERSION}
+pkgrel=1
+pkgdesc="Native Wayland voice-synced teleprompter overlay"
+arch=('x86_64')
+url="https://github.com/jacostag/kprompter"
+license=('GPL-3.0-or-later')
+depends=('pipewire' 'libxkbcommon' 'wayland' 'vulkan-icd-loader')
+makedepends=('rust' 'clang' 'cmake' 'pkgconf')
+options=('!lto' '!debug' 'strip')
+
+build() {
+  cd "${srcdir}/kprompter"
+  SHERPA_ONNX_ARCHIVE_DIR=/tmp/sherpa-archive cargo build --release --locked
+}
+
+package() {
+  cd "${srcdir}/kprompter"
+  install -Dm755 target/release/kprompter "${pkgdir}/usr/bin/kprompter"
+  install -Dm644 assets/org.kprompter.Kprompter.desktop "${pkgdir}/usr/share/applications/org.kprompter.Kprompter.desktop"
+  install -Dm644 assets/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg"
+  install -Dm644 assets/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png "${pkgdir}/usr/share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png"
+  install -Dm644 assets/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png "${pkgdir}/usr/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png"
+  install -Dm644 assets/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png "${pkgdir}/usr/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

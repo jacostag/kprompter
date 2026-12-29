@@ -1,0 +1,19 @@
+pkgbase = kprompter-bin
+	pkgdesc = Native Wayland voice-synced teleprompter overlay (prebuilt release binary)
+	pkgver = ${VERSION}
+	pkgrel = 1
+	url = https://github.com/jacostag/kprompter
+	arch = x86_64
+	license = GPL-3.0-or-later
+	depends = pipewire
+	depends = libxkbcommon
+	depends = wayland
+	depends = vulkan-icd-loader
+	provides = kprompter
+	conflicts = kprompter
+	options = !debug
+	options = strip
+	source = kprompter-${VERSION}-linux-x86_64.tar.gz
+	sha256sums = SKIP
+
+pkgname = kprompter-bin

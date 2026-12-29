@@ -284,6 +284,11 @@ jobs:
     container:
       image: archlinux:latest
     steps:
+      - name: Checkout AUR template
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: packaging/aur/kprompter-bin
+
       - name: Download release tarball
         uses: actions/download-artifact@v8
         with:
@@ -301,35 +306,7 @@ jobs:
         run: |
           mkdir -p /tmp/arch-bin
           cp "dist/kprompter-${VERSION}-linux-x86_64.tar.gz" /tmp/arch-bin/
-
-          cat > /tmp/arch-bin/PKGBUILD <<EOF
-          # Maintainer: jacostag <5092159+jacostag@users.noreply.github.com>
-          pkgname=kprompter-bin
-          pkgver=${VERSION}
-          pkgrel=1
-          pkgdesc="Native Wayland voice-synced teleprompter overlay (prebuilt release binary)"
-          arch=('x86_64')
-          url="https://github.com/jacostag/kprompter"
-          license=('GPL-3.0-or-later')
-          depends=('pipewire' 'libxkbcommon' 'wayland' 'vulkan-icd-loader')
-          provides=('kprompter')
-          conflicts=('kprompter')
-          options=('!debug' 'strip')
-          source=("kprompter-${VERSION}-linux-x86_64.tar.gz")
-          sha256sums=('SKIP')
-
-          package() {
-            cd "\${srcdir}/kprompter-\${pkgver}-linux-x86_64"
-            install -Dm755 bin/kprompter "\${pkgdir}/usr/bin/kprompter"
-            install -Dm644 share/applications/org.kprompter.Kprompter.desktop "\${pkgdir}/usr/share/applications/org.kprompter.Kprompter.desktop"
-            install -Dm644 share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg "\${pkgdir}/usr/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg"
-            install -Dm644 share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png "\${pkgdir}/usr/share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png"
-            install -Dm644 share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png "\${pkgdir}/usr/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png"
-            install -Dm644 share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png "\${pkgdir}/usr/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png"
-            install -Dm644 LICENSE "\${pkgdir}/usr/share/licenses/\${pkgname}/LICENSE"
-          }
-          EOF
-          sed -i 's/^          //' /tmp/arch-bin/PKGBUILD
+          sed "s/\${VERSION}/${VERSION}/g" packaging/aur/kprompter-bin/PKGBUILD > /tmp/arch-bin/PKGBUILD
           chown -R builder:builder /tmp/arch-bin
 
           su - builder -c "cd /tmp/arch-bin && makepkg -f -d --noconfirm"
@@ -384,37 +361,7 @@ jobs:
         run: |
           mkdir -p /tmp/arch-src/src/kprompter
           cp -a Cargo.toml Cargo.lock LICENSE src assets /tmp/arch-src/src/kprompter/
-
-          cat > /tmp/arch-src/PKGBUILD <<EOF
-          # Maintainer: jacostag <5092159+jacostag@users.noreply.github.com>
-          pkgname=kprompter
-          pkgver=${VERSION}
-          pkgrel=1
-          pkgdesc="Native Wayland voice-synced teleprompter overlay"
-          arch=('x86_64')
-          url="https://github.com/jacostag/kprompter"
-          license=('GPL-3.0-or-later')
-          depends=('pipewire' 'libxkbcommon' 'wayland' 'vulkan-icd-loader')
-          makedepends=('rust' 'clang' 'cmake' 'pkgconf')
-          options=('!lto' '!debug' 'strip')
-
-          build() {
-            cd "\${srcdir}/kprompter"
-            SHERPA_ONNX_ARCHIVE_DIR=/tmp/sherpa-archive cargo build --release --locked
-          }
-
-          package() {
-            cd "\${srcdir}/kprompter"
-            install -Dm755 target/release/kprompter "\${pkgdir}/usr/bin/kprompter"
-            install -Dm644 assets/org.kprompter.Kprompter.desktop "\${pkgdir}/usr/share/applications/org.kprompter.Kprompter.desktop"
-            install -Dm644 assets/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg "\${pkgdir}/usr/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg"
-            install -Dm644 assets/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png "\${pkgdir}/usr/share/icons/hicolor/48x48/apps/org.kprompter.Kprompter.png"
-            install -Dm644 assets/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png "\${pkgdir}/usr/share/icons/hicolor/128x128/apps/org.kprompter.Kprompter.png"
-            install -Dm644 assets/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png "\${pkgdir}/usr/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png"
-            install -Dm644 LICENSE "\${pkgdir}/usr/share/licenses/\${pkgname}/LICENSE"
-          }
-          EOF
-          sed -i 's/^          //' /tmp/arch-src/PKGBUILD
+          sed "s/\${VERSION}/${VERSION}/g" packaging/aur/kprompter/PKGBUILD > /tmp/arch-src/PKGBUILD
           chown -R builder:builder /tmp/arch-src
 
           su - builder -c "cd /tmp/arch-src && makepkg -f -e --noconfirm"
@@ -438,9 +385,166 @@ jobs:
           name: pkg-arch-source
           path: out/*.pkg.tar.zst
 
+  package-appimage:
+    name: AppImage (x86_64)
+    needs: [test, build-tarball]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout AppImage AppRun
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: packaging/appimage
+
+      - name: Download release tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: pkg-tarball
+          path: dist
+
+      - name: Install appimagetool
+        run: |
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+
+      - name: Build thin AppImage
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
+          ARCH: x86_64
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          tar -xf "dist/kprompter-${VERSION}-linux-x86_64.tar.gz"
+          SRC="kprompter-${VERSION}-linux-x86_64"
+          test -d "${SRC}"
+
+          FILE_OUT="$(file "${SRC}/bin/kprompter")"
+          grep -q "stripped" <<< "$FILE_OUT"
+          if grep -q "not stripped" <<< "$FILE_OUT"; then
+            echo "ERROR: release binary is not stripped" >&2
+            exit 1
+          fi
+          if grep -Eq '\.debug_|\.symtab' < <(readelf -S "${SRC}/bin/kprompter"); then
+            echo "ERROR: release binary contains debug or symbol sections" >&2
+            exit 1
+          fi
+
+          APPDIR="/tmp/Kprompter.AppDir"
+          rm -rf "${APPDIR}"
+          mkdir -p "${APPDIR}/usr/bin" "${APPDIR}/usr/share/applications" "${APPDIR}/usr/share/icons"
+          install -Dm755 packaging/appimage/AppRun "${APPDIR}/AppRun"
+          install -Dm755 "${SRC}/bin/kprompter" "${APPDIR}/usr/bin/kprompter"
+          install -Dm644 "${SRC}/share/applications/org.kprompter.Kprompter.desktop" "${APPDIR}/org.kprompter.Kprompter.desktop"
+          install -Dm644 "${SRC}/share/applications/org.kprompter.Kprompter.desktop" "${APPDIR}/usr/share/applications/org.kprompter.Kprompter.desktop"
+          cp -R "${SRC}/share/icons/hicolor" "${APPDIR}/usr/share/icons/"
+          install -Dm644 "${SRC}/share/icons/hicolor/256x256/apps/org.kprompter.Kprompter.png" "${APPDIR}/org.kprompter.Kprompter.png"
+
+          mkdir -p out
+          /tmp/appimagetool "${APPDIR}" "out/kprompter-${VERSION}-x86_64.AppImage"
+          ls -lh out/
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-appimage
+          path: out/*.AppImage
+
+  package-flatpak:
+    name: Flatpak (.flatpak)
+    needs: [test, build-tarball]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Flatpak manifest and metainfo
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: packaging/flatpak
+
+      - name: Download release tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: pkg-tarball
+          path: dist
+
+      - name: Install Flatpak runtime and builder
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
+
+      - name: Build and bundle Flatpak
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
+        run: |
+          mkdir -p /tmp/flatpak out
+          tar -xf "dist/kprompter-${VERSION}-linux-x86_64.tar.gz" -C /tmp/flatpak
+          sed "s/\${VERSION}/${VERSION}/g" packaging/flatpak/org.kprompter.Kprompter.metainfo.xml > /tmp/flatpak/org.kprompter.Kprompter.metainfo.xml
+          sed "s/\${VERSION}/${VERSION}/g" packaging/flatpak/org.kprompter.Kprompter.yml > /tmp/flatpak/org.kprompter.Kprompter.yml
+
+          flatpak-builder --user --force-clean --repo=/tmp/flatpak/repo /tmp/flatpak/build-dir /tmp/flatpak/org.kprompter.Kprompter.yml
+          flatpak build-bundle /tmp/flatpak/repo "out/kprompter-${VERSION}-x86_64.flatpak" org.kprompter.Kprompter
+          ls -lh out/
+
+      - name: Upload Flatpak artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-flatpak
+          path: out/*.flatpak
+
+  package-snap:
+    name: Snap (.snap)
+    needs: [test, build-tarball]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Snap manifest
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: packaging/snap
+
+      - name: Download release tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: pkg-tarball
+          path: dist
+
+      - name: Install snapcraft
+        run: sudo snap install snapcraft --classic
+
+      - name: Build strict Snap package
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
+        run: |
+          mkdir -p /tmp/snap/snap out
+          tar -xf "dist/kprompter-${VERSION}-linux-x86_64.tar.gz" -C /tmp/snap
+          sed "s/\${VERSION}/${VERSION}/g" packaging/snap/snapcraft.yaml > /tmp/snap/snap/snapcraft.yaml
+          (cd /tmp/snap && snapcraft pack --destructive-mode --output "${GITHUB_WORKSPACE}/out/kprompter_${VERSION}_amd64.snap")
+          ls -lh out/
+
+      - name: Upload Snap artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-snap
+          path: out/*.snap
+
+  check-nix:
+    name: Nix Flake Check & Build (x86_64-linux)
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@v17
+
+      - name: Check and build Nix flake
+        run: |
+          nix flake check
+          nix build --no-link
+
   release:
     name: Publish GitHub Release
-    needs: [test, build-tarball, package-deb, package-rpm, package-arch-bin, package-arch-source]
+    needs: [test, build-tarball, package-deb, package-rpm, package-arch-bin, package-arch-source, package-appimage, package-flatpak, package-snap, check-nix]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -1,0 +1,20 @@
+pkgbase = kprompter
+	pkgdesc = Native Wayland voice-synced teleprompter overlay
+	pkgver = ${VERSION}
+	pkgrel = 1
+	url = https://github.com/jacostag/kprompter
+	arch = x86_64
+	license = GPL-3.0-or-later
+	makedepends = rust
+	makedepends = clang
+	makedepends = cmake
+	makedepends = pkgconf
+	depends = pipewire
+	depends = libxkbcommon
+	depends = wayland
+	depends = vulkan-icd-loader
+	options = !lto
+	options = !debug
+	options = strip
+
+pkgname = kprompter

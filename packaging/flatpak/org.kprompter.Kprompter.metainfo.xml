@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.kprompter.Kprompter</id>
+  <name>Kprompter</name>
+  <summary>Native Wayland voice-synced teleprompter overlay for podcasts and video</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <description>
+    <p>
+      Fast, lightweight native Wayland teleprompter for podcast and video recording
+      with offline voice sync, OBS-safe PipeWire webcam preview, and KDE Plasma 6 integration.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/jacostag/kprompter</url>
+  <url type="bugtracker">https://github.com/jacostag/kprompter/issues</url>
+  <launchable type="desktop-id">org.kprompter.Kprompter.desktop</launchable>
+  <releases>
+    <release version="${VERSION}" date="2026-12-27"/>
+  </releases>
+</component>

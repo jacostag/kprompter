@@ -1,0 +1,33 @@
+name: kprompter
+base: core24
+version: "${VERSION}"
+summary: Native Wayland voice-synced teleprompter overlay
+description: |
+  Fast, lightweight native Wayland teleprompter for podcast and video recording
+  with offline voice sync, OBS-safe PipeWire webcam preview, and KDE Plasma 6 integration.
+grade: stable
+confinement: strict
+license: GPL-3.0-or-later
+
+apps:
+  kprompter:
+    command: bin/kprompter
+    desktop: share/applications/org.kprompter.Kprompter.desktop
+    plugs:
+      - wayland
+      - network
+      - audio-record
+      - camera
+      - home
+      - desktop
+      - opengl
+
+parts:
+  kprompter:
+    plugin: dump
+    source: kprompter-${VERSION}-linux-x86_64
+    stage-packages:
+      - libpipewire-0.3-0t64
+      - libxkbcommon0
+      - libwayland-client0
+      - libvulkan1
