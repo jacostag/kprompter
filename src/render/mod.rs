@@ -129,7 +129,7 @@ impl WgpuContext {
   }
 
   /// Creates and configures an opaque interactive `wgpu` surface (Opaque alpha, Mailbox preferred,
-  /// `desired_maximum_frame_latency = 1`) for low-latency resizing of Settings and Camera windows.
+  /// `desired_maximum_frame_latency = 2`) for low-latency resizing of Settings and Camera windows.
   pub fn create_opaque_surface(
     &self,
     raw_display: RawDisplayHandle,
@@ -261,7 +261,7 @@ impl WgpuContext {
       (
         select_opaque_alpha_mode(&caps.alpha_modes),
         select_interactive_present_mode(&caps.present_modes),
-        1,
+        2,
       )
     } else {
       (
@@ -270,6 +270,17 @@ impl WgpuContext {
         2,
       )
     };
+
+    tracing::debug!(
+      opaque_interactive,
+      phys_w,
+      phys_h,
+      ?format,
+      ?alpha_mode,
+      ?present_mode,
+      desired_maximum_frame_latency,
+      "configuring wgpu surface"
+    );
 
     let config = wgpu::SurfaceConfiguration {
       usage: wgpu::TextureUsages::RENDER_ATTACHMENT,

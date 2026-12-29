@@ -3904,8 +3904,12 @@ impl WaylandApp {
         let retry_due = s.render_retry_after.is_some_and(|t| now >= t);
         let ready = s.render_retry_after.is_none_or(|t| now >= t);
         let not_blocked = !s.frame_pending
-          || (!s.is_resizing
-            && now.saturating_duration_since(s.last_render_at) >= OCCLUDED_FRAME_TIMEOUT);
+          || now.saturating_duration_since(s.last_render_at)
+            >= if s.is_resizing {
+              Duration::from_millis(100)
+            } else {
+              OCCLUDED_FRAME_TIMEOUT
+            };
         s.configured && not_blocked && (retry_due || (s.needs_redraw && ready))
       })
     });
@@ -4334,7 +4338,9 @@ impl WaylandApp {
       }
 
       let mut resized_this_frame = false;
+      let mut resize_ms = 0.0_f64;
       if setup.size_dirty {
+        let t_resize = Instant::now();
         let (target_w, target_h) = setup
           .scale
           .logical_to_physical(setup.logical_size.0, setup.logical_size.1);
@@ -4344,6 +4350,18 @@ impl WaylandApp {
         setup
           .window
           .set_window_geometry(0, 0, setup.logical_size.0, setup.logical_size.1);
+        if let Ok(region) = Region::new(&rt.compositor) {
+          region.add(
+            0,
+            0,
+            setup.logical_size.0 as i32,
+            setup.logical_size.1 as i32,
+          );
+          setup
+            .window
+            .wl_surface()
+            .set_opaque_region(Some(region.wl_region()));
+        }
         if let Some(viewport) = &setup.viewport {
           viewport
             .0
@@ -4354,6 +4372,7 @@ impl WaylandApp {
         }
         setup.size_dirty = false;
         resized_this_frame = true;
+        resize_ms = t_resize.elapsed().as_secs_f64() * 1000.0;
       }
 
       let (phys_w, phys_h) = setup
@@ -4365,6 +4384,7 @@ impl WaylandApp {
         return;
       }
 
+      let t_acquire = Instant::now();
       let frame = {
         let mut acquired = None;
         for attempt in 0..2 {
@@ -4422,6 +4442,7 @@ impl WaylandApp {
         };
         frame
       };
+      let acquire_ms = t_acquire.elapsed().as_secs_f64() * 1000.0;
 
       if !setup.frame_callback_queued {
         let surface = setup.window.wl_surface();
@@ -4439,8 +4460,11 @@ impl WaylandApp {
           label: Some("kprompter_setup_frame_encoder"),
         });
 
+      let t_egui = Instant::now();
       let ppp = setup.scale.scale_factor();
       let state = &mut setup.state;
+      // Avoid running a second full layout pass per frame while actively dragging to resize.
+      let settle_layout = resized_this_frame && !setup.is_resizing;
       setup.bridge.paint_with_clear(
         &rt.wgpu,
         &mut encoder,
@@ -4453,15 +4477,33 @@ impl WaylandApp {
           b: 0.161,
           a: 1.0,
         },
-        resized_this_frame,
+        settle_layout,
         |egui_ctx| {
           actions.extend(draw_setup_ui(egui_ctx, state, &outputs_snapshot));
         },
       );
+      let egui_ms = t_egui.elapsed().as_secs_f64() * 1000.0;
 
+      let t_present = Instant::now();
       rt.wgpu.queue.submit(std::iter::once(encoder.finish()));
       rt.wgpu.queue.present(frame);
+      let submit_present_ms = t_present.elapsed().as_secs_f64() * 1000.0;
       setup.bridge.flush_freed_textures();
+
+      if resized_this_frame {
+        tracing::debug!(
+          logical_w = setup.logical_size.0,
+          logical_h = setup.logical_size.1,
+          phys_w,
+          phys_h,
+          is_resizing = setup.is_resizing,
+          resize_ms = format_args!("{resize_ms:.2}"),
+          acquire_ms = format_args!("{acquire_ms:.2}"),
+          egui_ms = format_args!("{egui_ms:.2}"),
+          submit_present_ms = format_args!("{submit_present_ms:.2}"),
+          "setup window resize frame"
+        );
+      }
 
       setup.frame_pending = true;
       setup.last_render_at = now;

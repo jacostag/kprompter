@@ -796,4 +796,52 @@ mod tests {
     let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
     bridge.flush_freed_textures();
   }
+
+  #[test]
+  fn settle_layout_false_runs_ui_once_even_on_immediate_repaint() {
+    let Ok(ctx) = WgpuContext::new() else {
+      return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut bridge = EguiSurfaceBridge::new(&ctx, format);
+    let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+      label: Some("test_settle_layout_target"),
+      size: wgpu::Extent3d {
+        width: 320,
+        height: 160,
+        depth_or_array_layers: 1,
+      },
+      mip_level_count: 1,
+      sample_count: 1,
+      dimension: wgpu::TextureDimension::D2,
+      format,
+      usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+      view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = ctx
+      .device
+      .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("test_settle_layout_encoder"),
+      });
+
+    let mut calls = 0usize;
+    bridge.paint_with_clear(
+      &ctx,
+      &mut encoder,
+      &view,
+      (320, 160),
+      1.0,
+      wgpu::Color::BLACK,
+      false,
+      |egui_ctx| {
+        calls += 1;
+        egui_ctx.request_repaint();
+        egui_ctx.root_ui(|ui| {
+          ui.label("single pass");
+        });
+      },
+    );
+    assert_eq!(calls, 1);
+  }
 }

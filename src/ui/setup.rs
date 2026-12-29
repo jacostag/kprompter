@@ -21,6 +21,7 @@ use crate::wayland::OutputInfo;
 const STATUS_BANNER_TIMEOUT: Duration = Duration::from_secs(5);
 const KIRIGAMI_COMPACT_BREAKPOINT_PX: f32 = 660.0;
 const KIRIGAMI_FORM_MAX_WIDTH_PX: f32 = 680.0;
+const SIDEBAR_WIDTH_PX: f32 = 208.0;
 
 // KDE Plasma 6 Breeze Dark palette tokens.
 const BREEZE_SIDEBAR_BG: egui::Color32 = egui::Color32::from_rgb(27, 30, 32); // #1b1e20
@@ -288,7 +289,9 @@ fn kirigami_page_scroll(ui: &mut egui::Ui, id_salt: &str, content: impl FnOnce(&
           egui::Layout::top_down(egui::Align::Min),
           |ui| {
             ui.set_max_width(col_w);
-            ui.spacing_mut().slider_width = (col_w * 0.40).clamp(110.0, 260.0);
+            // Quantize slider width to 16px steps to avoid per-pixel layout churn during drag.
+            ui.spacing_mut().slider_width =
+              ((col_w * 0.40).clamp(110.0, 260.0) / 16.0).round() * 16.0;
             content(ui);
           },
         );
@@ -441,9 +444,8 @@ pub fn draw_setup_ui(
           });
         });
     } else {
-      let sidebar_w = (viewport_w * 0.24).clamp(192.0, 224.0);
       egui::Panel::left("kprompter_settings_sidebar")
-        .exact_size(sidebar_w)
+        .exact_size(SIDEBAR_WIDTH_PX)
         .resizable(false)
         .frame(
           egui::Frame::NONE

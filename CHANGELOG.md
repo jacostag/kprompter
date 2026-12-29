@@ -2,6 +2,10 @@
 
 All notable user-facing changes to Kprompter are documented in this file.
 
+## [v0.3.0] - 2026-12-29
+
+- **Smoother Settings Window Resizing:** Fixed lag, layout jitter, and frame stalls when resizing the Settings window with the mouse on Wayland. Kept the sidebar width steady during drag, skipped redundant double layout passes while resizing, and advertised the opaque window region so KDE Plasma composites resize frames smoothly.
+
 ## [v0.2.0] - 2026-12-27
 
 - **Smoother Window Resizing:** Dragging to resize the Settings window and the detached Camera window is now smooth and responsive instead of choppy.
