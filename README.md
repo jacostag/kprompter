@@ -5,25 +5,54 @@
 <h1 align="center">Kprompter</h1>
 
 <p align="center">
-  <strong>A fast, lightweight native Wayland teleprompter that follows your voice.</strong><br/>
-  Built for solo podcast and video recording on KDE Plasma 6 and Wayland desktops.
+  <a href="https://github.com/jacostag/kprompter/actions/workflows/ci.yml"><img src="https://github.com/jacostag/kprompter/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/jacostag/kprompter/actions/workflows/release.yml"><img src="https://github.com/jacostag/kprompter/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
+  <a href="https://github.com/jacostag/kprompter/releases/latest"><img src="https://img.shields.io/github/v/release/jacostag/kprompter" alt="Latest release" /></a>
+  <img src="https://img.shields.io/badge/MSRV-1.85-blue" alt="MSRV 1.85" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-green" alt="License: GPL-3.0-or-later" /></a>
+</p>
+
+<p align="center">
+  <strong>A fast, lightweight Wayland teleprompter that follows your voice.</strong><br/>
+  Built for solo podcasts and video recording on KDE Plasma 6 and Wayland.
 </p>
 
 <p align="center">
   <img src="docs/media/demo.gif" alt="Kprompter teleprompter demo with Lorem Ipsum script" width="820" />
 </p>
 
+- [Why Kprompter?](#why-kprompter)
+- [Features](#features)
+- [Screenshots](#screenshots)
+- [Install](#install)
+- [Update](#update)
+- [Quick start](#quick-start)
+- [Configuration](#configuration)
+- [Keybindings & remote control](#keybindings--remote-control)
+- [Troubleshooting](#troubleshooting)
+- [License](#license)
+
 ---
 
 ## Why Kprompter?
 
-Kprompter sits right beneath your webcam as a translucent, GPU-accelerated Wayland overlay so you keep natural eye contact while recording podcasts, tutorials, or videos.
+Kprompter sits right beneath your webcam so you can read your script and keep natural eye contact while recording. Everything runs on your machine with no cloud account, no browser tab, and no fighting OBS for your camera.
 
-- **Follows Your Voice Offline:** Listens through PipeWire and smoothly scrolls as you speak using local speech recognition (English, Spanish, and Multilingual) — pauses when you pause, waits through ad-libs, and catches retakes. No cloud account or API keys required.
-- **Zero-Overlap Webcam Modes (OBS-Safe):** Uses PipeWire so you can preview your camera alongside OBS at the same time — choose **Underlay**, **Docked PiP** (side-by-side so it never covers your script), or a separate movable **Detached Camera Window**.
-- **Click-Through & Frosted Glass:** Keep the script on top while clicking through to OBS, DAWs, or slides underneath. Includes native KDE Plasma 6 KWin frosted blur and a system tray icon so you can never get locked out.
-- **Markdown Scripts with Live Reload:** Write scripts in plain Markdown with headings for chapter jumps and `[stage cues]` highlighted without throwing off your pacing.
-- **Remote Control Ready:** Works with KDE Global Shortcuts, D-Bus (`org.kprompter.Control`), and `kprompter ctl` CLI commands for Stream Decks and foot pedals.
+| App | Native Wayland overlay | Offline voice sync | OBS-safe webcam preview | Click-through & blur | CLI / D-Bus remote control |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **Kprompter** | Yes | Yes (local models) | Yes (PipeWire) | Yes (KWin blur) | Yes (`kprompter ctl`) |
+| Browser teleprompters | No (browser window) | Usually cloud or none | Competes for camera | No | No |
+| QPrompt | Windowed app | No (manual/timer) | No | Partial | No |
+
+---
+
+## Features
+
+- **Follows your voice offline:** Listens through PipeWire and scrolls as you speak using local speech models (English, Spanish, and Multilingual). Pauses when you pause and handles retakes.
+- **Webcam preview without blocking OBS:** Shares your camera over PipeWire in three modes: **Underlay**, **Docked PiP** (side-by-side so it never covers your words), or a separate movable **Detached** window.
+- **Click-through frosted glass:** Click right through the script into OBS, your DAW, or slides underneath. A system tray icon and small hover tab keep you from ever getting locked out.
+- **Plain Markdown scripts:** Write scripts in Markdown, jump between headings like chapters, and add `[stage cues]` without throwing off your pace. Files reload automatically when saved.
+- **Remote control ready:** Works with KDE Global Shortcuts, D-Bus, and `kprompter ctl` commands for Stream Decks and foot pedals.
 
 ---
 
@@ -39,139 +68,167 @@ Kprompter sits right beneath your webcam as a translucent, GPU-accelerated Wayla
 
 ---
 
-## Install Prebuilt Packages
+## Install
 
-Download the latest stripped release package for your distro from the [**GitHub Releases**](https://github.com/jacostag/kprompter/releases/latest) page:
+Download prebuilt `x86_64` packages from the [**GitHub Releases**](https://github.com/jacostag/kprompter/releases/latest) page. Every release includes a `SHA256SUMS.txt` file you can verify with `sha256sum -c SHA256SUMS.txt`.
+
+### AppImage (any Linux distro)
+
+```bash
+chmod +x kprompter-*-x86_64.AppImage
+./kprompter-*-x86_64.AppImage
+```
+
+Uses your system's PipeWire, Wayland, `libxkbcommon`, and Vulkan drivers.
+
+### Flatpak
+
+```bash
+flatpak install --user ./kprompter-*-x86_64.flatpak
+flatpak run org.kprompter.Kprompter
+```
+
+### Snap (strict confinement)
+
+```bash
+sudo snap install --dangerous ./kprompter_*_amd64.snap
+```
+
+If audio, camera, or Wayland access is blocked on a local `--dangerous` install, connect the interfaces once:
+
+```bash
+sudo snap connect kprompter:audio-record
+sudo snap connect kprompter:camera
+sudo snap connect kprompter:wayland
+```
+
+### Nix (`x86_64-linux`)
+
+```bash
+nix run github:jacostag/kprompter
+```
+
+`nix develop` opens a dev shell with Rust and the native libraries needed to build Kprompter. Flakes must be enabled.
 
 ### Arch Linux / CachyOS / EndeavourOS
+
 ```bash
 sudo pacman -U kprompter-bin-*.pkg.tar.zst
-# or the source-built Arch package:
+# or the source-built package:
 sudo pacman -U kprompter-[0-9]*.pkg.tar.zst
 ```
 
 ### Fedora
+
 ```bash
 sudo dnf install ./kprompter-*.rpm
 ```
 
 ### Debian / Ubuntu
+
 ```bash
 sudo apt install ./kprompter_*.deb
 ```
 
-### Any Linux Distro (Portable `.tar.gz`)
+### Portable `.tar.gz`
+
 ```bash
 tar -xf kprompter-*-linux-x86_64.tar.gz
 cd kprompter-*-linux-x86_64
 ./install.sh          # installs to ~/.local (or: sudo PREFIX=/usr ./install.sh)
 ```
 
----
+### From source
 
-## Compile and Install from Source
-
-Kprompter is written in Rust (`edition = 2024`, Rust 1.85+ recommended) and ships a clean release profile (`strip = true`, `debug = false`, thin LTO).
-
-### 1. Install Build Dependencies
-
-#### Arch Linux / CachyOS / EndeavourOS
-```bash
-sudo pacman -S --needed base-devel rust clang cmake pkgconf pipewire wayland libxkbcommon vulkan-icd-loader
-```
-
-#### Fedora
-```bash
-sudo dnf install rust cargo gcc-c++ clang cmake pkgconf-pkg-config pipewire-devel wayland-devel libxkbcommon-devel vulkan-loader-devel
-```
-
-#### Debian / Ubuntu (24.04+ / Debian Trixie+)
-```bash
-sudo apt update
-sudo apt install -y build-essential clang cmake pkg-config libpipewire-0.3-dev libclang-dev libwayland-dev libxkbcommon-dev libvulkan-dev curl
-# If your distro's rustc is older than 1.85, install rustup:
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-```
-
-### 2. Build (Release Mode, No Debug Info)
 ```bash
 git clone https://github.com/jacostag/kprompter.git
 cd kprompter
 cargo build --release
-```
-
-### 3. Install Binary, App Icon, and `.desktop` Launcher
-
-#### User install (`~/.local` — no root required)
-```bash
 install -Dm755 target/release/kprompter ~/.local/bin/kprompter
-cp -r assets/icons/hicolor ~/.local/share/icons/
+cp -R assets/icons/hicolor ~/.local/share/icons/
 install -Dm644 assets/org.kprompter.Kprompter.desktop ~/.local/share/applications/org.kprompter.Kprompter.desktop
 gtk-update-icon-cache -f ~/.local/share/icons/hicolor 2>/dev/null || true
 kbuildsycoca6 2>/dev/null || true
 ```
 
-#### System-wide install (`/usr/local`)
+<details>
+<summary>Linux build dependencies</summary>
+
 ```bash
-sudo install -Dm755 target/release/kprompter /usr/local/bin/kprompter
-sudo cp -r assets/icons/hicolor /usr/local/share/icons/
-sudo install -Dm644 assets/org.kprompter.Kprompter.desktop /usr/local/share/applications/org.kprompter.Kprompter.desktop
-sudo gtk-update-icon-cache -f /usr/local/share/icons/hicolor 2>/dev/null || true
+# Arch Linux / CachyOS / EndeavourOS
+sudo pacman -S --needed base-devel rust clang cmake pkgconf pipewire wayland libxkbcommon vulkan-icd-loader
+
+# Fedora
+sudo dnf install rust cargo gcc-c++ clang cmake pkgconf-pkg-config pipewire-devel wayland-devel libxkbcommon-devel vulkan-loader-devel
+
+# Debian / Ubuntu (24.04+ / Debian Trixie+)
+sudo apt update
+sudo apt install -y build-essential clang cmake pkg-config libpipewire-0.3-dev libclang-dev libwayland-dev libxkbcommon-dev libvulkan-dev curl
+# If your distro's rustc is older than 1.85:
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+</details>
+
+---
+
+## Update
+
+Download the newer release artifact and re-run the install command for your format (for example, `sudo apt install ./kprompter_*.deb`, `sudo dnf install ./kprompter-*.rpm`, `sudo pacman -U kprompter-bin-*.pkg.tar.zst`, or `flatpak install --user --reinstall ./kprompter-*-x86_64.flatpak`).
+
+For Nix or source builds:
+
+```bash
+nix run github:jacostag/kprompter --refresh   # Nix
+git pull && cargo build --release             # From source
+kprompter --version
 ```
 
 ---
 
-## Quick Start
+## Quick start
 
 ```bash
-# Open with a Markdown script
+# Open a Markdown script
 kprompter my-script.md
 
 # Open Settings directly
-kprompter --setup
+kprompter --settings
 
 # Start with offline Voice Sync enabled
 kprompter --voice my-script.md
 
-# Manage offline speech models (Silero VAD + Zipformer EN/ES/Multilingual)
+# Download speech models (Silero VAD + English Zipformer)
 kprompter models list
 kprompter models download silero-vad
 kprompter models download zipformer-en-int8
 ```
 
-### Overlay Controls & System Tray
+---
 
-| Shortcut / Action | Behavior |
-| --- | --- |
-| `Space` | Play / Pause |
-| `Left` / `Right` | Rewind / Forward 3 lines |
-| `PageUp` / `PageDown` | Rewind / Forward 6 lines |
-| `Up` / `Down` | Adjust manual speed (±10 WPM) |
-| `[` / `]` | Jump to Previous / Next Markdown heading |
-| `1`–`9` | Jump directly to Markdown heading 1–9 |
-| `R` / `Home` | Restart from top with countdown |
-| `C` | Toggle Click-Through mode |
-| `S` | Open Settings |
-| `Esc` | Hide overlay |
-| `Ctrl+Q` | Quit Kprompter |
-| **Tray Left-Click** | Show / Hide overlay |
-| **Tray Middle-Click** | Open Settings |
+## Configuration
 
-### Remote Control CLI (`kprompter ctl`)
+Settings live in `~/.config/kprompter/config.toml` and speech models in `~/.local/share/kprompter/models`. See [CONFIGURATION.md](CONFIGURATION.md) for every option and default value.
 
-Bind any of these in **KDE System Settings → Keyboard → Shortcuts**, Stream Deck, or foot-pedal scripts:
+---
 
-```bash
-kprompter ctl toggle-play
-kprompter ctl reset
-kprompter ctl speed +10
-kprompter ctl prev-heading
-kprompter ctl next-heading
-kprompter ctl jump-heading 2
-kprompter ctl webcam detached
-kprompter ctl load /path/to/script.md
-kprompter ctl status
-```
+## Keybindings & remote control
+
+See [KEYBINDINGS.md](KEYBINDINGS.md) for all overlay shortcuts, tray actions, CLI flags, `kprompter ctl` commands, and `kprompter models` commands.
+
+---
+
+## Troubleshooting
+
+- **"GlobalShortcuts portal unavailable: An app id is required":** KDE needs the desktop file installed so the portal recognizes Kprompter. Run:
+  ```bash
+  install -Dm644 assets/org.kprompter.Kprompter.desktop ~/.local/share/applications/org.kprompter.Kprompter.desktop
+  kbuildsycoca6 2>/dev/null || true
+  ```
+  You can also bind `kprompter ctl` commands directly in **KDE System Settings → Keyboard → Shortcuts**.
+- **Snap cannot access mic, camera, or Wayland:** Run the `sudo snap connect` commands listed in the [Snap install section](#snap-strict-confinement).
+- **Config file got into a bad state:** Kprompter falls back to defaults and prints a warning. Delete or edit `~/.config/kprompter/config.toml` to reset.
+- **Debugging a crash or device issue:** Run `RUST_LOG=kprompter=debug kprompter` and include the output plus `kprompter --version` in a [bug report](.github/ISSUE_TEMPLATE/bug_report.yml).
 
 ---
 

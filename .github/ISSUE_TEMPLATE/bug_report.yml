@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report something that broke or behaved unexpectedly in Kprompter
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Briefly describe what you did and what went wrong.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Kprompter version
+      description: Output of `kprompter --version`
+      placeholder: kprompter 0.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install Kprompter?
+      options:
+        - AppImage
+        - Flatpak
+        - Snap
+        - Nix
+        - Arch (.pkg.tar.zst / AUR)
+        - Fedora (.rpm)
+        - Debian / Ubuntu (.deb)
+        - Portable .tar.gz
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Distro and desktop / Wayland compositor
+      placeholder: CachyOS / KDE Plasma 6.x (Wayland)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error output
+      description: Run `RUST_LOG=kprompter=debug kprompter` if you can reproduce it.
+      render: shell
