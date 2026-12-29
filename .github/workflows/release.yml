@@ -519,7 +519,8 @@ jobs:
           mkdir -p /tmp/snap/snap out
           tar -xf "dist/kprompter-${VERSION}-linux-x86_64.tar.gz" -C /tmp/snap
           sed "s/\${VERSION}/${VERSION}/g" packaging/snap/snapcraft.yaml > /tmp/snap/snap/snapcraft.yaml
-          (cd /tmp/snap && snapcraft pack --destructive-mode --output "${GITHUB_WORKSPACE}/out/kprompter_${VERSION}_amd64.snap")
+          (cd /tmp/snap && snapcraft pack --destructive-mode)
+          cp /tmp/snap/*.snap out/
           ls -lh out/
 
       - name: Upload Snap artifact

@@ -48,6 +48,9 @@
           export SHERPA_ONNX_ARCHIVE_DIR="$TMPDIR/sherpa-archive"
         '';
 
+        # shortcut: pure Nix sandbox has no fontconfig/system fonts for glyphon layout tests; `test` job runs cargo test --locked
+        doCheck = false;
+
         postInstall = ''
           install -Dm644 assets/org.kprompter.Kprompter.desktop "$out/share/applications/org.kprompter.Kprompter.desktop"
           install -Dm644 assets/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg "$out/share/icons/hicolor/scalable/apps/org.kprompter.Kprompter.svg"
