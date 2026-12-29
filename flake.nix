@@ -21,6 +21,7 @@
         libxkbcommon
         vulkan-loader
         zstd
+        stdenv.cc.cc.lib
       ];
       kprompter = pkgs.rustPlatform.buildRustPackage {
         pname = cargoToml.package.name;
