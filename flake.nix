@@ -20,6 +20,7 @@
         wayland
         libxkbcommon
         vulkan-loader
+        zstd
       ];
       kprompter = pkgs.rustPlatform.buildRustPackage {
         pname = cargoToml.package.name;

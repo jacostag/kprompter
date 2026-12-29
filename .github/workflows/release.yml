@@ -494,7 +494,7 @@ jobs:
   package-snap:
     name: Snap (.snap)
     needs: [test, build-tarball]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout Snap manifest
         uses: actions/checkout@v7
@@ -535,7 +535,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v17
+        uses: DeterminateSystems/nix-installer-action@v23
 
       - name: Check and build Nix flake
         run: |
