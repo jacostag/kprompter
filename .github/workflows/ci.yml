@@ -51,7 +51,9 @@ jobs:
       - name: Run Clippy
         env:
           SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: |
+          rm -rf target/debug/build/sherpa-onnx-sys-*
+          cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run test suite
         env:
@@ -61,7 +63,9 @@ jobs:
       - name: Build stripped Release binary (no debug info)
         env:
           SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
-        run: cargo build --release --locked
+        run: |
+          rm -rf target/release/build/sherpa-onnx-sys-*
+          cargo build --release --locked
 
       - name: Verify release binary has no debug or symbol tables
         shell: bash
