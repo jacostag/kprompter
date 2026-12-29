@@ -69,7 +69,7 @@ jobs:
         env:
           SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
         run: |
-          rm -rf target/debug/build/sherpa-onnx-sys-*
+          cargo clean -p sherpa-onnx-sys
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
@@ -108,7 +108,7 @@ jobs:
         env:
           SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
         run: |
-          rm -rf target/release/build/sherpa-onnx-sys-*
+          cargo clean --release -p sherpa-onnx-sys
           cargo build --release --locked
 
       - name: Verify stripped Release binary
