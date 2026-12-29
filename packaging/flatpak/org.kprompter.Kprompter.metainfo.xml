@@ -15,6 +15,6 @@
   <url type="bugtracker">https://github.com/jacostag/kprompter/issues</url>
   <launchable type="desktop-id">org.kprompter.Kprompter.desktop</launchable>
   <releases>
-    <release version="${VERSION}" date="2026-12-27"/>
+    <release version="${VERSION}" date="2026-12-29"/>
   </releases>
 </component>

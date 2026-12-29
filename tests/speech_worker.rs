@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use kprompter::audio::{create_audio_ring, push_samples_nonblocking};
 use kprompter::config::SpeechConfig;
 use kprompter::script::parse_markdown;
-use kprompter::speech::models::InstalledModelPaths;
+use kprompter::speech::models::{AsrModelFiles, InstalledModelPaths};
 use kprompter::speech::{
   CursorState, SharedCursorState, SherpaOnnxRecognizer, SherpaOnnxVad, SpeechCommand,
   SpeechEngineError, SpeechWorkerHandle, StreamingAsrBackend, VadBackend,
@@ -444,10 +444,12 @@ fn sherpa_engine_rejects_missing_model_paths_cleanly() {
 
   let paths = InstalledModelPaths {
     vad_onnx: missing.join("silero_vad.onnx"),
-    encoder_onnx: missing.join("encoder.onnx"),
-    decoder_onnx: missing.join("decoder.onnx"),
-    joiner_onnx: missing.join("joiner.onnx"),
-    tokens_txt: missing.join("tokens.txt"),
+    asr: AsrModelFiles::OnlineTransducer {
+      encoder_onnx: missing.join("encoder.onnx"),
+      decoder_onnx: missing.join("decoder.onnx"),
+      joiner_onnx: missing.join("joiner.onnx"),
+      tokens_txt: missing.join("tokens.txt"),
+    },
   };
 
   let asr_err = match SherpaOnnxRecognizer::new(&paths, &cfg, &["Kprompter".to_string()]) {

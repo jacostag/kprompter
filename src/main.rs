@@ -6,7 +6,9 @@ use clap::Parser as _;
 use kprompter::cli::{CliArgs, CliCommand, ModelsSubcommand, ScriptSource, read_stdin_script};
 use kprompter::config::AppConfig;
 use kprompter::ipc::dbus_service::run_ctl_command;
-use kprompter::speech::{DownloadStage, ModelError, ModelKind, ModelManager};
+use kprompter::speech::{
+  AsrArchitecture, DownloadStage, ModelError, ModelKind, ModelManager,
+};
 use kprompter::wayland::WaylandApp;
 use tracing_subscriber::EnvFilter;
 
@@ -37,6 +39,7 @@ fn run_models_subcommand(
   subcmd: ModelsSubcommand,
   mgr: &ModelManager,
   active_model: &str,
+  custom_models: &[kprompter::config::CustomModelConfig],
 ) -> ExitCode {
   match subcmd {
     ModelsSubcommand::List => {
@@ -48,8 +51,11 @@ fn run_models_subcommand(
           "not installed"
         };
         let kind = match spec.kind {
-          ModelKind::Vad => "vad",
-          ModelKind::StreamingAsr => "asr",
+          ModelKind::Vad => "VAD".to_string(),
+          ModelKind::StreamingAsr | ModelKind::OfflineAsr => spec
+            .architecture
+            .map(|a| a.label().to_string())
+            .unwrap_or_else(|| "ASR".to_string()),
         };
         let lang = format!("{:?}", spec.language).to_lowercase();
         let active = if spec.id == active_model {
@@ -57,18 +63,70 @@ fn run_models_subcommand(
         } else {
           ""
         };
+        let overridden = if custom_models
+          .iter()
+          .any(|c| c.id == spec.id && !c.url.trim().is_empty())
+        {
+          " [custom URL]"
+        } else {
+          ""
+        };
         println!(
-          "  {:<32} {:<4} {:<12} {:>4} MB  {}{}",
-          spec.id, kind, lang, spec.approx_size_mb, status, active
+          "  {:<32} {:<20} {:<12} {:>4} MB  {}{}{}",
+          spec.id, kind, lang, spec.approx_size_mb, status, active, overridden
+        );
+      }
+      for custom in custom_models {
+        if ModelManager::find_spec(&custom.id).is_some() {
+          continue;
+        }
+        let status = if mgr.is_installed(&custom.id) {
+          "installed"
+        } else {
+          "not installed"
+        };
+        let kind = AsrArchitecture::from_config_str(&custom.architecture)
+          .unwrap_or(AsrArchitecture::OnlineTransducer)
+          .label();
+        let lang = format!("{:?}", custom.language).to_lowercase();
+        let active = if custom.id == active_model {
+          " [active]"
+        } else {
+          ""
+        };
+        println!(
+          "  {:<32} {:<20} {:<12} {:>4} MB  {}{} [custom]",
+          custom.id, kind, lang, 0, status, active
         );
       }
       ExitCode::SUCCESS
     }
-    ModelsSubcommand::Download { model_id } => {
+    ModelsSubcommand::Download {
+      model_id,
+      url,
+      arch,
+      sha256,
+    } => {
+      let arch_override = match arch.as_deref() {
+        Some(raw) => match AsrArchitecture::from_config_str(raw) {
+          Some(a) => Some(a),
+          None => {
+            eprintln!("error: unknown architecture '{raw}'");
+            return ExitCode::FAILURE;
+          }
+        },
+        None => None,
+      };
       println!("Downloading '{model_id}'...");
       let mut last_stage: Option<DownloadStage> = None;
       let mut last_reported_mb: u64 = 0;
-      match mgr.download_model(&model_id, |progress| {
+      match mgr.download_model_with_override(
+        &model_id,
+        custom_models,
+        url.as_deref(),
+        arch_override,
+        sha256.as_deref(),
+        |progress| {
         let current_mb = progress.downloaded_bytes / (1024 * 1024);
         let stage_changed = last_stage != Some(progress.stage);
         match progress.stage {
@@ -96,7 +154,7 @@ fn run_models_subcommand(
       }) {
         Ok(path) => {
           println!("Installed '{model_id}' to {}", path.display());
-          if ModelManager::find_spec(&model_id).is_some_and(|s| s.kind == ModelKind::StreamingAsr)
+          if ModelManager::find_spec(&model_id).is_some_and(|s| s.kind.is_asr())
             && !mgr.is_installed("silero-vad")
           {
             println!(
@@ -208,7 +266,12 @@ fn main() -> ExitCode {
 
   if let Some(CliCommand::Models(subcmd)) = args.command {
     let mgr = ModelManager::new(AppConfig::models_dir());
-    return run_models_subcommand(subcmd, &mgr, &config.speech.active_model);
+    return run_models_subcommand(
+      subcmd,
+      &mgr,
+      &config.speech.active_model,
+      &config.speech.custom_models,
+    );
   }
 
   let initial_script = match load_initial_script(args.script_source()) {
@@ -248,14 +311,15 @@ mod tests {
     let mgr = ModelManager::new(dir.clone());
 
     assert_eq!(
-      run_models_subcommand(ModelsSubcommand::List, &mgr, "zipformer-en-int8"),
+      run_models_subcommand(ModelsSubcommand::List, &mgr, "zipformer-en-int8", &[]),
       ExitCode::SUCCESS
     );
     assert_eq!(
       run_models_subcommand(
         ModelsSubcommand::Verify { model_id: None },
         &mgr,
-        "zipformer-en-int8"
+        "zipformer-en-int8",
+        &[],
       ),
       ExitCode::SUCCESS
     );
@@ -266,6 +330,7 @@ mod tests {
         },
         &mgr,
         "zipformer-en-int8",
+        &[],
       ),
       ExitCode::FAILURE
     );
@@ -279,6 +344,7 @@ mod tests {
         ModelsSubcommand::Verify { model_id: None },
         &mgr,
         "zipformer-en-int8",
+        &[],
       ),
       ExitCode::SUCCESS
     );
@@ -291,6 +357,7 @@ mod tests {
         },
         &mgr,
         "zipformer-en-int8",
+        &[],
       ),
       ExitCode::FAILURE
     );
@@ -301,6 +368,7 @@ mod tests {
         },
         &mgr,
         "zipformer-en-int8",
+        &[],
       ),
       ExitCode::SUCCESS
     );
@@ -308,9 +376,13 @@ mod tests {
       run_models_subcommand(
         ModelsSubcommand::Download {
           model_id: "nonexistent".to_string(),
+          url: None,
+          arch: None,
+          sha256: None,
         },
         &mgr,
         "zipformer-en-int8",
+        &[],
       ),
       ExitCode::FAILURE
     );

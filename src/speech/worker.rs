@@ -13,7 +13,7 @@ use crate::script::{ScriptDocument, extract_hotwords};
 use crate::speech::CursorState;
 use crate::speech::aligner::{AlignerConfig, AlignmentUpdate, ScriptConstrainedAligner};
 use crate::speech::engine::{
-  SherpaOnnxRecognizer, SherpaOnnxVad, SpeechEngineError, StreamingAsrBackend, VadBackend,
+  SpeechEngineError, StreamingAsrBackend, VadBackend, create_asr_backend, create_vad_backend,
 };
 use crate::speech::models::InstalledModelPaths;
 
@@ -221,18 +221,18 @@ impl SpeechWorkerHandle {
     anchor_idx: usize,
     shared: Arc<SharedCursorState>,
   ) -> Result<Self, SpeechEngineError> {
-    let vad = SherpaOnnxVad::new(&paths.vad_onnx, cfg)?;
+    let vad = create_vad_backend(paths, cfg)?;
     let hotwords = if cfg.hotwords_enabled {
       extract_hotwords(&doc, MAX_HOTWORDS)
     } else {
       Vec::new()
     };
-    let asr = SherpaOnnxRecognizer::new(paths, cfg, &hotwords)?;
+    let asr = create_asr_backend(paths, cfg, &hotwords)?;
 
     Ok(Self::spawn_with_backends(
       consumer,
-      Box::new(vad),
-      Box::new(asr),
+      vad,
+      asr,
       doc,
       anchor_idx,
       shared,

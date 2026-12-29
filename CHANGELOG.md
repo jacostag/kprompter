@@ -2,6 +2,13 @@
 
 All notable user-facing changes to Kprompter are documented in this file.
 
+## [v0.4.0] - 2026-12-29
+
+- **Multi-Model Voice Sync (Parakeet, Whisper, Moonshine & TinyASR):** Added support for multiple `sherpa-onnx` model architectures alongside the default streaming Zipformer models — **Parakeet TDT 0.6B v3** (466 MB), **Whisper Tiny EN** (113 MB), and **Moonshine Tiny EN** (103 MB) — plus the pure-Rust **TinyASR EN/ES/IT/PT** INT4 model (31 MB).
+- **Custom Model URLs & Verification:** Added `custom_models` in `config.toml`, a **Custom Model or URL Override** form in **Settings → Voice Sync & Models**, and `--url` / `--arch` / `--sha256` flags on `kprompter models download <id>`. Downloads validate HTTPS URLs and run an HTTP `HEAD` preflight check before fetching.
+- **Silero VAD v5/v6 Upgrade:** Updated the shared `silero-vad` download to Silero VAD v5/v6 so both `TinyASR` and `sherpa-onnx` share the same verified VAD file.
+- **More Readable Shortcuts Card:** Replaced the dense shortcuts paragraph in **Settings → Shortcuts & IPC** with a 2-column grid of raised keycap badges and plain-text key names (`Left / Right`, `Up / Down`, etc.), shared with **Playback → Overlay Keyboard Controls**.
+
 ## [v0.3.0] - 2026-12-29
 
 - **Smoother Settings Window Resizing:** Fixed lag, layout jitter, and frame stalls when resizing the Settings window with the mouse on Wayland. Kept the sidebar width steady during drag, skipped redundant double layout passes while resizing, and advertised the opaque window region so KDE Plasma composites resize frames smoothly.

@@ -1673,7 +1673,10 @@ impl WaylandApp {
         self.speech_restart_after = None;
         let mgr = ModelManager::new(self.models_dir.clone());
         if mgr
-          .resolve_voice_sync_paths(&self.config.speech.active_model)
+          .resolve_voice_sync_paths_with_custom(
+            &self.config.speech.active_model,
+            &self.config.speech.custom_models,
+          )
           .is_ok()
         {
           self.voice_status = None;
@@ -1814,7 +1817,10 @@ impl WaylandApp {
           Ok(_) => {
             let mgr = ModelManager::new(self.models_dir.clone());
             if mgr
-              .resolve_voice_sync_paths(&self.config.speech.active_model)
+              .resolve_voice_sync_paths_with_custom(
+                &self.config.speech.active_model,
+                &self.config.speech.custom_models,
+              )
               .is_ok()
             {
               self.voice_status = None;
@@ -2388,7 +2394,10 @@ impl WaylandApp {
     self.refresh_installed_models();
     let mgr = ModelManager::new(self.models_dir.clone());
     let paths = mgr
-      .resolve_voice_sync_paths(&self.config.speech.active_model)
+      .resolve_voice_sync_paths_with_custom(
+        &self.config.speech.active_model,
+        &self.config.speech.custom_models,
+      )
       .map_err(|err| {
         format!("Voice Sync unavailable ({err}). Download required models to enable Voice Sync.")
       })?;
@@ -2441,7 +2450,10 @@ impl WaylandApp {
         }
         self.refresh_installed_models();
         let mgr = ModelManager::new(self.models_dir.clone());
-        if let Err(err) = mgr.resolve_voice_sync_paths(&self.config.speech.active_model) {
+        if let Err(err) = mgr.resolve_voice_sync_paths_with_custom(
+          &self.config.speech.active_model,
+          &self.config.speech.custom_models,
+        ) {
           self.fallback_to_manual_wpm_with_setup(
             format!(
               "Voice Sync unavailable ({err}). Download required models to enable Voice Sync."
@@ -2570,13 +2582,20 @@ impl WaylandApp {
     self.sync_setup_voice_state();
 
     let models_dir = self.models_dir.clone();
+    let custom_models = self.config.speech.custom_models.clone();
     let _ = std::thread::Builder::new()
       .name("kprompter-model-dl".to_string())
       .spawn(move || {
         let mgr = ModelManager::new(models_dir);
         let mut last_stage: Option<DownloadStage> = None;
         let mut last_sent = Instant::now() - DOWNLOAD_PROGRESS_MIN_INTERVAL;
-        let res = mgr.download_model(&next_id, |progress| {
+        let res = mgr.download_model_with_override(
+          &next_id,
+          &custom_models,
+          None,
+          None,
+          None,
+          |progress| {
           let stage_changed = last_stage != Some(progress.stage);
           let now = Instant::now();
           if stage_changed

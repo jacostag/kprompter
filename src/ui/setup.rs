@@ -10,10 +10,14 @@ use wl_clipboard_rs::copy::{
 use wl_clipboard_rs::paste::{ClipboardType, MimeType as PasteMimeType, Seat, get_contents};
 
 use crate::audio::{AudioDeviceInfo, VuLevels};
-use crate::config::{AppConfig, PipSide, ShellMode, SpeechLanguage, ThemePreset, WebcamMode};
+use crate::config::{
+  AppConfig, CustomModelConfig, PipSide, ShellMode, SpeechLanguage, ThemePreset, WebcamMode,
+};
 use crate::playback::{MAX_WPM, MIN_WPM, PlaybackMode};
 use crate::render::overlay::theme_palette;
-use crate::speech::{DownloadProgress, DownloadStage, ModelKind, ModelManager};
+use crate::speech::{
+  AsrArchitecture, DownloadProgress, DownloadStage, ModelKind, ModelManager, validate_download_url,
+};
 use crate::ui::UiAction;
 use crate::video::VideoDeviceInfo;
 use crate::wayland::OutputInfo;
@@ -182,6 +186,7 @@ pub struct SetupUiState {
   pub vu_ballistics: VuMeterBallistics,
   pub installed_models: HashSet<String>,
   pub active_download: Option<DownloadProgress>,
+  pub custom_model_draft: CustomModelConfig,
   pub voice_status: Option<String>,
   pub video_devices: Vec<VideoDeviceInfo>,
   pub webcam_status: Option<String>,
@@ -206,6 +211,7 @@ impl SetupUiState {
       vu_ballistics: VuMeterBallistics::default(),
       installed_models: HashSet::new(),
       active_download: None,
+      custom_model_draft: CustomModelConfig::default(),
       voice_status: None,
       video_devices: Vec::new(),
       webcam_status: None,
@@ -1417,7 +1423,7 @@ fn draw_voice_models_section(
         .show_ui(ui, |ui| {
           for spec in ModelManager::registry()
             .iter()
-            .filter(|s| s.kind == ModelKind::StreamingAsr)
+            .filter(|s| s.kind.is_asr())
           {
             ui.selectable_value(
               &mut state.draft_config.speech.active_model,
@@ -1465,12 +1471,13 @@ fn draw_voice_models_section(
         let installed = state.installed_models.contains(spec.id);
         let is_vad_active = spec.kind == ModelKind::Vad && installed;
         let is_asr_active =
-          spec.kind == ModelKind::StreamingAsr && state.draft_config.speech.active_model == spec.id;
+          spec.kind.is_asr() && state.draft_config.speech.active_model == spec.id;
         ui.push_id(spec.id, |ui| {
           ui.horizontal_wrapped(|ui| {
-            let kind_tag = match spec.kind {
-              ModelKind::Vad => "VAD — Required",
-              ModelKind::StreamingAsr => speech_language_label(spec.language),
+            let kind_tag = match (spec.kind, spec.architecture) {
+              (ModelKind::Vad, _) => "VAD — Required".to_string(),
+              (_, Some(arch)) => format!("{} · {}", arch.label(), speech_language_label(spec.language)),
+              (_, None) => speech_language_label(spec.language).to_string(),
             };
             ui.label(
               egui::RichText::new(format!(
@@ -1492,7 +1499,7 @@ fn draw_voice_models_section(
           });
 
           ui.horizontal(|ui| {
-            if spec.kind == ModelKind::StreamingAsr
+            if spec.kind.is_asr()
               && !is_asr_active
               && ui.button("Set Active").clicked()
             {
@@ -1514,6 +1521,191 @@ fn draw_voice_models_section(
           });
         });
       }
+
+      // Display user-configured custom models not already in the built-in registry.
+      let mut remove_custom_idx: Option<usize> = None;
+      for (idx, custom) in state.draft_config.speech.custom_models.iter().enumerate() {
+        if ModelManager::find_spec(&custom.id).is_some() {
+          continue;
+        }
+        ui.separator();
+        let installed = state.installed_models.contains(&custom.id);
+        let is_active = state.draft_config.speech.active_model == custom.id;
+        let arch_label = AsrArchitecture::from_config_str(&custom.architecture)
+          .unwrap_or(AsrArchitecture::OnlineTransducer)
+          .label();
+        let name = if custom.display_name.trim().is_empty() {
+          custom.id.as_str()
+        } else {
+          custom.display_name.as_str()
+        };
+        ui.push_id(("custom", &custom.id), |ui| {
+          ui.horizontal_wrapped(|ui| {
+            ui.label(
+              egui::RichText::new(format!(
+                "{name} ({arch_label} · {} · Custom)",
+                speech_language_label(custom.language)
+              ))
+              .strong(),
+            );
+            if is_active {
+              ui.colored_label(BREEZE_ACCENT, "[Active]");
+            }
+            if installed {
+              ui.colored_label(BREEZE_POSITIVE, "Installed");
+            } else {
+              ui.colored_label(BREEZE_SUBTEXT, "Not installed");
+            }
+          });
+          ui.horizontal(|ui| {
+            if !is_active && ui.button("Set Active").clicked() {
+              state.draft_config.speech.active_model = custom.id.clone();
+            }
+            if installed {
+              if ui.button("Verify").clicked() {
+                actions.push(UiAction::VerifyModel(custom.id.clone()));
+              }
+              if ui.button("Remove").clicked() {
+                actions.push(UiAction::RemoveModel(custom.id.clone()));
+              }
+            } else if ui
+              .add_enabled(!downloading_any, egui::Button::new("Download"))
+              .clicked()
+            {
+              actions.push(UiAction::DownloadModel(custom.id.clone()));
+            }
+            if ui.button("Delete Entry").clicked() {
+              remove_custom_idx = Some(idx);
+            }
+          });
+        });
+      }
+      if let Some(idx) = remove_custom_idx {
+        let removed = state.draft_config.speech.custom_models.remove(idx);
+        state.status_message = Some(format!("Removed custom model entry '{}'", removed.id));
+        state.status_message_expires_at = Some(Instant::now() + STATUS_BANNER_TIMEOUT);
+      }
+    });
+
+    ui.add_space(12.0);
+    kirigami_form_card(ui, "Custom Model or URL Override", |ui| {
+      ui.label(
+        egui::RichText::new(
+          "Add any sherpa-onnx model archive or override the HTTPS URL of a built-in model ID.",
+        )
+        .size(11.5)
+        .color(BREEZE_SUBTEXT),
+      );
+      egui::Grid::new("kprompter_custom_model_grid")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+          ui.label("Model ID:");
+          ui.add(
+            egui::TextEdit::singleline(&mut state.custom_model_draft.id)
+              .hint_text("my-whisper or zipformer-en-int8")
+              .desired_width(300.0),
+          );
+          ui.end_row();
+
+          ui.label("HTTPS URL:");
+          ui.add(
+            egui::TextEdit::singleline(&mut state.custom_model_draft.url)
+              .hint_text("https://.../model.tar.bz2")
+              .desired_width(380.0),
+          );
+          ui.end_row();
+
+          ui.label("Architecture:");
+          let mut selected_arch =
+            AsrArchitecture::from_config_str(&state.custom_model_draft.architecture)
+              .unwrap_or(AsrArchitecture::OnlineTransducer);
+          egui::ComboBox::from_id_salt("kprompter_custom_model_arch")
+            .selected_text(selected_arch.label())
+            .show_ui(ui, |ui| {
+              for arch in AsrArchitecture::ALL {
+                if ui
+                  .selectable_value(&mut selected_arch, arch, arch.label())
+                  .changed()
+                {
+                  state.custom_model_draft.architecture = arch.as_config_str().to_string();
+                }
+              }
+            });
+          ui.end_row();
+
+          ui.label("Language:");
+          egui::ComboBox::from_id_salt("kprompter_custom_model_lang")
+            .selected_text(speech_language_label(state.custom_model_draft.language))
+            .show_ui(ui, |ui| {
+              for lang in [
+                SpeechLanguage::English,
+                SpeechLanguage::Spanish,
+                SpeechLanguage::Multilingual,
+              ] {
+                ui.selectable_value(
+                  &mut state.custom_model_draft.language,
+                  lang,
+                  speech_language_label(lang),
+                );
+              }
+            });
+          ui.end_row();
+
+          ui.label("SHA-256 (optional):");
+          ui.add(
+            egui::TextEdit::singleline(&mut state.custom_model_draft.sha256)
+              .hint_text("leave blank to skip checksum pin")
+              .desired_width(380.0),
+          );
+          ui.end_row();
+        });
+
+      ui.horizontal(|ui| {
+        let downloading_any = state.active_download.is_some();
+        let save_clicked = ui.button("Save Entry").clicked();
+        let save_and_dl = ui
+          .add_enabled(!downloading_any, egui::Button::new("Save & Download"))
+          .clicked();
+        if save_clicked || save_and_dl {
+          let id = state.custom_model_draft.id.trim().to_string();
+          let url = state.custom_model_draft.url.trim().to_string();
+          if id.is_empty() {
+            state.status_message = Some("Model ID cannot be empty".to_string());
+          } else if let Err(err) = validate_download_url(&url) {
+            state.status_message = Some(err.to_string());
+          } else {
+            let entry = CustomModelConfig {
+              id: id.clone(),
+              display_name: if state.custom_model_draft.display_name.trim().is_empty() {
+                id.clone()
+              } else {
+                state.custom_model_draft.display_name.trim().to_string()
+              },
+              url,
+              architecture: state.custom_model_draft.architecture.clone(),
+              language: state.custom_model_draft.language,
+              sha256: state.custom_model_draft.sha256.trim().to_string(),
+            };
+            if let Some(existing) = state
+              .draft_config
+              .speech
+              .custom_models
+              .iter_mut()
+              .find(|c| c.id == id)
+            {
+              *existing = entry;
+            } else {
+              state.draft_config.speech.custom_models.push(entry);
+            }
+            state.status_message = Some(format!("Saved custom model '{id}'"));
+            if save_and_dl {
+              actions.push(UiAction::DownloadModel(id));
+            }
+          }
+          state.status_message_expires_at = Some(Instant::now() + STATUS_BANNER_TIMEOUT);
+        }
+      });
     });
   });
 }

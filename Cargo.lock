@@ -1737,7 +1737,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kprompter"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ashpd",
  "bytemuck",
@@ -1747,6 +1747,7 @@ dependencies = [
  "directories",
  "egui",
  "egui-wgpu",
+ "flate2",
  "futures-util",
  "glyphon",
  "ksni",
@@ -1760,6 +1761,7 @@ dependencies = [
  "smithay-client-toolkit",
  "tar",
  "thiserror",
+ "tinyasr",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -3240,6 +3242,12 @@ name = "time-core"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "535bb570b41437c9e33f180bcd2a36182c0c6a312b115cfb6cdaa7f48ab85a22"
 
 [[package]]
 name = "tinystr"

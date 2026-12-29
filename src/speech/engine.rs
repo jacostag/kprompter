@@ -3,13 +3,15 @@ use std::fs;
 use std::path::Path;
 
 use sherpa_onnx::{
-  OnlineModelConfig, OnlineRecognizer, OnlineRecognizerConfig, OnlineStream,
-  OnlineTransducerModelConfig, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
+  OfflineModelConfig, OfflineMoonshineModelConfig, OfflineRecognizer, OfflineRecognizerConfig,
+  OfflineTransducerModelConfig, OfflineWhisperModelConfig, OnlineModelConfig, OnlineRecognizer,
+  OnlineRecognizerConfig, OnlineStream, OnlineTransducerModelConfig, SileroVadModelConfig,
+  VadModelConfig, VoiceActivityDetector,
 };
 
 use crate::audio::TARGET_SAMPLE_RATE;
-use crate::config::SpeechConfig;
-use crate::speech::models::InstalledModelPaths;
+use crate::config::{SpeechConfig, SpeechLanguage};
+use crate::speech::models::{AsrModelFiles, InstalledModelPaths, ModelManager};
 
 const SILERO_WINDOW_SAMPLES: usize = 512;
 const SILERO_THRESHOLD: f32 = 0.5;
@@ -17,6 +19,8 @@ const SILERO_MIN_SPEECH_SECS: f32 = 0.06;
 const SILERO_MAX_SPEECH_SECS: f32 = 20.0;
 const VAD_BUFFER_SECS: f32 = 30.0;
 const PAUSE_TAIL_PAD_SAMPLES: usize = 5120; // 320 ms at 16 kHz mono
+const OFFLINE_WINDOW_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 3; // 3 s rolling decode
+const OFFLINE_MAX_BUFFER_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 15; // 15 s hard cap
 
 const FEATURE_DIM: i32 = 80;
 const DEFAULT_MAX_ACTIVE_PATHS: i32 = 4;
@@ -33,7 +37,7 @@ pub enum SpeechEngineError {
   InvalidConfig(String),
   #[error("failed to initialize Silero VAD from '{0}'")]
   VadInitFailed(String),
-  #[error("failed to initialize sherpa-onnx streaming ASR recognizer from '{0}'")]
+  #[error("failed to initialize ASR recognizer from '{0}'")]
   AsrInitFailed(String),
   #[error("I/O error while loading speech engine resources: {0}")]
   Io(#[from] std::io::Error),
@@ -139,6 +143,393 @@ impl VadBackend for SherpaOnnxVad {
   }
 }
 
+#[derive(Default)]
+struct OfflineBuffer {
+  samples: Vec<f32>,
+  samples_since_decode: usize,
+  last_text: String,
+}
+
+impl OfflineBuffer {
+  fn accept(&mut self, samples: &[f32]) {
+    if samples.is_empty() {
+      return;
+    }
+    self.samples.extend_from_slice(samples);
+    self.samples_since_decode = self.samples_since_decode.saturating_add(samples.len());
+    if self.samples.len() > OFFLINE_MAX_BUFFER_SAMPLES {
+      let excess = self.samples.len() - OFFLINE_MAX_BUFFER_SAMPLES;
+      self.samples.drain(..excess);
+    }
+  }
+
+  fn poll_window(&mut self, decode: impl FnOnce(&[f32]) -> Option<String>) -> Option<String> {
+    if self.samples_since_decode < OFFLINE_WINDOW_SAMPLES || self.samples.is_empty() {
+      return None;
+    }
+    self.samples_since_decode = 0;
+    let text = decode(&self.samples)?;
+    if text.is_empty() || text == self.last_text {
+      return None;
+    }
+    self.last_text.clone_from(&text);
+    Some(text)
+  }
+
+  fn flush_pause(&mut self, decode: impl FnOnce(&[f32]) -> Option<String>) -> Option<String> {
+    if self.samples.is_empty() {
+      return None;
+    }
+    let text = decode(&self.samples);
+    self.reset();
+    text.filter(|t| !t.is_empty())
+  }
+
+  fn reset(&mut self) {
+    self.samples.clear();
+    self.samples_since_decode = 0;
+    self.last_text.clear();
+  }
+}
+
+/// `sherpa-onnx` offline (VAD-chunked) ASR wrapper adapting transducer/Parakeet, Whisper,
+/// and Moonshine models to [`StreamingAsrBackend`].
+pub struct SherpaOnnxOfflineRecognizer {
+  recognizer: OfflineRecognizer,
+  buffer: OfflineBuffer,
+}
+
+impl SherpaOnnxOfflineRecognizer {
+  /// Creates an offline recognizer from architecture-specific `paths` and `cfg`.
+  pub fn new(paths: &InstalledModelPaths, cfg: &SpeechConfig) -> Result<Self, SpeechEngineError> {
+    let num_threads = i32::from(cfg.asr_threads.clamp(1, 4));
+    let mut model_config = OfflineModelConfig {
+      num_threads,
+      provider: Some("cpu".to_string()),
+      debug: false,
+      ..Default::default()
+    };
+
+    let err_path = match &paths.asr {
+      AsrModelFiles::OfflineTransducer {
+        encoder_onnx,
+        decoder_onnx,
+        joiner_onnx,
+        tokens_txt,
+      } => {
+        model_config.transducer = OfflineTransducerModelConfig {
+          encoder: Some(validate_model_file(encoder_onnx, "ASR encoder model")?),
+          decoder: Some(validate_model_file(decoder_onnx, "ASR decoder model")?),
+          joiner: Some(validate_model_file(joiner_onnx, "ASR joiner model")?),
+        };
+        model_config.tokens = Some(validate_model_file(tokens_txt, "ASR tokens file")?);
+        model_config.model_type = Some("nemo_transducer".to_string());
+        encoder_onnx
+      }
+      AsrModelFiles::OfflineWhisper {
+        encoder_onnx,
+        decoder_onnx,
+        tokens_txt,
+      } => {
+        let language = ModelManager::find_spec(&cfg.active_model).and_then(|s| match s.language {
+          SpeechLanguage::English => Some("en".to_string()),
+          SpeechLanguage::Spanish => Some("es".to_string()),
+          SpeechLanguage::Multilingual => None,
+        });
+        model_config.whisper = OfflineWhisperModelConfig {
+          encoder: Some(validate_model_file(encoder_onnx, "Whisper encoder model")?),
+          decoder: Some(validate_model_file(decoder_onnx, "Whisper decoder model")?),
+          language,
+          task: Some("transcribe".to_string()),
+          ..Default::default()
+        };
+        model_config.tokens = Some(validate_model_file(tokens_txt, "ASR tokens file")?);
+        encoder_onnx
+      }
+      AsrModelFiles::OfflineMoonshine {
+        preprocessor_onnx,
+        encoder_onnx,
+        uncached_decoder_onnx,
+        cached_decoder_onnx,
+        tokens_txt,
+      } => {
+        model_config.moonshine = OfflineMoonshineModelConfig {
+          preprocessor: Some(validate_model_file(
+            preprocessor_onnx,
+            "Moonshine preprocessor model",
+          )?),
+          encoder: Some(validate_model_file(encoder_onnx, "Moonshine encoder model")?),
+          uncached_decoder: Some(validate_model_file(
+            uncached_decoder_onnx,
+            "Moonshine uncached decoder model",
+          )?),
+          cached_decoder: Some(validate_model_file(
+            cached_decoder_onnx,
+            "Moonshine cached decoder model",
+          )?),
+          merged_decoder: None,
+        };
+        model_config.tokens = Some(validate_model_file(tokens_txt, "ASR tokens file")?);
+        encoder_onnx
+      }
+      AsrModelFiles::OnlineTransducer { .. } | AsrModelFiles::TinyAsr { .. } => {
+        return Err(SpeechEngineError::AsrInitFailed(
+          "expected an offline model for SherpaOnnxOfflineRecognizer".to_string(),
+        ));
+      }
+    };
+
+    let mut rec_config = OfflineRecognizerConfig::default();
+    rec_config.feat_config.sample_rate = TARGET_SAMPLE_RATE as i32;
+    rec_config.feat_config.feature_dim = FEATURE_DIM;
+    rec_config.model_config = model_config;
+    rec_config.decoding_method = Some("greedy_search".to_string());
+
+    let recognizer = OfflineRecognizer::create(&rec_config)
+      .ok_or_else(|| SpeechEngineError::AsrInitFailed(err_path.display().to_string()))?;
+
+    Ok(Self {
+      recognizer,
+      buffer: OfflineBuffer::default(),
+    })
+  }
+
+}
+
+fn decode_offline(rec: &OfflineRecognizer, samples: &[f32]) -> Option<String> {
+  let stream = rec.create_stream();
+  stream.accept_waveform(TARGET_SAMPLE_RATE as i32, samples);
+  rec.decode(&stream);
+  let text = stream.get_result()?.text.trim().to_string();
+  (!text.is_empty()).then_some(text)
+}
+
+impl StreamingAsrBackend for SherpaOnnxOfflineRecognizer {
+  fn accept_waveform(&mut self, _sample_rate: i32, samples: &[f32]) {
+    self.buffer.accept(samples);
+  }
+
+  fn poll_partial_text(&mut self) -> Option<String> {
+    let rec = &self.recognizer;
+    self.buffer.poll_window(|samples| decode_offline(rec, samples))
+  }
+
+  fn on_speech_pause(&mut self) -> Option<String> {
+    let rec = &self.recognizer;
+    self.buffer.flush_pause(|samples| decode_offline(rec, samples))
+  }
+
+  fn reset(&mut self) {
+    self.buffer.reset();
+  }
+}
+
+/// Pass-through VAD used when the ASR backend (e.g., `tinyasr`) runs Silero VAD internally.
+pub struct PassThroughVad;
+
+impl VadBackend for PassThroughVad {
+  fn accept_chunk(&mut self, _pcm_16k: &[f32]) -> bool {
+    true
+  }
+
+  fn reset(&mut self) {}
+}
+
+/// Pure-Rust `tinyasr` INT4 Zipformer backend implementing [`StreamingAsrBackend`].
+pub struct TinyAsrBackend {
+  // Drop session before models so the borrowed `&'static Models` remains valid.
+  session: Option<tinyasr::Session<'static>>,
+  models: Box<tinyasr::Models>,
+  langs: Vec<&'static str>,
+  committed_text: String,
+  partial_text: String,
+  last_emitted: String,
+}
+
+// SAFETY: `tinyasr::Options::clock` is always `None` here; all other `Models`/`Session` fields are `Send`.
+unsafe impl Send for TinyAsrBackend {}
+
+impl TinyAsrBackend {
+  /// Loads `model_tzf` and `vad_onnx` bytes into `tinyasr::Models` and opens a live session.
+  pub fn new(paths: &InstalledModelPaths, cfg: &SpeechConfig) -> Result<Self, SpeechEngineError> {
+    let model_tzf = match &paths.asr {
+      AsrModelFiles::TinyAsr { model_tzf } => model_tzf,
+      _ => {
+        return Err(SpeechEngineError::AsrInitFailed(
+          "expected a TinyASR model for TinyAsrBackend".to_string(),
+        ));
+      }
+    };
+    validate_model_file(model_tzf, "TinyASR model")?;
+    validate_model_file(&paths.vad_onnx, "Silero VAD model")?;
+
+    let asr_bytes = fs::read(model_tzf)?;
+    let vad_bytes = fs::read(&paths.vad_onnx)?;
+    let mut models = Box::new(
+      tinyasr::Models::load(tinyasr::Files {
+        asr: &asr_bytes,
+        vad: &vad_bytes,
+      })
+      .map_err(|err| SpeechEngineError::AsrInitFailed(format!("{}: {err}", model_tzf.display())))?,
+    );
+    models.set_threads(usize::from(cfg.asr_threads.clamp(1, 4)));
+
+    let langs: Vec<&'static str> = match ModelManager::find_spec(&cfg.active_model).map(|s| s.language) {
+      Some(SpeechLanguage::English) => vec!["en"],
+      Some(SpeechLanguage::Spanish) => vec!["es"],
+      _ => Vec::new(),
+    };
+    let models_ref: &'static tinyasr::Models = unsafe { &*(models.as_ref() as *const tinyasr::Models) };
+    let session = tinyasr::Session::new(models_ref, &langs, tinyasr::Options::default());
+
+    Ok(Self {
+      session: Some(session),
+      models,
+      langs,
+      committed_text: String::new(),
+      partial_text: String::new(),
+      last_emitted: String::new(),
+    })
+  }
+
+  fn apply_events(&mut self, events: Vec<tinyasr::Event>) {
+    apply_tinyasr_events(events, &mut self.committed_text, &mut self.partial_text);
+  }
+
+  fn take_changed_text(&mut self) -> Option<String> {
+    let combined = format_tinyasr_hypothesis(&self.committed_text, &self.partial_text);
+    if combined.is_empty() || combined == self.last_emitted {
+      return None;
+    }
+    self.last_emitted.clone_from(&combined);
+    Some(combined)
+  }
+}
+
+impl Drop for TinyAsrBackend {
+  fn drop(&mut self) {
+    self.session = None;
+  }
+}
+
+fn join_tinyasr_words(words: &[tinyasr::Word]) -> String {
+  let mut out = String::new();
+  for w in words {
+    if !out.is_empty() && !w.join {
+      out.push(' ');
+    }
+    out.push_str(&w.text);
+  }
+  out
+}
+
+fn apply_tinyasr_events(
+  events: Vec<tinyasr::Event>,
+  committed: &mut String,
+  partial: &mut String,
+) {
+  for ev in events {
+    match ev {
+      tinyasr::Event::Commit(words) => {
+        let seg = join_tinyasr_words(&words);
+        if !seg.is_empty() {
+          if !committed.is_empty() {
+            committed.push(' ');
+          }
+          committed.push_str(&seg);
+        }
+        partial.clear();
+      }
+      tinyasr::Event::Replace(words) => {
+        *committed = join_tinyasr_words(&words);
+        partial.clear();
+      }
+      tinyasr::Event::Partial { open, tail } => {
+        let mut combined = open;
+        combined.extend(tail);
+        *partial = join_tinyasr_words(&combined);
+      }
+      tinyasr::Event::Language(_) | tinyasr::Event::Eou { .. } => {}
+    }
+  }
+}
+
+fn format_tinyasr_hypothesis(committed: &str, partial: &str) -> String {
+  match (committed.is_empty(), partial.is_empty()) {
+    (true, true) => String::new(),
+    (false, true) => committed.to_string(),
+    (true, false) => partial.to_string(),
+    (false, false) => format!("{committed} {partial}"),
+  }
+}
+
+impl StreamingAsrBackend for TinyAsrBackend {
+  fn accept_waveform(&mut self, _sample_rate: i32, samples: &[f32]) {
+    if samples.is_empty() {
+      return;
+    }
+    if let Some(session) = self.session.as_mut() {
+      let events = session.push(samples);
+      self.apply_events(events);
+    }
+  }
+
+  fn poll_partial_text(&mut self) -> Option<String> {
+    self.take_changed_text()
+  }
+
+  fn on_speech_pause(&mut self) -> Option<String> {
+    if let Some(session) = self.session.as_mut() {
+      let events = session.finish();
+      self.apply_events(events);
+    }
+    self.take_changed_text()
+  }
+
+  fn reset(&mut self) {
+    self.session = None;
+    self.committed_text.clear();
+    self.partial_text.clear();
+    self.last_emitted.clear();
+    let models_ref: &'static tinyasr::Models = unsafe { &*(self.models.as_ref() as *const tinyasr::Models) };
+    self.session = Some(tinyasr::Session::new(
+      models_ref,
+      &self.langs,
+      tinyasr::Options::default(),
+    ));
+  }
+}
+
+/// Instantiates the matching VAD backend (`PassThroughVad` for TinyASR, Silero via `sherpa-onnx` otherwise).
+pub fn create_vad_backend(
+  paths: &InstalledModelPaths,
+  cfg: &SpeechConfig,
+) -> Result<Box<dyn VadBackend + Send>, SpeechEngineError> {
+  match &paths.asr {
+    AsrModelFiles::TinyAsr { .. } => Ok(Box::new(PassThroughVad)),
+    _ => Ok(Box::new(SherpaOnnxVad::new(&paths.vad_onnx, cfg)?)),
+  }
+}
+
+/// Instantiates the matching online, offline, or TinyASR backend for `paths`.
+pub fn create_asr_backend(
+  paths: &InstalledModelPaths,
+  cfg: &SpeechConfig,
+  hotwords: &[String],
+) -> Result<Box<dyn StreamingAsrBackend + Send>, SpeechEngineError> {
+  match &paths.asr {
+    AsrModelFiles::OnlineTransducer { .. } => {
+      Ok(Box::new(SherpaOnnxRecognizer::new(paths, cfg, hotwords)?))
+    }
+    AsrModelFiles::OfflineTransducer { .. }
+    | AsrModelFiles::OfflineWhisper { .. }
+    | AsrModelFiles::OfflineMoonshine { .. } => {
+      Ok(Box::new(SherpaOnnxOfflineRecognizer::new(paths, cfg)?))
+    }
+    AsrModelFiles::TinyAsr { .. } => Ok(Box::new(TinyAsrBackend::new(paths, cfg)?)),
+  }
+}
+
 /// `sherpa-onnx` streaming transducer ASR wrapper using CPU ONNX Runtime with optional
 /// `modified_beam_search` hotword context biasing and automatic `greedy_search` fallback.
 pub struct SherpaOnnxRecognizer {
@@ -155,10 +546,23 @@ impl SherpaOnnxRecognizer {
     cfg: &SpeechConfig,
     hotwords: &[String],
   ) -> Result<Self, SpeechEngineError> {
-    let encoder = validate_model_file(&paths.encoder_onnx, "ASR encoder model")?;
-    let decoder = validate_model_file(&paths.decoder_onnx, "ASR decoder model")?;
-    let joiner = validate_model_file(&paths.joiner_onnx, "ASR joiner model")?;
-    let tokens = validate_model_file(&paths.tokens_txt, "ASR tokens file")?;
+    let (encoder_onnx, decoder_onnx, joiner_onnx, tokens_txt) = match &paths.asr {
+      AsrModelFiles::OnlineTransducer {
+        encoder_onnx,
+        decoder_onnx,
+        joiner_onnx,
+        tokens_txt,
+      } => (encoder_onnx, decoder_onnx, joiner_onnx, tokens_txt),
+      _ => {
+        return Err(SpeechEngineError::AsrInitFailed(
+          "expected an online transducer model for SherpaOnnxRecognizer".to_string(),
+        ));
+      }
+    };
+    let encoder = validate_model_file(encoder_onnx, "ASR encoder model")?;
+    let decoder = validate_model_file(decoder_onnx, "ASR decoder model")?;
+    let joiner = validate_model_file(joiner_onnx, "ASR joiner model")?;
+    let tokens = validate_model_file(tokens_txt, "ASR tokens file")?;
 
     let num_threads = i32::from(cfg.asr_threads.clamp(1, 4));
     let base_model_config = OnlineModelConfig {
@@ -175,7 +579,7 @@ impl SherpaOnnxRecognizer {
     };
 
     let recognizer = if cfg.hotwords_enabled && !hotwords.is_empty() {
-      match prepare_hotwords(&paths.tokens_txt, hotwords) {
+      match prepare_hotwords(tokens_txt, hotwords) {
         Ok(Some(prepared)) => {
           let mut beam_model = base_model_config.clone();
           beam_model.modeling_unit = prepared.modeling_unit;
@@ -192,20 +596,20 @@ impl SherpaOnnxRecognizer {
             tracing::warn!(
               "OnlineRecognizer creation with modified_beam_search + hotwords failed; falling back to greedy_search"
             );
-            create_greedy_recognizer(base_model_config, &paths.encoder_onnx)?
+            create_greedy_recognizer(base_model_config, encoder_onnx)?
           }
         }
-        Ok(None) => create_greedy_recognizer(base_model_config, &paths.encoder_onnx)?,
+        Ok(None) => create_greedy_recognizer(base_model_config, encoder_onnx)?,
         Err(err) => {
           tracing::warn!(
             "Failed to prepare hotwords from '{}': {err}; falling back to greedy_search",
-            paths.tokens_txt.display()
+            tokens_txt.display()
           );
-          create_greedy_recognizer(base_model_config, &paths.encoder_onnx)?
+          create_greedy_recognizer(base_model_config, encoder_onnx)?
         }
       }
     } else {
-      create_greedy_recognizer(base_model_config, &paths.encoder_onnx)?
+      create_greedy_recognizer(base_model_config, encoder_onnx)?
     };
 
     let stream = recognizer.create_stream();
@@ -715,5 +1119,84 @@ mod tests {
     }
     let mut asr = DummyAsr;
     assert_eq!(asr.on_speech_pause(), None);
+  }
+
+  #[test]
+  fn offline_buffer_handles_window_pause_cap_and_reset() {
+    let mut buf = OfflineBuffer::default();
+    let one_sec = vec![0.25_f32; TARGET_SAMPLE_RATE as usize];
+
+    // Below 3 s window: no decode yet.
+    buf.accept(&one_sec);
+    buf.accept(&one_sec);
+    assert_eq!(buf.poll_window(|_| Some("early".to_string())), None);
+
+    // Reaching 3 s triggers one decode; unchanged text suppressed.
+    buf.accept(&one_sec);
+    assert_eq!(
+      buf.poll_window(|s| Some(format!("len={}", s.len()))),
+      Some(format!("len={OFFLINE_WINDOW_SAMPLES}"))
+    );
+    assert_eq!(buf.poll_window(|_| Some("ignored".to_string())), None);
+
+    // Pause flushes and clears buffer.
+    assert_eq!(
+      buf.flush_pause(|s| Some(format!("final={}", s.len()))),
+      Some(format!("final={OFFLINE_WINDOW_SAMPLES}"))
+    );
+    assert_eq!(buf.flush_pause(|_| Some("empty".to_string())), None);
+
+    // Hard cap bounds memory at 15 s.
+    for _ in 0..20 {
+      buf.accept(&one_sec);
+    }
+    assert_eq!(buf.samples.len(), OFFLINE_MAX_BUFFER_SAMPLES);
+
+    // Reset clears pending audio and counter.
+    buf.reset();
+    assert!(buf.samples.is_empty());
+    assert_eq!(buf.samples_since_decode, 0);
+    assert!(buf.last_text.is_empty());
+  }
+
+  #[test]
+  fn tinyasr_events_and_passthrough_vad_behave_cleanly() {
+    let mut vad = PassThroughVad;
+    assert!(vad.accept_chunk(&[0.0; 480]));
+
+    let w = |text: &str, join: bool| tinyasr::Word {
+      text: text.to_string(),
+      start: 0.0,
+      end: 0.1,
+      join,
+    };
+    let mut committed = String::new();
+    let mut partial = String::new();
+    apply_tinyasr_events(
+      vec![
+        tinyasr::Event::Partial {
+          open: vec![w("hello", false)],
+          tail: vec![w("world", false), w(".", true)],
+        },
+      ],
+      &mut committed,
+      &mut partial,
+    );
+    assert_eq!(format_tinyasr_hypothesis(&committed, &partial), "hello world.");
+
+    apply_tinyasr_events(
+      vec![tinyasr::Event::Commit(vec![w("hello", false), w("world.", false)])],
+      &mut committed,
+      &mut partial,
+    );
+    assert_eq!(format_tinyasr_hypothesis(&committed, &partial), "hello world.");
+    assert!(partial.is_empty());
+
+    apply_tinyasr_events(
+      vec![tinyasr::Event::Replace(vec![w("Hello", false), w("world.", false)])],
+      &mut committed,
+      &mut partial,
+    );
+    assert_eq!(format_tinyasr_hypothesis(&committed, &partial), "Hello world.");
   }
 }

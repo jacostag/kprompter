@@ -5,11 +5,13 @@ pub mod worker;
 
 pub use aligner::{AlignerConfig, AlignmentUpdate, RecoveryKind, ScriptConstrainedAligner};
 pub use engine::{
-  SherpaOnnxRecognizer, SherpaOnnxVad, SpeechEngineError, StreamingAsrBackend, VadBackend,
+  PassThroughVad, SherpaOnnxOfflineRecognizer, SherpaOnnxRecognizer, SherpaOnnxVad,
+  SpeechEngineError, StreamingAsrBackend, TinyAsrBackend, VadBackend, create_asr_backend,
+  create_vad_backend,
 };
 pub use models::{
-  DownloadProgress, DownloadStage, InstalledModelPaths, ModelError, ModelKind, ModelManager,
-  ModelSpec, sha256_hex,
+  AsrArchitecture, AsrModelFiles, DownloadProgress, DownloadStage, InstalledModelPaths, ModelError,
+  ModelKind, ModelManager, ModelSpec, sha256_hex, validate_download_url,
 };
 pub use worker::{SharedCursorState, SpeechCommand, SpeechWorkerHandle};
 

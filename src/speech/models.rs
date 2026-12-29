@@ -8,7 +8,7 @@ use bzip2::read::BzDecoder;
 use sha2::{Digest, Sha256};
 use tar::Archive;
 
-use crate::config::SpeechLanguage;
+use crate::config::{CustomModelConfig, SpeechLanguage};
 
 const STREAM_BUF_SIZE: usize = 64 * 1024;
 const MANIFEST_FILENAME: &str = "manifest.sha256";
@@ -18,14 +18,77 @@ const MANIFEST_FILENAME: &str = "manifest.sha256";
 pub enum ModelKind {
   Vad,
   StreamingAsr,
+  OfflineAsr,
 }
 
-/// Static registry metadata describing a downloadable VAD or streaming ASR model.
+impl ModelKind {
+  /// Returns `true` for streaming or offline ASR models (excluding VAD).
+  pub fn is_asr(self) -> bool {
+    matches!(self, Self::StreamingAsr | Self::OfflineAsr)
+  }
+}
+
+/// Supported `sherpa-onnx` ASR model architectures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsrArchitecture {
+  OnlineTransducer,
+  OfflineTransducer,
+  OfflineWhisper,
+  OfflineMoonshine,
+  TinyAsr,
+}
+
+impl AsrArchitecture {
+  pub const ALL: [Self; 5] = [
+    Self::OnlineTransducer,
+    Self::OfflineTransducer,
+    Self::OfflineWhisper,
+    Self::OfflineMoonshine,
+    Self::TinyAsr,
+  ];
+
+  /// Short human-readable label for Settings UI and CLI output.
+  pub fn label(self) -> &'static str {
+    match self {
+      Self::OnlineTransducer => "Streaming Transducer",
+      Self::OfflineTransducer => "Offline Transducer",
+      Self::OfflineWhisper => "Offline Whisper",
+      Self::OfflineMoonshine => "Offline Moonshine",
+      Self::TinyAsr => "TinyASR (INT4)",
+    }
+  }
+
+  /// Stable TOML/CLI identifier for this architecture.
+  pub fn as_config_str(self) -> &'static str {
+    match self {
+      Self::OnlineTransducer => "online_transducer",
+      Self::OfflineTransducer => "offline_transducer",
+      Self::OfflineWhisper => "offline_whisper",
+      Self::OfflineMoonshine => "offline_moonshine",
+      Self::TinyAsr => "tinyasr",
+    }
+  }
+
+  /// Parses a TOML/CLI architecture identifier.
+  pub fn from_config_str(raw: &str) -> Option<Self> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+      "online_transducer" | "online-transducer" | "streaming" => Some(Self::OnlineTransducer),
+      "offline_transducer" | "offline-transducer" | "parakeet" => Some(Self::OfflineTransducer),
+      "offline_whisper" | "offline-whisper" | "whisper" => Some(Self::OfflineWhisper),
+      "offline_moonshine" | "offline-moonshine" | "moonshine" => Some(Self::OfflineMoonshine),
+      "tinyasr" | "tiny-asr" => Some(Self::TinyAsr),
+      _ => None,
+    }
+  }
+}
+
+/// Static registry metadata describing a downloadable VAD or ASR model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelSpec {
   pub id: &'static str,
   pub display_name: &'static str,
   pub kind: ModelKind,
+  pub architecture: Option<AsrArchitecture>,
   pub language: SpeechLanguage,
   pub url: &'static str,
   pub sha256: &'static str,
@@ -33,14 +96,43 @@ pub struct ModelSpec {
   pub required_files: &'static [&'static str],
 }
 
-/// Resolved local file paths required to initialize Silero VAD + streaming transducer ASR.
+/// Architecture-specific local model file paths for an installed ASR model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AsrModelFiles {
+  OnlineTransducer {
+    encoder_onnx: PathBuf,
+    decoder_onnx: PathBuf,
+    joiner_onnx: PathBuf,
+    tokens_txt: PathBuf,
+  },
+  OfflineTransducer {
+    encoder_onnx: PathBuf,
+    decoder_onnx: PathBuf,
+    joiner_onnx: PathBuf,
+    tokens_txt: PathBuf,
+  },
+  OfflineWhisper {
+    encoder_onnx: PathBuf,
+    decoder_onnx: PathBuf,
+    tokens_txt: PathBuf,
+  },
+  OfflineMoonshine {
+    preprocessor_onnx: PathBuf,
+    encoder_onnx: PathBuf,
+    uncached_decoder_onnx: PathBuf,
+    cached_decoder_onnx: PathBuf,
+    tokens_txt: PathBuf,
+  },
+  TinyAsr {
+    model_tzf: PathBuf,
+  },
+}
+
+/// Resolved local file paths required to initialize Silero VAD + an ASR backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledModelPaths {
   pub vad_onnx: PathBuf,
-  pub encoder_onnx: PathBuf,
-  pub decoder_onnx: PathBuf,
-  pub joiner_onnx: PathBuf,
-  pub tokens_txt: PathBuf,
+  pub asr: AsrModelFiles,
 }
 
 /// Lifecycle stage reported while downloading and verifying a speech model.
@@ -76,6 +168,8 @@ pub enum ModelError {
   ChecksumMismatch { expected: String, actual: String },
   #[error("unsafe archive entry rejected: {0}")]
   UnsafeArchiveEntry(String),
+  #[error("invalid download URL '{0}': {1}")]
+  InvalidUrl(String, String),
   #[error("HTTP download failed for '{url}': {source}")]
   Http {
     url: String,
@@ -89,10 +183,11 @@ pub enum ModelError {
 static MODEL_REGISTRY: &[ModelSpec] = &[
   ModelSpec {
     id: "silero-vad",
-    display_name: "Silero VAD (v4)",
+    display_name: "Silero VAD (v5/v6)",
     kind: ModelKind::Vad,
+    architecture: None,
     language: SpeechLanguage::Multilingual,
-    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+    url: "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx",
     sha256: "",
     approx_size_mb: 2,
     required_files: &["silero_vad.onnx"],
@@ -101,6 +196,7 @@ static MODEL_REGISTRY: &[ModelSpec] = &[
     id: "zipformer-en-int8",
     display_name: "Streaming Zipformer English (INT8)",
     kind: ModelKind::StreamingAsr,
+    architecture: Some(AsrArchitecture::OnlineTransducer),
     language: SpeechLanguage::English,
     url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-26.tar.bz2",
     sha256: "",
@@ -116,6 +212,7 @@ static MODEL_REGISTRY: &[ModelSpec] = &[
     id: "zipformer-es-kroko",
     display_name: "Streaming Zipformer Spanish (Kroko)",
     kind: ModelKind::StreamingAsr,
+    architecture: Some(AsrArchitecture::OnlineTransducer),
     language: SpeechLanguage::Spanish,
     url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-es-kroko-2025-08-06.tar.bz2",
     sha256: "",
@@ -126,6 +223,7 @@ static MODEL_REGISTRY: &[ModelSpec] = &[
     id: "zipformer-bilingual-zh-en-int8",
     display_name: "Streaming Zipformer Bilingual ZH/EN (INT8)",
     kind: ModelKind::StreamingAsr,
+    architecture: Some(AsrArchitecture::OnlineTransducer),
     language: SpeechLanguage::Multilingual,
     url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.tar.bz2",
     sha256: "",
@@ -136,6 +234,65 @@ static MODEL_REGISTRY: &[ModelSpec] = &[
       "joiner-epoch-99-avg-1.int8.onnx",
       "tokens.txt",
     ],
+  },
+  ModelSpec {
+    id: "parakeet-tdt-0.6b-v3-int8",
+    display_name: "Parakeet TDT 0.6B v3 (INT8, Offline)",
+    kind: ModelKind::OfflineAsr,
+    architecture: Some(AsrArchitecture::OfflineTransducer),
+    language: SpeechLanguage::Multilingual,
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
+    sha256: "",
+    approx_size_mb: 466,
+    required_files: &[
+      "encoder.int8.onnx",
+      "decoder.int8.onnx",
+      "joiner.int8.onnx",
+      "tokens.txt",
+    ],
+  },
+  ModelSpec {
+    id: "whisper-tiny-en",
+    display_name: "Whisper Tiny English (Offline)",
+    kind: ModelKind::OfflineAsr,
+    architecture: Some(AsrArchitecture::OfflineWhisper),
+    language: SpeechLanguage::English,
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.en.tar.bz2",
+    sha256: "",
+    approx_size_mb: 113,
+    required_files: &[
+      "tiny.en-encoder*.onnx",
+      "tiny.en-decoder*.onnx",
+      "tiny.en-tokens.txt",
+    ],
+  },
+  ModelSpec {
+    id: "moonshine-tiny-en-int8",
+    display_name: "Moonshine Tiny English (INT8, Offline)",
+    kind: ModelKind::OfflineAsr,
+    architecture: Some(AsrArchitecture::OfflineMoonshine),
+    language: SpeechLanguage::English,
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-tiny-en-int8.tar.bz2",
+    sha256: "",
+    approx_size_mb: 103,
+    required_files: &[
+      "preprocess.onnx",
+      "encode.int8.onnx",
+      "uncached_decode.int8.onnx",
+      "cached_decode.int8.onnx",
+      "tokens.txt",
+    ],
+  },
+  ModelSpec {
+    id: "tinyasr-en-es-it-pt",
+    display_name: "TinyASR EN/ES/IT/PT (INT4, Streaming)",
+    kind: ModelKind::StreamingAsr,
+    architecture: Some(AsrArchitecture::TinyAsr),
+    language: SpeechLanguage::Multilingual,
+    url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-es-it-pt.tzf.gz",
+    sha256: "",
+    approx_size_mb: 31,
+    required_files: &["*.tzf"],
   },
 ];
 
@@ -287,10 +444,19 @@ impl ModelManager {
     Ok(true)
   }
 
-  /// Resolves local Silero VAD and streaming Zipformer ASR paths for Voice Sync startup.
+  /// Resolves local Silero VAD and architecture-specific ASR paths for Voice Sync startup.
   pub fn resolve_voice_sync_paths(
     &self,
     asr_model_id: &str,
+  ) -> Result<InstalledModelPaths, ModelError> {
+    self.resolve_voice_sync_paths_with_custom(asr_model_id, &[])
+  }
+
+  /// Resolves Voice Sync paths using built-in registry metadata or `custom_models` entries.
+  pub fn resolve_voice_sync_paths_with_custom(
+    &self,
+    asr_model_id: &str,
+    custom_models: &[CustomModelConfig],
   ) -> Result<InstalledModelPaths, ModelError> {
     validate_model_id(asr_model_id)?;
     let spec = Self::find_spec(asr_model_id);
@@ -298,7 +464,7 @@ impl ModelManager {
       && spec.kind == ModelKind::Vad
     {
       return Err(ModelError::InvalidModelId(format!(
-        "'{asr_model_id}' is a VAD model, expected a streaming ASR model"
+        "'{asr_model_id}' is a VAD model, expected an ASR model"
       )));
     }
 
@@ -312,71 +478,17 @@ impl ModelManager {
       return Err(ModelError::NotInstalled("silero-vad".to_string()));
     }
 
-    let mut encoder_onnx = None;
-    let mut decoder_onnx = None;
-    let mut joiner_onnx = None;
-    let mut tokens_txt = None;
-
-    // Prefer exact required filenames from the registry spec first to avoid ambiguity.
-    if let Some(spec) = spec {
-      for req in spec.required_files {
-        if let Some(found) = find_required_file(&asr_dir, req) {
-          let name = found
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-          if name.starts_with("encoder") && name.ends_with(".onnx") && encoder_onnx.is_none() {
-            encoder_onnx = Some(found);
-          } else if name.starts_with("decoder") && name.ends_with(".onnx") && decoder_onnx.is_none()
-          {
-            decoder_onnx = Some(found);
-          } else if name.starts_with("joiner") && name.ends_with(".onnx") && joiner_onnx.is_none() {
-            joiner_onnx = Some(found);
-          } else if name == "tokens.txt" && tokens_txt.is_none() {
-            tokens_txt = Some(found);
-          }
-        }
-      }
-    }
-
-    // Fallback scan supporting `encoder*.int8.onnx` / `encoder*.onnx` conventions cleanly.
+    let custom_arch = custom_models
+      .iter()
+      .find(|c| c.id == asr_model_id)
+      .and_then(|c| AsrArchitecture::from_config_str(&c.architecture));
+    let arch = custom_arch
+      .or_else(|| spec.and_then(|s| s.architecture))
+      .unwrap_or(AsrArchitecture::OnlineTransducer);
     let top_files = list_top_level_files(&asr_dir)?;
-    if encoder_onnx.is_none() {
-      encoder_onnx = resolve_role_onnx(&top_files, "encoder");
-    }
-    if decoder_onnx.is_none() {
-      decoder_onnx = resolve_role_onnx(&top_files, "decoder");
-    }
-    if joiner_onnx.is_none() {
-      joiner_onnx = resolve_role_onnx(&top_files, "joiner");
-    }
-    if tokens_txt.is_none() {
-      tokens_txt = top_files
-        .iter()
-        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("tokens.txt"))
-        .cloned();
-    }
+    let asr = resolve_asr_files(asr_model_id, arch, spec, &asr_dir, &top_files)?;
 
-    let encoder_onnx = encoder_onnx.ok_or_else(|| {
-      ModelError::MissingRequiredFile(asr_model_id.to_string(), "encoder*.onnx".to_string())
-    })?;
-    let decoder_onnx = decoder_onnx.ok_or_else(|| {
-      ModelError::MissingRequiredFile(asr_model_id.to_string(), "decoder*.onnx".to_string())
-    })?;
-    let joiner_onnx = joiner_onnx.ok_or_else(|| {
-      ModelError::MissingRequiredFile(asr_model_id.to_string(), "joiner*.onnx".to_string())
-    })?;
-    let tokens_txt = tokens_txt.ok_or_else(|| {
-      ModelError::MissingRequiredFile(asr_model_id.to_string(), "tokens.txt".to_string())
-    })?;
-
-    Ok(InstalledModelPaths {
-      vad_onnx,
-      encoder_onnx,
-      decoder_onnx,
-      joiner_onnx,
-      tokens_txt,
-    })
+    Ok(InstalledModelPaths { vad_onnx, asr })
   }
 
   /// Streams a model download or archive from `reader` into a `.part` file, verifies SHA-256,
@@ -384,24 +496,46 @@ impl ModelManager {
   pub fn install_from_reader(
     &self,
     spec: &ModelSpec,
+    reader: impl Read,
+    total_bytes: Option<u64>,
+    on_progress: impl FnMut(DownloadProgress),
+  ) -> Result<PathBuf, ModelError> {
+    self.install_from_reader_with_meta(
+      spec.id,
+      spec.url,
+      spec.sha256,
+      spec.required_files,
+      reader,
+      total_bytes,
+      on_progress,
+    )
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn install_from_reader_with_meta(
+    &self,
+    model_id: &str,
+    url: &str,
+    expected_sha256: &str,
+    required_files: &[&str],
     mut reader: impl Read,
     total_bytes: Option<u64>,
     mut on_progress: impl FnMut(DownloadProgress),
   ) -> Result<PathBuf, ModelError> {
-    validate_model_id(spec.id)?;
+    validate_model_id(model_id)?;
     fs::create_dir_all(&self.root_dir)?;
 
-    let part_path = self.root_dir.join(format!("{}.part", spec.id));
-    let staging_dir = self.root_dir.join(format!("{}.staging", spec.id));
-    let final_dir = self.model_dir(spec.id);
-    let backup_dir = self.root_dir.join(format!("{}.old", spec.id));
+    let part_path = self.root_dir.join(format!("{model_id}.part"));
+    let staging_dir = self.root_dir.join(format!("{model_id}.staging"));
+    let final_dir = self.model_dir(model_id);
+    let backup_dir = self.root_dir.join(format!("{model_id}.old"));
 
     let _ = fs::remove_file(&part_path);
     let _ = fs::remove_dir_all(&staging_dir);
     let mut guard = InstallTempGuard::new(part_path.clone(), staging_dir.clone());
 
     on_progress(DownloadProgress {
-      model_id: spec.id.to_string(),
+      model_id: model_id.to_string(),
       downloaded_bytes: 0,
       total_bytes,
       stage: DownloadStage::Downloading,
@@ -421,7 +555,7 @@ impl ModelManager {
         writer.write_all(&buf[..n])?;
         downloaded_bytes += n as u64;
         on_progress(DownloadProgress {
-          model_id: spec.id.to_string(),
+          model_id: model_id.to_string(),
           downloaded_bytes,
           total_bytes,
           stage: DownloadStage::Downloading,
@@ -431,15 +565,15 @@ impl ModelManager {
     }
 
     on_progress(DownloadProgress {
-      model_id: spec.id.to_string(),
+      model_id: model_id.to_string(),
       downloaded_bytes,
       total_bytes: total_bytes.or(Some(downloaded_bytes)),
       stage: DownloadStage::Verifying,
     });
 
     let actual_sha = encode_hex(&hasher.finalize());
-    if !spec.sha256.trim().is_empty() {
-      let expected = spec.sha256.trim().to_ascii_lowercase();
+    if !expected_sha256.trim().is_empty() {
+      let expected = expected_sha256.trim().to_ascii_lowercase();
       if actual_sha != expected {
         let _ = fs::remove_file(&part_path);
         return Err(ModelError::ChecksumMismatch {
@@ -450,19 +584,24 @@ impl ModelManager {
     }
 
     on_progress(DownloadProgress {
-      model_id: spec.id.to_string(),
+      model_id: model_id.to_string(),
       downloaded_bytes,
       total_bytes: total_bytes.or(Some(downloaded_bytes)),
       stage: DownloadStage::Extracting,
     });
 
     fs::create_dir_all(&staging_dir)?;
-    if is_tar_bz2_url(spec.url) {
+    if is_tar_bz2_url(url) {
       extract_tar_bz2_safe(&part_path, &staging_dir)?;
       flatten_single_top_dir(&staging_dir)?;
       let _ = fs::remove_file(&part_path);
+    } else if is_gz_url(url) {
+      let target_name = gzip_target_name(model_id, url)?;
+      let dest = staging_dir.join(target_name);
+      decompress_gzip_file(&part_path, &dest)?;
+      let _ = fs::remove_file(&part_path);
     } else {
-      let target_name = single_file_target_name(spec)?;
+      let target_name = single_file_target_name_from_meta(model_id, url, required_files)?;
       let dest = staging_dir.join(target_name);
       if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -470,10 +609,10 @@ impl ModelManager {
       move_file(&part_path, &dest)?;
     }
 
-    for req in spec.required_files {
+    for req in required_files {
       if !required_file_exists(&staging_dir, req) {
         return Err(ModelError::MissingRequiredFile(
-          spec.id.to_string(),
+          model_id.to_string(),
           (*req).to_string(),
         ));
       }
@@ -498,7 +637,7 @@ impl ModelManager {
     let _ = fs::remove_dir_all(&backup_dir);
 
     on_progress(DownloadProgress {
-      model_id: spec.id.to_string(),
+      model_id: model_id.to_string(),
       downloaded_bytes,
       total_bytes: total_bytes.or(Some(downloaded_bytes)),
       stage: DownloadStage::Completed,
@@ -507,15 +646,47 @@ impl ModelManager {
     Ok(final_dir)
   }
 
-  /// Downloads a registered model via HTTP(S) and installs it into `root_dir`.
+  /// Downloads a registered model via HTTPS and installs it into `root_dir`.
   pub fn download_model(
     &self,
     model_id: &str,
     on_progress: impl FnMut(DownloadProgress),
   ) -> Result<PathBuf, ModelError> {
+    self.download_model_with_override(model_id, &[], None, None, None, on_progress)
+  }
+
+  /// Downloads a built-in, configured custom, or overridden model URL after HTTPS and HEAD validation.
+  pub fn download_model_with_override(
+    &self,
+    model_id: &str,
+    custom_models: &[CustomModelConfig],
+    url_override: Option<&str>,
+    _arch_override: Option<AsrArchitecture>,
+    sha256_override: Option<&str>,
+    on_progress: impl FnMut(DownloadProgress),
+  ) -> Result<PathBuf, ModelError> {
     validate_model_id(model_id)?;
-    let spec =
-      Self::find_spec(model_id).ok_or_else(|| ModelError::UnknownModel(model_id.to_string()))?;
+    let builtin = Self::find_spec(model_id);
+    let custom = custom_models.iter().find(|c| c.id == model_id);
+
+    let url = url_override
+      .filter(|u| !u.trim().is_empty())
+      .or_else(|| custom.map(|c| c.url.as_str()).filter(|u| !u.trim().is_empty()))
+      .or_else(|| builtin.map(|s| s.url))
+      .ok_or_else(|| ModelError::UnknownModel(model_id.to_string()))?
+      .trim();
+    validate_download_url(url)?;
+
+    let sha256 = sha256_override
+      .filter(|s| !s.trim().is_empty())
+      .or_else(|| {
+        custom
+          .map(|c| c.sha256.as_str())
+          .filter(|s| !s.trim().is_empty())
+      })
+      .or_else(|| builtin.map(|s| s.sha256))
+      .unwrap_or("");
+    let required_files: &[&str] = builtin.map(|s| s.required_files).unwrap_or(&[]);
 
     let config = ureq::Agent::config_builder()
       .timeout_connect(Some(Duration::from_secs(30)))
@@ -524,21 +695,31 @@ impl ModelManager {
       .build();
     let agent: ureq::Agent = config.into();
 
+    preflight_download_url(&agent, url)?;
+
     let response = agent
-      .get(spec.url)
+      .get(url)
       .header(
         "User-Agent",
         concat!("kprompter/", env!("CARGO_PKG_VERSION")),
       )
       .call()
       .map_err(|err| ModelError::Http {
-        url: spec.url.to_string(),
+        url: url.to_string(),
         source: Box::new(err),
       })?;
 
     let total_bytes = response.body().content_length();
     let reader = response.into_body().into_reader();
-    self.install_from_reader(spec, reader, total_bytes, on_progress)
+    self.install_from_reader_with_meta(
+      model_id,
+      url,
+      sha256,
+      required_files,
+      reader,
+      total_bytes,
+      on_progress,
+    )
   }
 
   /// Removes an installed model directory and any leftover temporary files.
@@ -590,6 +771,57 @@ impl Drop for InstallTempGuard {
   }
 }
 
+/// Validates that a model download URL uses HTTPS with a non-empty host and no whitespace/control chars.
+pub fn validate_download_url(url: &str) -> Result<(), ModelError> {
+  let trimmed = url.trim();
+  let Some(rest) = trimmed.strip_prefix("https://") else {
+    return Err(ModelError::InvalidUrl(
+      trimmed.to_string(),
+      "URL must start with https://".to_string(),
+    ));
+  };
+  let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+  if host.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    return Err(ModelError::InvalidUrl(
+      trimmed.to_string(),
+      "URL must contain a valid host without whitespace or control characters".to_string(),
+    ));
+  }
+  Ok(())
+}
+
+fn preflight_download_url(agent: &ureq::Agent, url: &str) -> Result<(), ModelError> {
+  let resp = match agent
+    .head(url)
+    .header(
+      "User-Agent",
+      concat!("kprompter/", env!("CARGO_PKG_VERSION")),
+    )
+    .call()
+  {
+    Ok(r) => r,
+    Err(ureq::Error::StatusCode(405)) => return Ok(()),
+    Err(err) => {
+      return Err(ModelError::Http {
+        url: url.to_string(),
+        source: Box::new(err),
+      });
+    }
+  };
+  if let Some(ct) = resp
+    .headers()
+    .get("content-type")
+    .and_then(|v| v.to_str().ok())
+    && ct.to_ascii_lowercase().starts_with("text/html")
+  {
+    return Err(ModelError::InvalidUrl(
+      url.to_string(),
+      format!("server returned '{ct}' instead of a model archive"),
+    ));
+  }
+  Ok(())
+}
+
 fn validate_model_id(model_id: &str) -> Result<(), ModelError> {
   let valid = !model_id.is_empty()
     && model_id.len() <= 128
@@ -611,14 +843,46 @@ fn is_tar_bz2_url(url: &str) -> bool {
   clean.ends_with(".tar.bz2") || clean.ends_with(".tbz2")
 }
 
-fn single_file_target_name(spec: &ModelSpec) -> Result<PathBuf, ModelError> {
-  if spec.required_files.len() == 1 && !spec.required_files[0].contains('*') {
-    let rel = sanitize_archive_rel_path(Path::new(spec.required_files[0]))?;
+fn is_gz_url(url: &str) -> bool {
+  let clean = url.split(['?', '#']).next().unwrap_or(url);
+  clean.ends_with(".gz") && !is_tar_bz2_url(clean)
+}
+
+fn gzip_target_name(model_id: &str, url: &str) -> Result<PathBuf, ModelError> {
+  let clean = url.split(['?', '#']).next().unwrap_or(url);
+  let raw_name = clean
+    .rsplit('/')
+    .next()
+    .filter(|s| !s.is_empty())
+    .unwrap_or("model.tzf.gz");
+  let stripped = raw_name.strip_suffix(".gz").unwrap_or(raw_name);
+  let rel = sanitize_archive_rel_path(Path::new(stripped))?;
+  if rel.as_os_str().is_empty() {
+    return Err(ModelError::InvalidModelId(model_id.to_string()));
+  }
+  Ok(rel)
+}
+
+fn decompress_gzip_file(src: &Path, dst: &Path) -> io::Result<()> {
+  let file = fs::File::open(src)?;
+  let mut decoder = flate2::read::GzDecoder::new(file);
+  let mut out = fs::File::create(dst)?;
+  io::copy(&mut decoder, &mut out)?;
+  out.flush()
+}
+
+fn single_file_target_name_from_meta(
+  model_id: &str,
+  url: &str,
+  required_files: &[&str],
+) -> Result<PathBuf, ModelError> {
+  if required_files.len() == 1 && !required_files[0].contains('*') {
+    let rel = sanitize_archive_rel_path(Path::new(required_files[0]))?;
     if !rel.as_os_str().is_empty() {
       return Ok(rel);
     }
   }
-  let clean = spec.url.split(['?', '#']).next().unwrap_or(spec.url);
+  let clean = url.split(['?', '#']).next().unwrap_or(url);
   let name = clean
     .rsplit('/')
     .next()
@@ -626,7 +890,7 @@ fn single_file_target_name(spec: &ModelSpec) -> Result<PathBuf, ModelError> {
     .unwrap_or("model.onnx");
   let rel = sanitize_archive_rel_path(Path::new(name))?;
   if rel.as_os_str().is_empty() {
-    return Err(ModelError::InvalidModelId(spec.id.to_string()));
+    return Err(ModelError::InvalidModelId(model_id.to_string()));
   }
   Ok(rel)
 }
@@ -865,6 +1129,14 @@ fn list_top_level_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
   Ok(files)
 }
 
+fn matches_role_name(name: &str, role_prefix: &str) -> bool {
+  name.starts_with(role_prefix) || name.contains(&format!("-{role_prefix}"))
+}
+
+fn is_tokens_filename(name: &str) -> bool {
+  name == "tokens.txt" || name.ends_with("-tokens.txt")
+}
+
 fn resolve_role_onnx(files: &[PathBuf], role_prefix: &str) -> Option<PathBuf> {
   let find_with_suffix = |suffix: &str| {
     files
@@ -872,9 +1144,270 @@ fn resolve_role_onnx(files: &[PathBuf], role_prefix: &str) -> Option<PathBuf> {
       .find(|p| {
         p.file_name()
           .and_then(|n| n.to_str())
-          .is_some_and(|name| name.starts_with(role_prefix) && name.ends_with(suffix))
+          .is_some_and(|name| matches_role_name(name, role_prefix) && name.ends_with(suffix))
       })
       .cloned()
   };
   find_with_suffix(".int8.onnx").or_else(|| find_with_suffix(".onnx"))
+}
+
+fn find_spec_or_role_onnx(
+  spec: Option<&ModelSpec>,
+  asr_dir: &Path,
+  top_files: &[PathBuf],
+  role_prefix: &str,
+) -> Option<PathBuf> {
+  if let Some(spec) = spec {
+    for req in spec.required_files {
+      if let Some(found) = find_required_file(asr_dir, req) {
+        let name = found
+          .file_name()
+          .and_then(|n| n.to_str())
+          .unwrap_or_default();
+        if matches_role_name(name, role_prefix) && name.ends_with(".onnx") {
+          return Some(found);
+        }
+      }
+    }
+  }
+  resolve_role_onnx(top_files, role_prefix)
+}
+
+fn find_tokens_file(
+  spec: Option<&ModelSpec>,
+  asr_dir: &Path,
+  top_files: &[PathBuf],
+) -> Option<PathBuf> {
+  if let Some(spec) = spec {
+    for req in spec.required_files {
+      if let Some(found) = find_required_file(asr_dir, req)
+        && found
+          .file_name()
+          .and_then(|n| n.to_str())
+          .is_some_and(is_tokens_filename)
+      {
+        return Some(found);
+      }
+    }
+  }
+  top_files
+    .iter()
+    .find(|p| {
+      p.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_tokens_filename)
+    })
+    .cloned()
+}
+
+fn resolve_asr_files(
+  asr_model_id: &str,
+  arch: AsrArchitecture,
+  spec: Option<&ModelSpec>,
+  asr_dir: &Path,
+  top_files: &[PathBuf],
+) -> Result<AsrModelFiles, ModelError> {
+  if arch == AsrArchitecture::TinyAsr {
+    let from_spec = spec.and_then(|s| {
+      s.required_files
+        .iter()
+        .find_map(|req| find_required_file(asr_dir, req))
+    });
+    let model_tzf = from_spec
+      .or_else(|| {
+        top_files
+          .iter()
+          .find(|p| p.extension().and_then(|e| e.to_str()) == Some("tzf"))
+          .cloned()
+      })
+      .ok_or_else(|| ModelError::MissingRequiredFile(asr_model_id.to_string(), "*.tzf".to_string()))?;
+    return Ok(AsrModelFiles::TinyAsr { model_tzf });
+  }
+
+  let req_onnx = |role: &str| {
+    find_spec_or_role_onnx(spec, asr_dir, top_files, role)
+      .ok_or_else(|| ModelError::MissingRequiredFile(asr_model_id.to_string(), format!("{role}*.onnx")))
+  };
+  let tokens_txt = find_tokens_file(spec, asr_dir, top_files)
+    .ok_or_else(|| ModelError::MissingRequiredFile(asr_model_id.to_string(), "tokens.txt".to_string()))?;
+
+  match arch {
+    AsrArchitecture::OnlineTransducer => Ok(AsrModelFiles::OnlineTransducer {
+      encoder_onnx: req_onnx("encoder")?,
+      decoder_onnx: req_onnx("decoder")?,
+      joiner_onnx: req_onnx("joiner")?,
+      tokens_txt,
+    }),
+    AsrArchitecture::OfflineTransducer => Ok(AsrModelFiles::OfflineTransducer {
+      encoder_onnx: req_onnx("encoder")?,
+      decoder_onnx: req_onnx("decoder")?,
+      joiner_onnx: req_onnx("joiner")?,
+      tokens_txt,
+    }),
+    AsrArchitecture::OfflineWhisper => Ok(AsrModelFiles::OfflineWhisper {
+      encoder_onnx: req_onnx("encoder")?,
+      decoder_onnx: req_onnx("decoder")?,
+      tokens_txt,
+    }),
+    AsrArchitecture::OfflineMoonshine => Ok(AsrModelFiles::OfflineMoonshine {
+      preprocessor_onnx: req_onnx("preprocess")?,
+      encoder_onnx: req_onnx("encode")?,
+      uncached_decoder_onnx: req_onnx("uncached_decode")?,
+      cached_decoder_onnx: req_onnx("cached_decode")?,
+      tokens_txt,
+    }),
+    AsrArchitecture::TinyAsr => unreachable!("handled above"),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+      "kprompter_models_test_{name}_{}",
+      std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  fn touch(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, b"stub").unwrap();
+  }
+
+  #[test]
+  fn resolve_asr_files_handles_transducer_whisper_moonshine_and_missing() {
+    let dir = temp_dir("arch_resolve");
+    for f in [
+      "encoder.int8.onnx",
+      "decoder.int8.onnx",
+      "joiner.int8.onnx",
+      "tokens.txt",
+    ] {
+      touch(&dir.join(f));
+    }
+    let files = list_top_level_files(&dir).unwrap();
+    assert!(matches!(
+      resolve_asr_files("t", AsrArchitecture::OnlineTransducer, None, &dir, &files).unwrap(),
+      AsrModelFiles::OnlineTransducer { .. }
+    ));
+
+    // Whisper succeeds without joiner, including sherpa-onnx `tiny.en-*` filenames.
+    let wdir = temp_dir("arch_whisper");
+    for f in [
+      "tiny.en-encoder.int8.onnx",
+      "tiny.en-decoder.int8.onnx",
+      "tiny.en-tokens.txt",
+    ] {
+      touch(&wdir.join(f));
+    }
+    let wfiles = list_top_level_files(&wdir).unwrap();
+    let wspec = ModelManager::find_spec("whisper-tiny-en").expect("whisper-tiny-en in registry");
+    assert!(matches!(
+      resolve_asr_files(
+        "whisper-tiny-en",
+        AsrArchitecture::OfflineWhisper,
+        Some(wspec),
+        &wdir,
+        &wfiles,
+      )
+      .unwrap(),
+      AsrModelFiles::OfflineWhisper { .. }
+    ));
+    assert!(ModelManager::find_spec("parakeet-tdt-0.6b-v3-int8").is_some());
+    assert!(ModelManager::find_spec("moonshine-tiny-en-int8").is_some());
+
+    // Transducer without joiner reports joiner*.onnx missing.
+    let err =
+      resolve_asr_files("w", AsrArchitecture::OnlineTransducer, None, &wdir, &wfiles).unwrap_err();
+    assert!(err.to_string().contains("joiner*.onnx"), "{err}");
+
+    // Moonshine resolves its 4 ONNX files + tokens.txt.
+    let mdir = temp_dir("arch_moonshine");
+    for f in [
+      "preprocess.onnx",
+      "encode.int8.onnx",
+      "uncached_decode.int8.onnx",
+      "cached_decode.int8.onnx",
+      "tokens.txt",
+    ] {
+      touch(&mdir.join(f));
+    }
+    let mfiles = list_top_level_files(&mdir).unwrap();
+    assert!(matches!(
+      resolve_asr_files("m", AsrArchitecture::OfflineMoonshine, None, &mdir, &mfiles).unwrap(),
+      AsrModelFiles::OfflineMoonshine { .. }
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&wdir);
+    let _ = fs::remove_dir_all(&mdir);
+  }
+
+  #[test]
+  fn validate_download_url_enforces_https_and_host() {
+    assert!(validate_download_url("https://example.com/model.tar.bz2").is_ok());
+    assert!(validate_download_url("http://example.com/model.tar.bz2").is_err());
+    assert!(validate_download_url("https:///no-host").is_err());
+    assert!(validate_download_url("https://example.com/a b").is_err());
+    assert_eq!(
+      AsrArchitecture::from_config_str("offline_whisper"),
+      Some(AsrArchitecture::OfflineWhisper)
+    );
+  }
+
+  #[test]
+  fn resolve_voice_sync_paths_honors_custom_model_architecture() {
+    let dir = temp_dir("custom_arch");
+    let mgr = ModelManager::new(dir.clone());
+    touch(&dir.join("silero-vad/silero_vad.onnx"));
+    let custom_dir = dir.join("my-whisper");
+    for f in [
+      "tiny.en-encoder.int8.onnx",
+      "tiny.en-decoder.int8.onnx",
+      "tiny.en-tokens.txt",
+    ] {
+      touch(&custom_dir.join(f));
+    }
+    let custom = [CustomModelConfig {
+      id: "my-whisper".to_string(),
+      display_name: "My Whisper".to_string(),
+      url: "https://example.com/my-whisper.tar.bz2".to_string(),
+      architecture: "offline_whisper".to_string(),
+      language: SpeechLanguage::English,
+      sha256: String::new(),
+    }];
+    let paths = mgr
+      .resolve_voice_sync_paths_with_custom("my-whisper", &custom)
+      .unwrap();
+    assert!(matches!(paths.asr, AsrModelFiles::OfflineWhisper { .. }));
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn tinyasr_resolves_tzf_and_installs_gzip_model() {
+    use std::io::Write as _;
+    let dir = temp_dir("tinyasr_gz");
+    let mgr = ModelManager::new(dir.clone());
+    let spec = ModelManager::find_spec("tinyasr-en-es-it-pt").expect("tinyasr in registry");
+    assert_eq!(AsrArchitecture::from_config_str("tinyasr"), Some(AsrArchitecture::TinyAsr));
+
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(b"stub-tzf-bytes").unwrap();
+    let gz = enc.finish().unwrap();
+
+    mgr
+      .install_from_reader(spec, &gz[..], Some(gz.len() as u64), |_| {})
+      .unwrap();
+    assert!(dir.join("tinyasr-en-es-it-pt/en-es-it-pt.tzf").is_file());
+
+    touch(&dir.join("silero-vad/silero_vad.onnx"));
+    let paths = mgr.resolve_voice_sync_paths("tinyasr-en-es-it-pt").unwrap();
+    assert!(matches!(paths.asr, AsrModelFiles::TinyAsr { .. }));
+    let _ = fs::remove_dir_all(&dir);
+  }
 }

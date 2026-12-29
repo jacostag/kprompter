@@ -60,6 +60,6 @@ Bind any of these in **KDE System Settings → Keyboard → Shortcuts**, a Strea
 | Command | Action |
 | --- | --- |
 | `kprompter models list` | List available models and install status |
-| `kprompter models download <id>` | Download and verify a model (e.g. `silero-vad`, `zipformer-en-int8`) |
+| `kprompter models download <id> [--url <https://...>] [--arch <arch>] [--sha256 <hex>]` | Download and verify a built-in, custom, or overridden model (e.g. `silero-vad`, `zipformer-en-int8`, `tinyasr-en-es-it-pt`) |
 | `kprompter models verify [id]` | Verify SHA-256 checksums for one or all installed models |
 | `kprompter models remove <id>` | Remove an installed model from the local cache |

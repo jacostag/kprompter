@@ -198,10 +198,12 @@ kprompter --settings
 # Start with offline Voice Sync enabled
 kprompter --voice my-script.md
 
-# Download speech models (Silero VAD + English Zipformer)
+# Download speech models (Silero VAD + Zipformer, Parakeet, Whisper, Moonshine, or TinyASR)
 kprompter models list
 kprompter models download silero-vad
 kprompter models download zipformer-en-int8
+# Or the compact 31 MB multilingual TinyASR model:
+kprompter models download tinyasr-en-es-it-pt
 ```
 
 ---

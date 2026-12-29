@@ -148,6 +148,7 @@ fn app_config_phase2_defaults_roundtrip_and_models_dir() {
       asr_threads: 2,
       vad_silence_ms: 300,
       hotwords_enabled: true,
+      custom_models: Vec::new(),
     }
   );
 
@@ -181,6 +182,7 @@ fn app_config_phase2_defaults_roundtrip_and_models_dir() {
       asr_threads: 4,
       vad_silence_ms: 350,
       hotwords_enabled: false,
+      custom_models: Vec::new(),
     },
     ..Default::default()
   };
@@ -231,6 +233,9 @@ fn cli_models_subcommand_coexists_with_positional_script_and_voice_flag() {
     dl.command,
     Some(CliCommand::Models(ModelsSubcommand::Download {
       model_id: "zipformer-en-int8".to_string(),
+      url: None,
+      arch: None,
+      sha256: None,
     }))
   );
 

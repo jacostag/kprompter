@@ -5,7 +5,8 @@ use bzip2::Compression;
 use bzip2::write::BzEncoder;
 use kprompter::config::SpeechLanguage;
 use kprompter::speech::{
-  DownloadProgress, DownloadStage, ModelError, ModelKind, ModelManager, ModelSpec, sha256_hex,
+  AsrModelFiles, DownloadProgress, DownloadStage, ModelError, ModelKind, ModelManager, ModelSpec,
+  sha256_hex,
 };
 
 fn test_dir(name: &str) -> PathBuf {
@@ -76,7 +77,7 @@ fn registry_contains_silero_vad_and_english_default_plus_additional_language() {
   assert!(
     vad
       .url
-      .starts_with("https://github.com/k2-fsa/sherpa-onnx/releases/download/")
+      .starts_with("https://raw.githubusercontent.com/snakers4/silero-vad/")
   );
   assert_eq!(vad.required_files, &["silero_vad.onnx"]);
 
@@ -110,6 +111,7 @@ fn install_from_reader_verifies_sha256_and_cleans_part_on_mismatch() {
     id: "test-vad",
     display_name: "Test VAD",
     kind: ModelKind::Vad,
+    architecture: None,
     language: SpeechLanguage::Multilingual,
     url: "https://example.invalid/silero_vad.onnx",
     sha256: "0000000000000000000000000000000000000000000000000000000000000000",
@@ -323,19 +325,28 @@ fn resolve_voice_sync_paths_resolves_vad_and_asr_models_and_remove_cleans_up() {
 
   let paths = mgr.resolve_voice_sync_paths("zipformer-en-int8").unwrap();
   assert_eq!(paths.vad_onnx, dir.join("silero-vad/silero_vad.onnx"));
+  let AsrModelFiles::OnlineTransducer {
+    encoder_onnx,
+    decoder_onnx,
+    joiner_onnx,
+    tokens_txt,
+  } = paths.asr
+  else {
+    panic!("expected OnlineTransducer");
+  };
   assert_eq!(
-    paths.encoder_onnx,
+    encoder_onnx,
     dir.join("zipformer-en-int8/encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx")
   );
   assert_eq!(
-    paths.decoder_onnx,
+    decoder_onnx,
     dir.join("zipformer-en-int8/decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx")
   );
   assert_eq!(
-    paths.joiner_onnx,
+    joiner_onnx,
     dir.join("zipformer-en-int8/joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx")
   );
-  assert_eq!(paths.tokens_txt, dir.join("zipformer-en-int8/tokens.txt"));
+  assert_eq!(tokens_txt, dir.join("zipformer-en-int8/tokens.txt"));
 
   // Also test Spanish non-int8 archive resolution
   let es_spec = ModelManager::find_spec("zipformer-es-kroko").unwrap();
@@ -349,10 +360,10 @@ fn resolve_voice_sync_paths_resolves_vad_and_asr_models_and_remove_cleans_up() {
     .install_from_reader(es_spec, &es_archive[..], None, |_| {})
     .unwrap();
   let es_paths = mgr.resolve_voice_sync_paths("zipformer-es-kroko").unwrap();
-  assert_eq!(
-    es_paths.encoder_onnx,
-    dir.join("zipformer-es-kroko/encoder.onnx")
-  );
+  let AsrModelFiles::OnlineTransducer { encoder_onnx, .. } = es_paths.asr else {
+    panic!("expected OnlineTransducer");
+  };
+  assert_eq!(encoder_onnx, dir.join("zipformer-es-kroko/encoder.onnx"));
 
   // Remove model cleanly and validate bad ids
   mgr.remove_model("zipformer-en-int8").unwrap();
@@ -388,10 +399,19 @@ fn resolve_voice_sync_paths_prefers_int8_and_handles_glob_filenames() {
   std::fs::write(custom_dir.join("tokens.txt"), b"<blk> 0\n").unwrap();
 
   let paths = mgr.resolve_voice_sync_paths("custom-zipformer").unwrap();
-  assert_eq!(paths.encoder_onnx, custom_dir.join("encoder-v2.int8.onnx"));
-  assert_eq!(paths.decoder_onnx, custom_dir.join("decoder-v2.onnx"));
-  assert_eq!(paths.joiner_onnx, custom_dir.join("joiner-v2.int8.onnx"));
-  assert_eq!(paths.tokens_txt, custom_dir.join("tokens.txt"));
+  let AsrModelFiles::OnlineTransducer {
+    encoder_onnx,
+    decoder_onnx,
+    joiner_onnx,
+    tokens_txt,
+  } = paths.asr
+  else {
+    panic!("expected OnlineTransducer");
+  };
+  assert_eq!(encoder_onnx, custom_dir.join("encoder-v2.int8.onnx"));
+  assert_eq!(decoder_onnx, custom_dir.join("decoder-v2.onnx"));
+  assert_eq!(joiner_onnx, custom_dir.join("joiner-v2.int8.onnx"));
+  assert_eq!(tokens_txt, custom_dir.join("tokens.txt"));
 
   // VAD model id cannot be passed as an ASR model id
   assert!(matches!(

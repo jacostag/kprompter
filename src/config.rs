@@ -107,6 +107,31 @@ pub enum SpeechLanguage {
   Multilingual,
 }
 
+/// User-defined ASR model entry or URL override for a built-in model ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomModelConfig {
+  pub id: String,
+  pub display_name: String,
+  pub url: String,
+  pub architecture: String,
+  pub language: SpeechLanguage,
+  pub sha256: String,
+}
+
+impl Default for CustomModelConfig {
+  fn default() -> Self {
+    Self {
+      id: String::new(),
+      display_name: String::new(),
+      url: String::new(),
+      architecture: "online_transducer".to_string(),
+      language: SpeechLanguage::English,
+      sha256: String::new(),
+    }
+  }
+}
+
 /// Real-time speech recognition, VAD, and hotword biasing configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -116,6 +141,7 @@ pub struct SpeechConfig {
   pub asr_threads: u8,
   pub vad_silence_ms: u16,
   pub hotwords_enabled: bool,
+  pub custom_models: Vec<CustomModelConfig>,
 }
 
 impl Default for SpeechConfig {
@@ -126,6 +152,7 @@ impl Default for SpeechConfig {
       asr_threads: 2,
       vad_silence_ms: 300,
       hotwords_enabled: true,
+      custom_models: Vec::new(),
     }
   }
 }

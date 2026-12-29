@@ -67,6 +67,7 @@ If the file is missing, Kprompter uses defaults. If the file has a syntax error,
 | `asr_threads` | `2` | CPU threads for offline speech recognition |
 | `vad_silence_ms` | `300` | Silence duration before Voice Sync pauses |
 | `hotwords_enabled` | `true` | Bias recognition toward words in your script |
+| `custom_models` | `[]` | Array of `{ id, display_name, url, architecture, language, sha256 }` entries to add custom models or override built-in HTTPS URLs (`architecture`: `"online_transducer"`, `"offline_transducer"`, `"offline_whisper"`, `"offline_moonshine"`, `"tinyasr"`) |
 
 ### `[webcam]`
 | Key | Default | Values / Notes |

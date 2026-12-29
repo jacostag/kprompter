@@ -71,8 +71,17 @@ pub enum ModelsSubcommand {
   List,
   /// Download and verify a model by identifier
   Download {
-    /// Model identifier (e.g. `zipformer-en-int8`)
+    /// Model identifier (e.g. `zipformer-en-int8` or a custom ID)
     model_id: String,
+    /// Optional HTTPS download URL override (or URL for a custom model ID)
+    #[arg(long)]
+    url: Option<String>,
+    /// Optional ASR architecture (`online_transducer`, `offline_transducer`, `offline_whisper`, `offline_moonshine`)
+    #[arg(long)]
+    arch: Option<String>,
+    /// Optional expected SHA-256 hex checksum
+    #[arg(long)]
+    sha256: Option<String>,
   },
   /// Verify SHA-256 checksums for one or all installed models
   Verify {
