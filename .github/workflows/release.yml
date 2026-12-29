@@ -61,6 +61,9 @@ jobs:
             -o /tmp/sherpa-archive/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2 \
             https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2
 
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
       - name: Format, Clippy & Test
         env:
           SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
@@ -96,22 +99,26 @@ jobs:
             -o /tmp/sherpa-archive/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2 \
             https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2
 
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
       - name: Build stripped Release binary (no debug info)
         env:
           SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
         run: cargo build --release --locked
 
       - name: Verify stripped Release binary
+        shell: bash
         run: |
           BIN="target/release/kprompter"
           FILE_OUT="$(file "$BIN")"
           echo "$FILE_OUT"
-          echo "$FILE_OUT" | grep -q "stripped"
-          if echo "$FILE_OUT" | grep -q "not stripped"; then
+          grep -q "stripped" <<< "$FILE_OUT"
+          if grep -q "not stripped" <<< "$FILE_OUT"; then
             echo "ERROR: release binary is not stripped" >&2
             exit 1
           fi
-          if readelf -S "$BIN" | grep -Eq '\.debug_|\.symtab'; then
+          if grep -Eq '\.debug_|\.symtab' < <(readelf -S "$BIN"); then
             echo "ERROR: release binary contains debug or symbol sections" >&2
             exit 1
           fi
@@ -124,7 +131,7 @@ jobs:
           mkdir -p "${PKG_DIR}/bin" "${PKG_DIR}/share/applications" "${PKG_DIR}/share/icons"
           install -Dm755 target/release/kprompter "${PKG_DIR}/bin/kprompter"
           install -Dm644 assets/org.kprompter.Kprompter.desktop "${PKG_DIR}/share/applications/org.kprompter.Kprompter.desktop"
-          cp -r assets/icons/hicolor "${PKG_DIR}/share/icons/"
+          cp -R assets/icons/hicolor "${PKG_DIR}/share/icons/"
           install -Dm644 LICENSE "${PKG_DIR}/LICENSE"
 
           cat > "${PKG_DIR}/install.sh" <<'EOF'
@@ -135,7 +142,7 @@ jobs:
           install -Dm755 "${SCRIPT_DIR}/bin/kprompter" "${PREFIX}/bin/kprompter"
           install -Dm644 "${SCRIPT_DIR}/share/applications/org.kprompter.Kprompter.desktop" "${PREFIX}/share/applications/org.kprompter.Kprompter.desktop"
           mkdir -p "${PREFIX}/share/icons"
-          cp -r "${SCRIPT_DIR}/share/icons/hicolor" "${PREFIX}/share/icons/"
+          cp -R "${SCRIPT_DIR}/share/icons/hicolor" "${PREFIX}/share/icons/"
           gtk-update-icon-cache -f "${PREFIX}/share/icons/hicolor" 2>/dev/null || true
           kbuildsycoca6 2>/dev/null || true
           echo "Installed Kprompter into ${PREFIX}"
@@ -195,6 +202,7 @@ jobs:
           nfpm --version
 
       - name: Build and verify .deb package
+        shell: bash
         env:
           VERSION: ${{ needs.test.outputs.version }}
         run: |
@@ -202,9 +210,15 @@ jobs:
           SRC="kprompter-${VERSION}-linux-x86_64"
 
           FILE_OUT="$(file "${SRC}/bin/kprompter")"
-          echo "$FILE_OUT" | grep -q "stripped"
-          ! echo "$FILE_OUT" | grep -q "not stripped"
-          ! readelf -S "${SRC}/bin/kprompter" | grep -Eq '\.debug_|\.symtab'
+          grep -q "stripped" <<< "$FILE_OUT"
+          if grep -q "not stripped" <<< "$FILE_OUT"; then
+            echo "ERROR: release binary is not stripped" >&2
+            exit 1
+          fi
+          if grep -Eq '\.debug_|\.symtab' < <(readelf -S "${SRC}/bin/kprompter"); then
+            echo "ERROR: release binary contains debug or symbol sections" >&2
+            exit 1
+          fi
 
           mkdir -p out
           sed "s/\${VERSION}/${VERSION}/g" nfpm.yaml > /tmp/nfpm.yaml
@@ -214,7 +228,10 @@ jobs:
           sudo apt-get install -y "./out/kprompter_${VERSION}_amd64.deb"
           kprompter --version
           ldd "$(command -v kprompter)" | tee /tmp/ldd.txt
-          ! grep -q "not found" /tmp/ldd.txt
+          if grep -q "not found" /tmp/ldd.txt; then
+            echo "ERROR: missing shared library" >&2
+            exit 1
+          fi
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v7
@@ -251,6 +268,7 @@ jobs:
           nfpm --version
 
       - name: Build and verify .rpm package
+        shell: bash
         env:
           VERSION: ${{ needs.test.outputs.version }}
         run: |
@@ -258,9 +276,15 @@ jobs:
           SRC="kprompter-${VERSION}-linux-x86_64"
 
           FILE_OUT="$(file "${SRC}/bin/kprompter")"
-          echo "$FILE_OUT" | grep -q "stripped"
-          ! echo "$FILE_OUT" | grep -q "not stripped"
-          ! readelf -S "${SRC}/bin/kprompter" | grep -Eq '\.debug_|\.symtab'
+          grep -q "stripped" <<< "$FILE_OUT"
+          if grep -q "not stripped" <<< "$FILE_OUT"; then
+            echo "ERROR: release binary is not stripped" >&2
+            exit 1
+          fi
+          if grep -Eq '\.debug_|\.symtab' < <(readelf -S "${SRC}/bin/kprompter"); then
+            echo "ERROR: release binary contains debug or symbol sections" >&2
+            exit 1
+          fi
 
           mkdir -p out
           sed "s/\${VERSION}/${VERSION}/g" nfpm.yaml > /tmp/nfpm.yaml
@@ -269,7 +293,10 @@ jobs:
           dnf install -y out/kprompter-*.rpm
           kprompter --version
           ldd "$(command -v kprompter)" | tee /tmp/ldd.txt
-          ! grep -q "not found" /tmp/ldd.txt
+          if grep -q "not found" /tmp/ldd.txt; then
+            echo "ERROR: missing shared library" >&2
+            exit 1
+          fi
 
       - name: Upload .rpm artifact
         uses: actions/upload-artifact@v7
@@ -284,10 +311,10 @@ jobs:
     container:
       image: archlinux:latest
     steps:
-      - name: Checkout AUR template
+      - name: Checkout nfpm.yaml
         uses: actions/checkout@v7
         with:
-          sparse-checkout: packaging/aur/kprompter-bin
+          sparse-checkout: nfpm.yaml
 
       - name: Download release tarball
         uses: actions/download-artifact@v8
@@ -295,34 +322,46 @@ jobs:
           name: pkg-tarball
           path: dist
 
-      - name: Install Arch packaging tools
+      - name: Install tools and nFPM
         run: |
-          pacman -Syu --noconfirm --needed base-devel file binutils
-          useradd -m builder
+          pacman -Syu --noconfirm --needed curl tar gzip file binutils
+          NFPM_VER="2.49.2"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /tmp nfpm
+          install -Dm755 /tmp/nfpm /usr/local/bin/nfpm
+          nfpm --version
 
       - name: Build and verify Arch -bin package
+        shell: bash
         env:
           VERSION: ${{ needs.test.outputs.version }}
         run: |
-          mkdir -p /tmp/arch-bin
-          cp "dist/kprompter-${VERSION}-linux-x86_64.tar.gz" /tmp/arch-bin/
-          sed "s/\${VERSION}/${VERSION}/g" packaging/aur/kprompter-bin/PKGBUILD > /tmp/arch-bin/PKGBUILD
-          chown -R builder:builder /tmp/arch-bin
+          tar -xf "dist/kprompter-${VERSION}-linux-x86_64.tar.gz"
+          SRC="kprompter-${VERSION}-linux-x86_64"
 
-          su - builder -c "cd /tmp/arch-bin && makepkg -f -d --noconfirm"
-
-          FILE_OUT="$(file /tmp/arch-bin/pkg/kprompter-bin/usr/bin/kprompter)"
-          echo "$FILE_OUT" | grep -q "stripped"
-          ! echo "$FILE_OUT" | grep -q "not stripped"
-          ! readelf -S /tmp/arch-bin/pkg/kprompter-bin/usr/bin/kprompter | grep -Eq '\.debug_|\.symtab'
+          FILE_OUT="$(file "${SRC}/bin/kprompter")"
+          grep -q "stripped" <<< "$FILE_OUT"
+          if grep -q "not stripped" <<< "$FILE_OUT"; then
+            echo "ERROR: release binary is not stripped" >&2
+            exit 1
+          fi
+          if grep -Eq '\.debug_|\.symtab' < <(readelf -S "${SRC}/bin/kprompter"); then
+            echo "ERROR: release binary contains debug or symbol sections" >&2
+            exit 1
+          fi
 
           mkdir -p out
-          cp /tmp/arch-bin/kprompter-bin-*.pkg.tar.zst out/
+          sed -e "s/\${VERSION}/${VERSION}/g" -e 's/^name: "kprompter"$/name: "kprompter-bin"/' nfpm.yaml > /tmp/nfpm.yaml
+          nfpm package --config /tmp/nfpm.yaml --packager archlinux --target "out/kprompter-bin-${VERSION}-1-x86_64.pkg.tar.zst"
 
           pacman -U --noconfirm out/kprompter-bin-*.pkg.tar.zst
           kprompter --version
           ldd "$(command -v kprompter)" | tee /tmp/ldd.txt
-          ! grep -q "not found" /tmp/ldd.txt
+          if grep -q "not found" /tmp/ldd.txt; then
+            echo "ERROR: missing shared library" >&2
+            exit 1
+          fi
 
       - name: Upload Arch -bin artifact
         uses: actions/upload-artifact@v7
@@ -356,6 +395,7 @@ jobs:
           chmod -R a+rX /tmp/sherpa-archive
 
       - name: Build and verify Arch source package
+        shell: bash
         env:
           VERSION: ${{ needs.test.outputs.version }}
         run: |
@@ -367,9 +407,15 @@ jobs:
           su - builder -c "cd /tmp/arch-src && makepkg -f -e --noconfirm"
 
           FILE_OUT="$(file /tmp/arch-src/pkg/kprompter/usr/bin/kprompter)"
-          echo "$FILE_OUT" | grep -q "stripped"
-          ! echo "$FILE_OUT" | grep -q "not stripped"
-          ! readelf -S /tmp/arch-src/pkg/kprompter/usr/bin/kprompter | grep -Eq '\.debug_|\.symtab'
+          grep -q "stripped" <<< "$FILE_OUT"
+          if grep -q "not stripped" <<< "$FILE_OUT"; then
+            echo "ERROR: release binary is not stripped" >&2
+            exit 1
+          fi
+          if grep -Eq '\.debug_|\.symtab' < <(readelf -S /tmp/arch-src/pkg/kprompter/usr/bin/kprompter); then
+            echo "ERROR: release binary contains debug or symbol sections" >&2
+            exit 1
+          fi
 
           mkdir -p out
           cp /tmp/arch-src/kprompter-*.pkg.tar.zst out/
@@ -377,7 +423,10 @@ jobs:
           pacman -U --noconfirm out/kprompter-*.pkg.tar.zst
           kprompter --version
           ldd "$(command -v kprompter)" | tee /tmp/ldd.txt
-          ! grep -q "not found" /tmp/ldd.txt
+          if grep -q "not found" /tmp/ldd.txt; then
+            echo "ERROR: missing shared library" >&2
+            exit 1
+          fi
 
       - name: Upload Arch source artifact
         uses: actions/upload-artifact@v7
@@ -617,12 +666,3 @@ jobs:
               --notes-file /tmp/release-notes.md \
               --latest
           fi
-
-          if gh api "repos/${GH_REPO}/git/ref/tags/latest" >/dev/null 2>&1; then
-            gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/latest" \
-              -f sha="${GITHUB_SHA}" -F force=true >/dev/null
-          else
-            gh api --method POST "repos/${GH_REPO}/git/refs" \
-              -f ref="refs/tags/latest" -f sha="${GITHUB_SHA}" >/dev/null
-          fi
-          echo "Updated lightweight git tag 'latest' -> ${GITHUB_SHA}"

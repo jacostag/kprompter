@@ -49,6 +49,11 @@ contents:
     packager: "rpm"
     file_info:
       mode: 0644
+  - src: "./kprompter-${VERSION}-linux-x86_64/LICENSE"
+    dst: "/usr/share/licenses/kprompter-bin/LICENSE"
+    packager: "archlinux"
+    file_info:
+      mode: 0644
 
 overrides:
   deb:
@@ -66,3 +71,13 @@ overrides:
       - libxkbcommon
       - libwayland-client
       - vulkan-loader
+  archlinux:
+    depends:
+      - pipewire
+      - libxkbcommon
+      - wayland
+      - vulkan-icd-loader
+    provides:
+      - kprompter
+    conflicts:
+      - kprompter

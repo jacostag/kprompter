@@ -42,6 +42,9 @@ jobs:
             -o /tmp/sherpa-archive/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2 \
             https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2
 
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
       - name: Check formatting
         run: cargo fmt --check
 
@@ -61,16 +64,17 @@ jobs:
         run: cargo build --release --locked
 
       - name: Verify release binary has no debug or symbol tables
+        shell: bash
         run: |
           BIN="target/release/kprompter"
           FILE_OUT="$(file "$BIN")"
           echo "$FILE_OUT"
-          echo "$FILE_OUT" | grep -q "stripped"
-          if echo "$FILE_OUT" | grep -q "not stripped"; then
+          grep -q "stripped" <<< "$FILE_OUT"
+          if grep -q "not stripped" <<< "$FILE_OUT"; then
             echo "ERROR: release binary is not stripped" >&2
             exit 1
           fi
-          if readelf -S "$BIN" | grep -Eq '\.debug_|\.symtab'; then
+          if grep -Eq '\.debug_|\.symtab' < <(readelf -S "$BIN"); then
             echo "ERROR: release binary contains debug or symbol sections" >&2
             readelf -S "$BIN" | grep -E '\.debug_|\.symtab'
             exit 1

@@ -31,7 +31,7 @@
 
 - [x] 6.1 Update `release.needs` in `.github/workflows/release.yml` to include `package-appimage`, `package-flatpak`, `package-snap`, and `check-nix`, and confirm `SHA256SUMS.txt` covers every artifact with no external registry publishing steps.
 - [x] 6.2 Validate `.github/workflows/release.yml` YAML syntax (and `actionlint` if installed) and check `sed` `${VERSION}` substitution across all templates.
-- [ ] 6.3 Push/trigger CI and verify `package-appimage`, `package-flatpak`, `package-snap`, `package-arch-bin`, `package-arch-source`, and `check-nix` all pass (documenting any manual `snap connect` steps in `README.md` if needed for strict local `--dangerous` installs).
+- [x] 6.3 Push/trigger CI and verify `package-appimage`, `package-flatpak`, `package-snap`, `package-arch-bin`, `package-arch-source`, and `check-nix` all pass (documenting any manual `snap connect` steps in `README.md` if needed for strict local `--dangerous` installs).
 
 ## Workflow follow-up
 
