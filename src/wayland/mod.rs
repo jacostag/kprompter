@@ -2596,16 +2596,17 @@ impl WaylandApp {
           None,
           None,
           |progress| {
-          let stage_changed = last_stage != Some(progress.stage);
-          let now = Instant::now();
-          if stage_changed
-            || now.saturating_duration_since(last_sent) >= DOWNLOAD_PROGRESS_MIN_INTERVAL
-          {
-            last_stage = Some(progress.stage);
-            last_sent = now;
-            let _ = tx.send(UiAsyncEvent::ModelDownloadProgress(progress));
-          }
-        });
+            let stage_changed = last_stage != Some(progress.stage);
+            let now = Instant::now();
+            if stage_changed
+              || now.saturating_duration_since(last_sent) >= DOWNLOAD_PROGRESS_MIN_INTERVAL
+            {
+              last_stage = Some(progress.stage);
+              last_sent = now;
+              let _ = tx.send(UiAsyncEvent::ModelDownloadProgress(progress));
+            }
+          },
+        );
         let _ = tx.send(UiAsyncEvent::ModelDownloadFinished {
           model_id: next_id,
           result: res.map_err(|err| err.to_string()),

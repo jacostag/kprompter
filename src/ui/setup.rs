@@ -1421,10 +1421,7 @@ fn draw_voice_models_section(
       egui::ComboBox::from_label("Active ASR Model")
         .selected_text(active_display)
         .show_ui(ui, |ui| {
-          for spec in ModelManager::registry()
-            .iter()
-            .filter(|s| s.kind.is_asr())
-          {
+          for spec in ModelManager::registry().iter().filter(|s| s.kind.is_asr()) {
             ui.selectable_value(
               &mut state.draft_config.speech.active_model,
               spec.id.to_string(),
@@ -1470,13 +1467,16 @@ fn draw_voice_models_section(
         }
         let installed = state.installed_models.contains(spec.id);
         let is_vad_active = spec.kind == ModelKind::Vad && installed;
-        let is_asr_active =
-          spec.kind.is_asr() && state.draft_config.speech.active_model == spec.id;
+        let is_asr_active = spec.kind.is_asr() && state.draft_config.speech.active_model == spec.id;
         ui.push_id(spec.id, |ui| {
           ui.horizontal_wrapped(|ui| {
             let kind_tag = match (spec.kind, spec.architecture) {
               (ModelKind::Vad, _) => "VAD — Required".to_string(),
-              (_, Some(arch)) => format!("{} · {}", arch.label(), speech_language_label(spec.language)),
+              (_, Some(arch)) => format!(
+                "{} · {}",
+                arch.label(),
+                speech_language_label(spec.language)
+              ),
               (_, None) => speech_language_label(spec.language).to_string(),
             };
             ui.label(
@@ -1499,10 +1499,7 @@ fn draw_voice_models_section(
           });
 
           ui.horizontal(|ui| {
-            if spec.kind.is_asr()
-              && !is_asr_active
-              && ui.button("Set Active").clicked()
-            {
+            if spec.kind.is_asr() && !is_asr_active && ui.button("Set Active").clicked() {
               state.draft_config.speech.active_model = spec.id.to_string();
             }
             if installed {

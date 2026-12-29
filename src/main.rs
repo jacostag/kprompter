@@ -6,9 +6,7 @@ use clap::Parser as _;
 use kprompter::cli::{CliArgs, CliCommand, ModelsSubcommand, ScriptSource, read_stdin_script};
 use kprompter::config::AppConfig;
 use kprompter::ipc::dbus_service::run_ctl_command;
-use kprompter::speech::{
-  AsrArchitecture, DownloadStage, ModelError, ModelKind, ModelManager,
-};
+use kprompter::speech::{AsrArchitecture, DownloadStage, ModelError, ModelKind, ModelManager};
 use kprompter::wayland::WaylandApp;
 use tracing_subscriber::EnvFilter;
 
@@ -127,31 +125,32 @@ fn run_models_subcommand(
         arch_override,
         sha256.as_deref(),
         |progress| {
-        let current_mb = progress.downloaded_bytes / (1024 * 1024);
-        let stage_changed = last_stage != Some(progress.stage);
-        match progress.stage {
-          DownloadStage::Downloading => {
-            if stage_changed || current_mb >= last_reported_mb + 5 {
-              last_reported_mb = current_mb;
-              if let Some(total) = progress.total_bytes {
-                let total_mb = total / (1024 * 1024);
-                println!("  downloading: {current_mb} / {total_mb} MiB");
-              } else {
-                println!("  downloading: {current_mb} MiB");
+          let current_mb = progress.downloaded_bytes / (1024 * 1024);
+          let stage_changed = last_stage != Some(progress.stage);
+          match progress.stage {
+            DownloadStage::Downloading => {
+              if stage_changed || current_mb >= last_reported_mb + 5 {
+                last_reported_mb = current_mb;
+                if let Some(total) = progress.total_bytes {
+                  let total_mb = total / (1024 * 1024);
+                  println!("  downloading: {current_mb} / {total_mb} MiB");
+                } else {
+                  println!("  downloading: {current_mb} MiB");
+                }
+                let _ = std::io::stdout().flush();
               }
-              let _ = std::io::stdout().flush();
             }
+            DownloadStage::Verifying if stage_changed => {
+              println!("  verifying SHA-256...");
+            }
+            DownloadStage::Extracting if stage_changed => {
+              println!("  extracting model files...");
+            }
+            DownloadStage::Completed | DownloadStage::Verifying | DownloadStage::Extracting => {}
           }
-          DownloadStage::Verifying if stage_changed => {
-            println!("  verifying SHA-256...");
-          }
-          DownloadStage::Extracting if stage_changed => {
-            println!("  extracting model files...");
-          }
-          DownloadStage::Completed | DownloadStage::Verifying | DownloadStage::Extracting => {}
-        }
-        last_stage = Some(progress.stage);
-      }) {
+          last_stage = Some(progress.stage);
+        },
+      ) {
         Ok(path) => {
           println!("Installed '{model_id}' to {}", path.display());
           if ModelManager::find_spec(&model_id).is_some_and(|s| s.kind.is_asr())

@@ -230,12 +230,7 @@ impl SpeechWorkerHandle {
     let asr = create_asr_backend(paths, cfg, &hotwords)?;
 
     Ok(Self::spawn_with_backends(
-      consumer,
-      vad,
-      asr,
-      doc,
-      anchor_idx,
-      shared,
+      consumer, vad, asr, doc, anchor_idx, shared,
     ))
   }
 

@@ -258,7 +258,10 @@ impl SherpaOnnxOfflineRecognizer {
             preprocessor_onnx,
             "Moonshine preprocessor model",
           )?),
-          encoder: Some(validate_model_file(encoder_onnx, "Moonshine encoder model")?),
+          encoder: Some(validate_model_file(
+            encoder_onnx,
+            "Moonshine encoder model",
+          )?),
           uncached_decoder: Some(validate_model_file(
             uncached_decoder_onnx,
             "Moonshine uncached decoder model",
@@ -293,7 +296,6 @@ impl SherpaOnnxOfflineRecognizer {
       buffer: OfflineBuffer::default(),
     })
   }
-
 }
 
 fn decode_offline(rec: &OfflineRecognizer, samples: &[f32]) -> Option<String> {
@@ -311,12 +313,16 @@ impl StreamingAsrBackend for SherpaOnnxOfflineRecognizer {
 
   fn poll_partial_text(&mut self) -> Option<String> {
     let rec = &self.recognizer;
-    self.buffer.poll_window(|samples| decode_offline(rec, samples))
+    self
+      .buffer
+      .poll_window(|samples| decode_offline(rec, samples))
   }
 
   fn on_speech_pause(&mut self) -> Option<String> {
     let rec = &self.recognizer;
-    self.buffer.flush_pause(|samples| decode_offline(rec, samples))
+    self
+      .buffer
+      .flush_pause(|samples| decode_offline(rec, samples))
   }
 
   fn reset(&mut self) {
@@ -374,12 +380,14 @@ impl TinyAsrBackend {
     );
     models.set_threads(usize::from(cfg.asr_threads.clamp(1, 4)));
 
-    let langs: Vec<&'static str> = match ModelManager::find_spec(&cfg.active_model).map(|s| s.language) {
-      Some(SpeechLanguage::English) => vec!["en"],
-      Some(SpeechLanguage::Spanish) => vec!["es"],
-      _ => Vec::new(),
-    };
-    let models_ref: &'static tinyasr::Models = unsafe { &*(models.as_ref() as *const tinyasr::Models) };
+    let langs: Vec<&'static str> =
+      match ModelManager::find_spec(&cfg.active_model).map(|s| s.language) {
+        Some(SpeechLanguage::English) => vec!["en"],
+        Some(SpeechLanguage::Spanish) => vec!["es"],
+        _ => Vec::new(),
+      };
+    let models_ref: &'static tinyasr::Models =
+      unsafe { &*(models.as_ref() as *const tinyasr::Models) };
     let session = tinyasr::Session::new(models_ref, &langs, tinyasr::Options::default());
 
     Ok(Self {
@@ -423,11 +431,7 @@ fn join_tinyasr_words(words: &[tinyasr::Word]) -> String {
   out
 }
 
-fn apply_tinyasr_events(
-  events: Vec<tinyasr::Event>,
-  committed: &mut String,
-  partial: &mut String,
-) {
+fn apply_tinyasr_events(events: Vec<tinyasr::Event>, committed: &mut String, partial: &mut String) {
   for ev in events {
     match ev {
       tinyasr::Event::Commit(words) => {
@@ -491,7 +495,8 @@ impl StreamingAsrBackend for TinyAsrBackend {
     self.committed_text.clear();
     self.partial_text.clear();
     self.last_emitted.clear();
-    let models_ref: &'static tinyasr::Models = unsafe { &*(self.models.as_ref() as *const tinyasr::Models) };
+    let models_ref: &'static tinyasr::Models =
+      unsafe { &*(self.models.as_ref() as *const tinyasr::Models) };
     self.session = Some(tinyasr::Session::new(
       models_ref,
       &self.langs,
@@ -1173,30 +1178,43 @@ mod tests {
     let mut committed = String::new();
     let mut partial = String::new();
     apply_tinyasr_events(
-      vec![
-        tinyasr::Event::Partial {
-          open: vec![w("hello", false)],
-          tail: vec![w("world", false), w(".", true)],
-        },
-      ],
+      vec![tinyasr::Event::Partial {
+        open: vec![w("hello", false)],
+        tail: vec![w("world", false), w(".", true)],
+      }],
       &mut committed,
       &mut partial,
     );
-    assert_eq!(format_tinyasr_hypothesis(&committed, &partial), "hello world.");
+    assert_eq!(
+      format_tinyasr_hypothesis(&committed, &partial),
+      "hello world."
+    );
 
     apply_tinyasr_events(
-      vec![tinyasr::Event::Commit(vec![w("hello", false), w("world.", false)])],
+      vec![tinyasr::Event::Commit(vec![
+        w("hello", false),
+        w("world.", false),
+      ])],
       &mut committed,
       &mut partial,
     );
-    assert_eq!(format_tinyasr_hypothesis(&committed, &partial), "hello world.");
+    assert_eq!(
+      format_tinyasr_hypothesis(&committed, &partial),
+      "hello world."
+    );
     assert!(partial.is_empty());
 
     apply_tinyasr_events(
-      vec![tinyasr::Event::Replace(vec![w("Hello", false), w("world.", false)])],
+      vec![tinyasr::Event::Replace(vec![
+        w("Hello", false),
+        w("world.", false),
+      ])],
       &mut committed,
       &mut partial,
     );
-    assert_eq!(format_tinyasr_hypothesis(&committed, &partial), "Hello world.");
+    assert_eq!(
+      format_tinyasr_hypothesis(&committed, &partial),
+      "Hello world."
+    );
   }
 }

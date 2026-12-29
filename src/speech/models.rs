@@ -671,7 +671,11 @@ impl ModelManager {
 
     let url = url_override
       .filter(|u| !u.trim().is_empty())
-      .or_else(|| custom.map(|c| c.url.as_str()).filter(|u| !u.trim().is_empty()))
+      .or_else(|| {
+        custom
+          .map(|c| c.url.as_str())
+          .filter(|u| !u.trim().is_empty())
+      })
       .or_else(|| builtin.map(|s| s.url))
       .ok_or_else(|| ModelError::UnknownModel(model_id.to_string()))?
       .trim();
@@ -1220,16 +1224,20 @@ fn resolve_asr_files(
           .find(|p| p.extension().and_then(|e| e.to_str()) == Some("tzf"))
           .cloned()
       })
-      .ok_or_else(|| ModelError::MissingRequiredFile(asr_model_id.to_string(), "*.tzf".to_string()))?;
+      .ok_or_else(|| {
+        ModelError::MissingRequiredFile(asr_model_id.to_string(), "*.tzf".to_string())
+      })?;
     return Ok(AsrModelFiles::TinyAsr { model_tzf });
   }
 
   let req_onnx = |role: &str| {
-    find_spec_or_role_onnx(spec, asr_dir, top_files, role)
-      .ok_or_else(|| ModelError::MissingRequiredFile(asr_model_id.to_string(), format!("{role}*.onnx")))
+    find_spec_or_role_onnx(spec, asr_dir, top_files, role).ok_or_else(|| {
+      ModelError::MissingRequiredFile(asr_model_id.to_string(), format!("{role}*.onnx"))
+    })
   };
-  let tokens_txt = find_tokens_file(spec, asr_dir, top_files)
-    .ok_or_else(|| ModelError::MissingRequiredFile(asr_model_id.to_string(), "tokens.txt".to_string()))?;
+  let tokens_txt = find_tokens_file(spec, asr_dir, top_files).ok_or_else(|| {
+    ModelError::MissingRequiredFile(asr_model_id.to_string(), "tokens.txt".to_string())
+  })?;
 
   match arch {
     AsrArchitecture::OnlineTransducer => Ok(AsrModelFiles::OnlineTransducer {
@@ -1394,7 +1402,10 @@ mod tests {
     let dir = temp_dir("tinyasr_gz");
     let mgr = ModelManager::new(dir.clone());
     let spec = ModelManager::find_spec("tinyasr-en-es-it-pt").expect("tinyasr in registry");
-    assert_eq!(AsrArchitecture::from_config_str("tinyasr"), Some(AsrArchitecture::TinyAsr));
+    assert_eq!(
+      AsrArchitecture::from_config_str("tinyasr"),
+      Some(AsrArchitecture::TinyAsr)
+    );
 
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     enc.write_all(b"stub-tzf-bytes").unwrap();
