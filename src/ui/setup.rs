@@ -728,6 +728,60 @@ fn draw_script_section(ui: &mut egui::Ui, state: &mut SetupUiState, actions: &mu
     });
 }
 
+const OVERLAY_SHORTCUTS: [(&str, &str); 14] = [
+  ("Space", "Play / Pause"),
+  ("Up / Down", "Adjust Manual WPM (±10)"),
+  ("Left / Right", "Rewind / Forward 3 lines"),
+  ("PageUp / PageDown", "Rewind / Forward 6 lines"),
+  ("Backspace", "Rewind previous sentence"),
+  ("[ / ] or Ctrl+Up/Down", "Previous / Next heading"),
+  ("1-9", "Jump to heading 1-9"),
+  ("R / Home", "Restart from top with countdown"),
+  ("Ctrl+Scroll / Ctrl±", "Adjust font size"),
+  ("Alt+Scroll", "Adjust background opacity"),
+  ("C", "Toggle Click-Through"),
+  ("S", "Open / Close Settings"),
+  ("Esc", "Hide Overlay"),
+  ("Ctrl+Q", "Quit"),
+];
+
+fn keycap_badge(ui: &mut egui::Ui, label: &str) {
+  egui::Frame::NONE
+    .fill(BREEZE_WIDGET_BG)
+    .stroke(egui::Stroke::new(1.0, BREEZE_BORDER))
+    .corner_radius(egui::CornerRadius::same(4))
+    .inner_margin(egui::Margin::symmetric(6, 2))
+    .show(ui, |ui| {
+      ui.label(
+        egui::RichText::new(label)
+          .size(11.0)
+          .monospace()
+          .color(BREEZE_TEXT),
+      );
+    });
+}
+
+fn draw_shortcuts_grid(ui: &mut egui::Ui, id: &str) {
+  egui::Grid::new(id)
+    .num_columns(4)
+    .spacing([10.0, 6.0])
+    .show(ui, |ui| {
+      for pair in OVERLAY_SHORTCUTS.chunks(2) {
+        keycap_badge(ui, pair[0].0);
+        ui.label(
+          egui::RichText::new(pair[0].1)
+            .size(11.5)
+            .color(BREEZE_SUBTEXT),
+        );
+        if let Some((keys, desc)) = pair.get(1) {
+          keycap_badge(ui, keys);
+          ui.label(egui::RichText::new(*desc).size(11.5).color(BREEZE_SUBTEXT));
+        }
+        ui.end_row();
+      }
+    });
+}
+
 fn draw_playback_section(ui: &mut egui::Ui, state: &mut SetupUiState) {
   kirigami_page_scroll(ui, "kprompter_settings_playback_scroll", |ui| {
     kirigami_form_card(ui, "Scrolling & Countdown", |ui| {
@@ -764,35 +818,7 @@ fn draw_playback_section(ui: &mut egui::Ui, state: &mut SetupUiState) {
 
     ui.add_space(12.0);
     kirigami_form_card(ui, "Overlay Keyboard Controls", |ui| {
-      let bindings = [
-        ("Space", "Play / Pause"),
-        ("Left / Right", "Rewind / Forward 3 lines"),
-        ("Up / Down", "Adjust Manual WPM (±10)"),
-        ("Backspace", "Rewind previous sentence"),
-        ("[ / ] or Ctrl+Up/Down", "Previous / Next heading"),
-        ("Ctrl+Scroll / Ctrl±", "Adjust font size"),
-        ("Alt+Scroll", "Adjust background opacity"),
-        ("PageUp / PageDown", "Rewind / Forward 6 lines"),
-        ("R / Home", "Restart from top with countdown"),
-        ("C", "Toggle Click-Through"),
-        ("S", "Open Settings"),
-        ("Esc", "Hide Overlay"),
-      ];
-      egui::Grid::new("kprompter_playback_keys_grid")
-        .num_columns(2)
-        .spacing([18.0, 6.0])
-        .show(ui, |ui| {
-          for (keys, desc) in bindings {
-            ui.label(
-              egui::RichText::new(keys)
-                .monospace()
-                .strong()
-                .color(BREEZE_ACCENT),
-            );
-            ui.label(egui::RichText::new(desc).color(BREEZE_TEXT));
-            ui.end_row();
-          }
-        });
+      draw_shortcuts_grid(ui, "kprompter_playback_keys_grid");
     });
   });
 }
@@ -1751,7 +1777,7 @@ fn draw_shortcuts_ipc_section(
           );
           ui.label(
             egui::RichText::new(
-              "Bind any command below in KDE System Settings → Keyboard → Shortcuts, Stream Deck, or foot-pedal scripts:",
+              "Bind any command below in KDE System Settings > Keyboard > Shortcuts, Stream Deck, or foot-pedal scripts:",
             )
             .size(12.0)
             .color(BREEZE_SUBTEXT),
@@ -1801,14 +1827,10 @@ fn draw_shortcuts_ipc_section(
 
         ui.add_space(12.0);
         kirigami_form_card(ui, "In-App Shortcuts & Compositor Snippets", |ui| {
-          ui.label(
-            egui::RichText::new(
-              "In-App: Space (play/pause) • ↑/↓ (speed) • ←/→ (scroll) • [ / ] (prev/next heading) • 1–9 (heading 1–9) • R (reset) • C (click-through) • S (settings) • Ctrl+Q (quit)",
-            )
-            .size(11.5)
-            .color(BREEZE_SUBTEXT),
-          );
-          ui.add_space(6.0);
+          draw_shortcuts_grid(ui, "kprompter_in_app_keys_grid");
+          ui.add_space(4.0);
+          ui.separator();
+          ui.add_space(4.0);
           let snippets = [
             (
               "KDE Portal Fix",
