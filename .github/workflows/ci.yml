@@ -13,6 +13,32 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    name: Lint workflows & packaging metadata
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils appstream shellcheck yamllint
+
+      - name: actionlint
+        run: bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7 && ./actionlint -color
+
+      - name: Validate desktop file and AppStream metadata
+        run: |
+          desktop-file-validate assets/org.kprompter.Kprompter.desktop
+          appstreamcli validate --no-net packaging/flatpak/org.kprompter.Kprompter.metainfo.xml
+
+      - name: Validate packaging YAML
+        run: yamllint -d relaxed nfpm.yaml packaging/flatpak/org.kprompter.Kprompter.yml packaging/snap/snapcraft.yaml
+
+      - name: Shellcheck AppImage entrypoint
+        run: shellcheck packaging/appimage/AppRun
+
   check-and-test:
     name: Format, Clippy, Test & Clean Release Build
     runs-on: ubuntu-latest
