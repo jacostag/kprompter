@@ -245,6 +245,11 @@ pub fn format_overlay_footer_status(params: &OverlayFrameParams) -> String {
   format!("{prefix} \u{2022} {eta_text}")
 }
 
+#[cfg(test)]
+pub(crate) fn test_fonts_available() -> bool {
+  !FontSystem::new().db().is_empty()
+}
+
 /// Shapes `doc` into a temporary [`Buffer`], populates `token.y_top`/`token.y_bottom`, and returns total `content_height`.
 #[cfg(test)]
 pub(crate) fn shape_document_layout(
@@ -1518,6 +1523,10 @@ mod tests {
 
   #[test]
   fn shape_document_layout_populates_monotonic_token_y_coords() {
+    if !crate::render::overlay::test_fonts_available() {
+      eprintln!("skipping: no system fonts available");
+      return;
+    }
     let mut font_system = FontSystem::new();
     let md = "# Section One\n\nWelcome to **Kprompter** for *live* podcast recording across a wide enough block to wrap onto multiple lines cleanly.\n\n## Next Beat\n\nKeep reading smoothly past [PAUSE] cues and <!-- hidden note --> into the second paragraph.\n\n- Bullet one\n- Bullet two\n\n> Quoted line\n\n---\n\nFinal words here.\n";
     let mut doc = parse_markdown(md, true);
@@ -1555,6 +1564,10 @@ mod tests {
 
   #[test]
   fn shape_document_layout_handles_empty_script_cleanly() {
+    if !crate::render::overlay::test_fonts_available() {
+      eprintln!("skipping: no system fonts available");
+      return;
+    }
     let mut font_system = FontSystem::new();
     let mut doc = parse_markdown("   \n\n", false);
     let cfg = AppConfig::default();
@@ -1565,6 +1578,10 @@ mod tests {
 
   #[test]
   fn shape_document_layout_scales_headings_and_handles_cues_only() {
+    if !crate::render::overlay::test_fonts_available() {
+      eprintln!("skipping: no system fonts available");
+      return;
+    }
     let mut font_system = FontSystem::new();
     let cfg = AppConfig::default();
 

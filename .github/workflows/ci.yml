@@ -59,10 +59,15 @@ jobs:
           SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
       - name: Run test suite
         env:
           SHERPA_ONNX_ARCHIVE_DIR: /tmp/sherpa-archive
-        run: cargo test --locked
+        run: |
+          cargo nextest run --locked
+          cargo test --locked --doc
 
       - name: Build stripped Release binary (no debug info)
         env:

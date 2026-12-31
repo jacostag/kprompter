@@ -6784,6 +6784,10 @@ mod tests {
 
   #[test]
   fn script_edit_and_cues_toggle_preserve_scroll_with_active_layout() {
+    if !crate::render::overlay::test_fonts_available() {
+      eprintln!("skipping: no system fonts available");
+      return;
+    }
     let initial = "# Section One\n\nOpening paragraph with plenty of words so it wraps across multiple lines comfortably inside the overlay.\n\nSecond paragraph adds even more vertical distance before the target line.\n\n> Quoted stage note here.\n\nThird paragraph brings us to the anchor marker word and continues onward.\n\nFourth paragraph trailing out at the bottom.\n";
     let (mut app, settled_word, initial_scroll) = setup_scrolled_app_with_script(initial, true);
     let old_idx = app.playback.current_token_idx();
@@ -6843,6 +6847,10 @@ mod tests {
 
   #[test]
   fn script_edit_and_cues_toggle_defer_reanchor_when_overlay_hidden() {
+    if !crate::render::overlay::test_fonts_available() {
+      eprintln!("skipping: no system fonts available");
+      return;
+    }
     let initial = "# Section One\n\nOpening paragraph with plenty of words so it wraps across multiple lines comfortably inside the overlay.\n\nSecond paragraph adds even more vertical distance before the target line.\n\n> Quoted stage note here.\n\nThird paragraph brings us to the anchor marker word and continues onward.\n\nFourth paragraph trailing out at the bottom.\n";
     let (mut app, settled_word, initial_scroll) = setup_scrolled_app_with_script(initial, false);
     let old_idx = app.playback.current_token_idx();
@@ -7152,6 +7160,10 @@ mod tests {
 
   #[test]
   fn voice_sync_epoch_and_command_ack_preserve_subline_scroll_and_mute_resets_worker() {
+    if !crate::render::overlay::test_fonts_available() {
+      eprintln!("skipping: no system fonts available");
+      return;
+    }
     use std::sync::atomic::AtomicUsize;
 
     use crate::audio::{create_audio_ring, push_samples_nonblocking};
