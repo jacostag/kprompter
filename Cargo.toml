@@ -19,7 +19,7 @@ flate2 = "1.1"
 futures-util = "0.3"
 glyphon = "0.12"
 ksni = { version = "0.3", default-features = false, features = ["async-io"] }
-notify = "8.2"
+notify = "9.0"
 pipewire = { version = "0.9", features = ["v0_3_44"] }
 pulldown-cmark = "0.13"
 ringbuf = "0.4"
