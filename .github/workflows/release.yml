@@ -27,6 +27,11 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      should_build: ${{ steps.meta.outputs.should_build }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      REBUILD_EXISTING: ${{ inputs.rebuild_existing || false }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -40,10 +45,18 @@ jobs:
             exit 1
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          SHOULD_BUILD=true
+          if [ "${REBUILD_EXISTING}" != "true" ] && gh release view "v${VERSION}" >/dev/null 2>&1; then
+            SHOULD_BUILD=false
+            echo "v${VERSION} is already published; skipping builds. Bump Cargo.toml or dispatch with rebuild_existing=true."
+          fi
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
           echo "Detected Kprompter version: ${VERSION}"
 
   test:
     name: Format, Clippy & Test
+    needs: version
+    if: needs.version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -97,6 +110,7 @@ jobs:
   build-tarball:
     name: Release Tarball (x86_64)
     needs: version
+    if: needs.version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -215,6 +229,7 @@ jobs:
   package-deb:
     name: Debian / Ubuntu (.deb)
     needs: [version, build-tarball]
+    if: needs.version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout nfpm.yaml
@@ -278,6 +293,7 @@ jobs:
   package-rpm:
     name: Fedora (.rpm)
     needs: [version, build-tarball]
+    if: needs.version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     container:
       image: fedora:latest
@@ -343,6 +359,7 @@ jobs:
   package-arch-bin:
     name: Arch Linux -bin (.pkg.tar.zst)
     needs: [version, build-tarball]
+    if: needs.version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
@@ -408,6 +425,7 @@ jobs:
   package-arch-source:
     name: Arch Linux Source (.pkg.tar.zst)
     needs: version
+    if: needs.version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
@@ -473,6 +491,7 @@ jobs:
   package-appimage:
     name: AppImage (x86_64)
     needs: [version, build-tarball]
+    if: needs.version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout AppImage AppRun
@@ -537,6 +556,7 @@ jobs:
   package-flatpak:
     name: Flatpak (.flatpak)
     needs: [version, build-tarball]
+    if: needs.version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Flatpak manifest and metainfo
@@ -579,6 +599,7 @@ jobs:
   package-snap:
     name: Snap (.snap)
     needs: [version, build-tarball]
+    if: needs.version.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout Snap manifest
@@ -617,6 +638,7 @@ jobs:
   check-nix:
     name: Nix Flake Check & Build (x86_64-linux)
     needs: version
+    if: needs.version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -633,6 +655,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [version, test, build-tarball, package-deb, package-rpm, package-arch-bin, package-arch-source, package-appimage, package-flatpak, package-snap, check-nix]
+    if: needs.version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
