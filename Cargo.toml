@@ -35,7 +35,7 @@ tracing = { version = "0.1", features = ["release_max_level_info"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 wayland-protocols-plasma = { version = "0.3.12", features = ["client"] }
-wgpu = "30.0"
+wgpu = "31.0"
 wl-clipboard-rs = "0.9"
 zbus = { version = "6.6", default-features = false, features = ["default-rt", "proxy", "service"] }
 zune-jpeg = "0.5"
