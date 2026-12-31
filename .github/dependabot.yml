@@ -8,6 +8,14 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+    ignore:
+      # wgpu, egui and glyphon must move together; bump them by hand.
+      - dependency-name: "wgpu"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "egui*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "glyphon"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
       cargo-minor-patch:
         update-types: ["minor", "patch"]
