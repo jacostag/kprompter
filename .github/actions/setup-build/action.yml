@@ -1,0 +1,51 @@
+name: Setup Kprompter build
+description: Install Linux build deps, Rust, the sherpa-onnx archive and Cargo caches.
+inputs:
+  components:
+    description: Extra rustup components (comma separated)
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Install Linux build dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          build-essential clang cmake pkg-config file binutils \
+          libpipewire-0.3-dev libclang-dev libwayland-dev libxkbcommon-dev libvulkan-dev
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: ${{ inputs.components }}
+
+    - name: Cache sherpa-onnx static archive
+      id: sherpa-cache
+      uses: actions/cache@v6
+      with:
+        path: /tmp/sherpa-archive
+        key: sherpa-onnx-v2.0.4-linux-x64-static-lib
+
+    - name: Pre-fetch sherpa-onnx static archive with retries
+      if: steps.sherpa-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        mkdir -p /tmp/sherpa-archive
+        curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+          -o /tmp/sherpa-archive/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2 \
+          https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2
+
+    - name: Cache Cargo dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        cache-all-crates: true
+        shared-key: linux-x86_64
+
+    - name: Ensure sherpa-onnx prebuilt libs are intact
+      shell: bash
+      run: |
+        if [ ! -f target/sherpa-onnx-prebuilt/sherpa-onnx-v2.0.4-linux-x64-static-lib/lib/libsherpa-onnx-c-api.a ]; then
+          rm -rf target/sherpa-onnx-prebuilt
+          cargo clean -p sherpa-onnx-sys || true
+        fi

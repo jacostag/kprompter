@@ -46,45 +46,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential clang cmake pkg-config file binutils \
-            libpipewire-0.3-dev libclang-dev libwayland-dev libxkbcommon-dev libvulkan-dev
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup build environment
+        uses: ./.github/actions/setup-build
         with:
           components: rustfmt, clippy
-
-      - name: Cache sherpa-onnx static archive
-        id: sherpa-cache
-        uses: actions/cache@v6
-        with:
-          path: /tmp/sherpa-archive
-          key: sherpa-onnx-v2.0.4-linux-x64-static-lib
-
-      - name: Pre-fetch sherpa-onnx static archive with retries
-        if: steps.sherpa-cache.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p /tmp/sherpa-archive
-          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
-            -o /tmp/sherpa-archive/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2 \
-            https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-all-crates: true
-          shared-key: linux-x86_64
-
-      - name: Ensure sherpa-onnx prebuilt libs are intact
-        run: |
-          if [ ! -f target/sherpa-onnx-prebuilt/sherpa-onnx-v2.0.4-linux-x64-static-lib/lib/libsherpa-onnx-c-api.a ]; then
-            rm -rf target/sherpa-onnx-prebuilt
-            cargo clean -p sherpa-onnx-sys
-          fi
 
       - name: Check formatting
         run: cargo fmt --check
